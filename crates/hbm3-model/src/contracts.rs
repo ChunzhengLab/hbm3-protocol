@@ -792,15 +792,13 @@ impl Ledger {
             if let Some(window) = self
                 .physical_samples
                 .get(&(beat.input.transfer.clone(), beat.input.index))
-            {
-                if beat.at != window.at
+                && (beat.at != window.at
                     || beat.confirmed_at != window.hold_until
-                    || self.physical_edges[&(window.pc, window.at)].status != Status::Confirmed
-                {
-                    return Err(Failure::internal(
-                        "internal: sampled WRITE does not fulfill its declared physical window",
-                    ));
-                }
+                    || self.physical_edges[&(window.pc, window.at)].status != Status::Confirmed)
+            {
+                return Err(Failure::internal(
+                    "internal: sampled WRITE does not fulfill its declared physical window",
+                ));
             }
             if beat.at != at
                 || beat
@@ -1303,6 +1301,65 @@ mod physical_tests {
             .confirm("write", FactKey::RowCloseReady, bound)
             .unwrap();
         assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
+    }
+
+    #[test]
+    fn physical_receipt_requires_the_declared_hold_endpoint() {
+        let (mut ledger, declaration) = accepted_write();
+        let window = declaration.samples[0].clone();
+        ledger.declare_physical_edges(0, declaration).unwrap();
+        ledger
+            .confirm_physical_edge(0, window.at, crate::pins::Edge::Rising)
+            .unwrap();
+        let mut receipt = crate::write_strobe::ReceivedWriteBeat {
+            at: window.at,
+            confirmed_at: SimTime(window.hold_until.0 - 1),
+            input: crate::device::WriteInput {
+                transfer: "write".into(),
+                index: 0,
+                beat: Beat {
+                    value: 0,
+                    known_mask: u32::MAX,
+                },
+            },
+            lane_reports: (0..32)
+                .map(|lane| crate::sampling::SampleReport {
+                    id: format!("0/{lane}"),
+                    pin: format!("DQ{lane}"),
+                    sampled_at: window.at,
+                    finalized_at: SimTime(window.hold_until.0 - 1),
+                    value: Some(false),
+                    rule: "WRITE-tDIVW".into(),
+                    source: "synthetic hold contract".into(),
+                    faults: vec![],
+                })
+                .collect(),
+        };
+        assert!(
+            ledger
+                .receive_sampled_batch(window.at, &[receipt.clone()], TransferFailurePolicy::Stop)
+                .is_err()
+        );
+        assert!(
+            ledger.get("write").unwrap().obligations[0]
+                .supplied
+                .is_none()
+        );
+        receipt.confirmed_at = window.hold_until;
+        for report in &mut receipt.lane_reports {
+            report.finalized_at = window.hold_until;
+        }
+        assert!(
+            ledger
+                .receive_sampled_batch(window.at, &[receipt], TransferFailurePolicy::Stop)
+                .unwrap()
+                .is_empty()
+        );
+        ledger.fulfill("write", 0, window.at).unwrap();
+        assert_eq!(
+            ledger.physical_sample_views()[0].state,
+            PhysicalSampleState::Complete(Status::Confirmed)
+        );
     }
 
     #[test]

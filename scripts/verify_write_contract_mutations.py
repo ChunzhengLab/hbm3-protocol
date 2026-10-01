@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "artifacts/write-contracts/mutations"
 OUTPUT.mkdir(parents=True, exist_ok=True)
-COMMAND = ["cargo", "+stable", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "write_contracts", "--test", "transactions", "--test", "responses", "--test", "timing_queries", "--test", "command_evaluation"]
+COMMAND = ["cargo", "+stable", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "write_contracts", "--test", "transactions", "--test", "responses", "--test", "timing_queries", "--test", "command_evaluation", "--test", "control_evaluation", "--test", "transfer_failures", "--test", "pin_write"]
 
 
 def run(name):
@@ -27,14 +27,39 @@ if run("baseline") != 0:
 # Move the rollback boundary before receipt: this recreates the real regression
 # where rejection of a new command erased data for an already accepted WRITE.
 INPUT_RECEIPT = """            let input_result = match events.as_slice() {
-                [Event::Batch(batch)] => self.contracts.supply_batch(
+                [Event::Batch(batch)] => self.contracts.receive_batch(
                     SimTime(time),
                     batch
                         .writes
                         .iter()
                         .map(|w| (w.transfer.as_str(), w.index, w.beat)),
+                    self.config.raw().transfer_failure_policy,
                 ),
-                _ => Ok(()),
+                [Event::SampledWrites { at, beats }] => self.contracts.receive_sampled_batch(
+                    *at,
+                    beats,
+                    self.config.raw().transfer_failure_policy,
+                ),
+                _ => Ok(vec![]),
+            };
+            // Accepted-transfer failures commit before candidate rollback,
+            // just like valid evidence for already accepted operations.
+            let input_result = match input_result {
+                Ok(failures) => {
+                    let mut fatal = None;
+                    for failure in failures {
+                        if let Err(error) = self.handle_failure(failure, vec![])
+                            && fatal.is_none()
+                        {
+                            fatal = Some(error);
+                        }
+                    }
+                    if let Some(error) = fatal {
+                        return Err(error);
+                    }
+                    Ok(())
+                }
+                Err(failure) => Err(failure),
             };"""
 
 mutations = [
@@ -61,8 +86,17 @@ mutations = [
     ("future_ap_effect_not_projected", "command_evaluation.rs", "if !forecast {\n            return Ok((state, false, true));", "if true {\n            return Ok((state, false, true));"),
     ("unrelated_queued_commands_block_all_work", "command_evaluation.rs", "if related {", "if true {"),
     ("stale_query_view_accepted", "command_evaluation.rs", "if self.state_version()? != version {", "if false {"),
-    ("composite_state_predicates_ignored", "command_evaluation.rs", "let satisfied = certain && requirement.predicate.accepts(&state);", "let satisfied = true;"),
-    ("composite_decision_not_enforced_at_commit", "device.rs", "return Err(Failure::decision(decision));\n            }\n            compiled_plan = plan;", "let _ = decision;\n            }\n            compiled_plan = plan;"),
+    ("composite_state_predicates_ignored", "command_evaluation.rs", "certain && requirement.predicate.accepts(&state) && idle_after_reference.is_none()", "true"),
+    ("composite_decision_not_enforced_at_commit", "device.rs", "return Err(Failure::decision(decision));\n        }\n        let mut compiled_plan = prepared.data.take();", "let _ = decision;\n        }\n        let mut compiled_plan = prepared.data.take();"),
+    ('duplicate_payload_first_wins', 'contracts.rs', 'beats.len() != 1 || obligation.supplied.is_some()', 'obligation.supplied.is_some()'),
+    ('failed_milestone_is_executed', 'device.rs', 'if matches!(\n                    plan.fact(fact).status,\n                    crate::contracts::Status::Failed { .. }\n                ) {', 'if false {'),
+    ('read_data_causes_dropped', 'device.rs', 'self.observations.last_mut().unwrap().data_evidence = Some(evidence);', 'self.observations.last_mut().unwrap().data_evidence = None;'),
+    ('physical_sampling_cause_dropped', 'contracts.rs', 'obligation.input_evidence = Some(evidence);', 'obligation.input_evidence = None;'),
+    ('old_data_causes_survive_legal_overwrite', 'memory.rs', 'self.bursts.entry(addr).or_default()[index as usize] = StoredBeat {', 'let evidence = self.bursts.get(&addr).map_or(evidence.clone(), |burst| burst[index as usize].evidence.clone());\n        self.bursts.entry(addr).or_default()[index as usize] = StoredBeat {'),
+    ('cross_operation_failure_roots_dropped', 'contracts.rs', 'close.start == reference.fact', 'false'),
+    ('later_batch_error_revives_fatal_state', 'device.rs', 'if !self.stopped && (continue_transfer || continue_candidate) {', 'if continue_transfer || continue_candidate {'),
+    ('later_beats_lose_protocol_confidence', 'device.rs', '                    evidence.protocol_failures = self\n                        .contracts\n                        .operation_failures(&operation)\n                        .map_err(Failure::internal)?;', '                    evidence.protocol_failures = vec![];'),
+    ('fault_erases_another_confirmed_beat', 'device.rs', 'self.memory.write_with_evidence(\n                    address,\n                    reference.index,\n                    Beat::default(),\n                    DataEvidence::failed(fault),\n                )?;', 'self.memory.write_with_evidence(\n                    address,\n                    0,\n                    Beat::default(),\n                    DataEvidence::failed(fault),\n                )?;'),
 ]
 results = []
 for name, filename, before, after in mutations:
@@ -83,6 +117,6 @@ for name, filename, before, after in mutations:
         path.write_bytes(original)
 
 restored = run("restored") == 0
-(OUTPUT / "results.json").write_text(json.dumps({"scope": "fixed CK, PL=0, synthetic WRITE contracts, transactions, responses, shared timing operators and composite command decisions", "mutations": results, "restored_baseline_passed": restored}, indent=2) + "\n")
+(OUTPUT / "results.json").write_text(json.dumps({"scope": "fixed CK, PL=0, synthetic WRITE contracts, transactions, responses, timing, composite decisions and scoped data fault propagation", "mutations": results, "restored_baseline_passed": restored}, indent=2) + "\n")
 if not restored or not all(r["killed_by_test"] for r in results):
     raise SystemExit(1)

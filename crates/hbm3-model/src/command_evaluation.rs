@@ -63,7 +63,7 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-2");
+        hash.update(b"hbm3-command-view-3");
         hash.update(
             bincode::serialize(&(
                 &self.config,
@@ -310,15 +310,29 @@ impl Simulator {
                         && close.bank == bank
                     {
                         let done = plan.fact(close.completion);
-                        if done.status != Status::Confirmed && (!forecast || reference < done.at.0)
+                        let failed = matches!(done.status, Status::Failed { .. });
+                        if done.status != Status::Confirmed
+                            && (failed || !forecast || reference < done.at.0)
                         {
                             gate(
                                 &mut out,
-                                S::BlockedUntil,
+                                if failed {
+                                    S::NeedsAction
+                                } else {
+                                    S::BlockedUntil
+                                },
                                 "auto precharge availability",
                                 "JESD238B.01 Table 33 notes 3,8",
-                                Some(done.at.0.saturating_sub(reference - issued.start)),
-                                "bank unavailable until auto precharge completes",
+                                if failed {
+                                    None
+                                } else {
+                                    Some(done.at.0.saturating_sub(reference - issued.start))
+                                },
+                                if failed {
+                                    "auto precharge failed; protocol availability cannot recover by waiting"
+                                } else {
+                                    "bank unavailable until auto precharge completes"
+                                },
                                 vec![fact_cause(plan, close.completion)],
                             );
                             out.blockers.last_mut().unwrap().scope = Scope::Bank(bank);
@@ -402,6 +416,28 @@ impl Simulator {
         self.assess_control(issued, &mut out, &mut proposed)?;
         if forecast {
             self.assess_pending(issued, &mut out, proposed.refresh_accounting.as_ref())?;
+        }
+        for blocker in &mut out.blockers {
+            if let Evidence::References(causes) = &mut blocker.evidence {
+                let references: Vec<_> = causes
+                    .iter()
+                    .filter_map(|c| {
+                        if let Cause::Fact(r) = c {
+                            Some(r.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for reference in references {
+                    for fault in self.contracts.fact_failures(&reference)? {
+                        let cause = Cause::WriteFault(fault);
+                        if !causes.contains(&cause) {
+                            causes.push(cause);
+                        }
+                    }
+                }
+            }
         }
         out.finish();
         Ok((out, proposed))

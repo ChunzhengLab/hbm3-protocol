@@ -572,11 +572,21 @@ fn invalid_data_evidence_is_prevalidated_without_selecting_a_partial_payload() {
                 "{error}"
             );
             let plan = s.inspect().operations.remove(0);
-            assert!(
-                plan.obligations
-                    .iter()
-                    .all(|o| o.supplied.is_none() && o.status == Status::Planned)
-            );
+            assert!(plan.obligations.iter().all(|o| o.supplied.is_none()));
+            if unknown_transfer {
+                assert!(plan.obligations.iter().all(|o| o.status == Status::Planned));
+            } else {
+                assert!(matches!(plan.obligations[0].status, Status::Failed { .. }));
+                assert_eq!(
+                    plan.obligations[0].failure.as_ref().unwrap().kind,
+                    hbm3_model::data_trust::WriteFaultKind::Duplicate
+                );
+                assert!(
+                    plan.obligations[1..]
+                        .iter()
+                        .all(|o| o.status == Status::Planned)
+                );
+            }
             assert_eq!(s.read_memory(plan.address), [Beat::default(); 8]);
             assert_eq!(s.bank(b(1, 0)), BankState::Idle);
             assert!(

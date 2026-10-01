@@ -21,8 +21,11 @@ pub enum UnknownCause {
     Uninitialized,
     /// Unknown value supplied at the logical evidence boundary. This does not
     /// assert whether physical X, Z, contention or a sampling fault caused it.
-    InputUnknown { obligation: Option<ObligationRef> },
+    InputUnknown {
+        obligation: Option<ObligationRef>,
+    },
     TransferFailure(WriteFault),
+    Sampling(crate::sampling::SampleReport),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownBits {
@@ -39,21 +42,62 @@ pub struct DataEvidence {
 impl DataEvidence {
     pub fn uninitialized() -> Self {
         Self {
-            unknown: vec![UnknownBits { mask: u32::MAX, cause: UnknownCause::Uninitialized }],
+            unknown: vec![UnknownBits {
+                mask: u32::MAX,
+                cause: UnknownCause::Uninitialized,
+            }],
             protocol_failures: vec![],
         }
     }
-    pub fn input(unknown_mask: u32, obligation: Option<ObligationRef>, protocol_failures: Vec<WriteFault>) -> Self {
+    pub fn input(
+        unknown_mask: u32,
+        obligation: Option<ObligationRef>,
+        protocol_failures: Vec<WriteFault>,
+    ) -> Self {
         Self {
-            unknown: if unknown_mask == 0 { vec![] } else {
-                vec![UnknownBits { mask: unknown_mask, cause: UnknownCause::InputUnknown { obligation } }]
+            unknown: if unknown_mask == 0 {
+                vec![]
+            } else {
+                vec![UnknownBits {
+                    mask: unknown_mask,
+                    cause: UnknownCause::InputUnknown { obligation },
+                }]
             },
             protocol_failures,
         }
     }
+    pub fn sampled(
+        unknown_mask: u32,
+        reports: &[crate::sampling::SampleReport],
+    ) -> crate::Result<Self> {
+        if reports.len() != 32 {
+            return Err("sampling evidence must contain all 32 DQ lane reports".into());
+        }
+        let mut unknown = vec![];
+        for (lane, report) in reports.iter().enumerate() {
+            let mask = 1u32 << lane;
+            let uncertain = report.value.is_none() || !report.faults.is_empty();
+            if uncertain != (unknown_mask & mask != 0) {
+                return Err("sampling evidence disagrees with input known mask".into());
+            }
+            if uncertain {
+                unknown.push(UnknownBits {
+                    mask,
+                    cause: UnknownCause::Sampling(report.clone()),
+                });
+            }
+        }
+        Ok(Self {
+            unknown,
+            protocol_failures: vec![],
+        })
+    }
     pub fn failed(fault: WriteFault) -> Self {
         Self {
-            unknown: vec![UnknownBits { mask: u32::MAX, cause: UnknownCause::TransferFailure(fault.clone()) }],
+            unknown: vec![UnknownBits {
+                mask: u32::MAX,
+                cause: UnknownCause::TransferFailure(fault.clone()),
+            }],
             protocol_failures: vec![fault],
         }
     }

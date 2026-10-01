@@ -297,6 +297,15 @@ fn dq_fault_is_local_to_one_pc_lane_and_has_trace() {
     }
     assert_eq!(s.read_memory(address(0))[0].known_mask, !(1u32 << 3));
     assert_eq!(s.read_memory(address(1))[0].known_mask, u32::MAX);
+    let evidence = s.read_memory_evidence(address(0))[0].clone();
+    assert_eq!(evidence.unknown.len(), 1);
+    assert_eq!(evidence.unknown[0].mask, 1 << 3);
+    let hbm3_model::data_trust::UnknownCause::Sampling(report) = &evidence.unknown[0].cause else {
+        panic!("physical cause must reach the shared data path")
+    };
+    assert_eq!(report.pin, "DQ3");
+    assert!(!report.faults.is_empty());
+    assert!(report.finalized_at > report.sampled_at);
     let diagnostics = s.inspect_core().diagnostics;
     let reports: Vec<_> = diagnostics
         .iter()

@@ -229,6 +229,13 @@ impl ActPinSession {
     pub fn read_memory(&self, address: crate::memory::BurstAddress) -> [crate::memory::Beat; 8] {
         self.core.read_memory(address)
     }
+    pub fn read_memory_evidence(
+        &self,
+        address: crate::memory::BurstAddress,
+    ) -> [crate::data_trust::DataEvidence; 8] {
+        self.core.read_memory_evidence(address)
+    }
+
     pub fn confirmed_until(&self) -> Option<SimTime> {
         self.confirmed_until
     }
@@ -318,8 +325,10 @@ impl ActPinSession {
                         .extend(updates.iter().filter(|d| d.pin.starts_with("DQ")).cloned());
                 }
             }
-            let mut writes =
-                std::collections::BTreeMap::<SimTime, Vec<crate::device::WriteInput>>::new();
+            let mut writes = std::collections::BTreeMap::<
+                SimTime,
+                Vec<crate::write_strobe::ReceivedWriteBeat>,
+            >::new();
             for (pc, updates) in data.iter().enumerate() {
                 if let Some((id, receiver)) = &mut self.read_receivers[pc] {
                     let wdqs: Vec<_> = updates
@@ -377,11 +386,11 @@ impl ActPinSession {
                                     "PC{pc} data lane sampling violation; affected bits unknown"
                                 ),
                                 beat: Some(beat.input.beat),
-                            data_evidence: None,
+                                data_evidence: None,
                                 index: Some(beat.input.index),
                             });
                         }
-                        writes.entry(beat.at).or_default().push(beat.input);
+                        writes.entry(beat.at).or_default().push(beat);
                     }
                     if output.completed {
                         self.write_receivers[pc] = None;
@@ -595,7 +604,7 @@ impl ActPinSession {
                                         id: String::new(),
                                         detail: format!("PC{pc} {pin}: {:?}", state.drivers),
                                         beat: None,
-                            data_evidence: None,
+                                        data_evidence: None,
                                         index: None,
                                     });
                                 }
@@ -620,7 +629,7 @@ impl ActPinSession {
                 id: String::new(),
                 detail: error.clone(),
                 beat: None,
-                            data_evidence: None,
+                data_evidence: None,
                 index: None,
             });
         }

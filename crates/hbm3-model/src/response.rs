@@ -42,6 +42,7 @@ pub enum Cause {
     Obligation(ObligationRef),
     Fact(FactRef),
     WriteFault(crate::data_trust::WriteFault),
+    Sampling(crate::sampling::SampleReport),
     TimingReference(crate::timing::TimingEvent),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +96,7 @@ pub(crate) enum FailureKind {
     MissingInput,
     InvalidWriteInput,
     UnboundInput,
+    TerminalWriteInput,
     Internal,
     Refresh,
 }
@@ -145,10 +147,27 @@ impl Failure {
         }
     }
     pub fn invalid_write(message: impl Into<String>, fault: crate::data_trust::WriteFault) -> Self {
-        Self { kind: FailureKind::InvalidWriteInput, write_fault: Some(fault), ..Self::input(message) }
+        Self {
+            kind: FailureKind::InvalidWriteInput,
+            write_fault: Some(fault),
+            ..Self::input(message)
+        }
     }
     pub fn unbound_input(message: impl Into<String>) -> Self {
-        Self { kind: FailureKind::UnboundInput, ..Self::input(message) }
+        Self {
+            kind: FailureKind::UnboundInput,
+            ..Self::input(message)
+        }
+    }
+    pub fn terminal_write(
+        message: impl Into<String>,
+        fault: Option<crate::data_trust::WriteFault>,
+    ) -> Self {
+        Self {
+            kind: FailureKind::TerminalWriteInput,
+            write_fault: fault,
+            ..Self::input(message)
+        }
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self {

@@ -3,16 +3,16 @@
 //! for capabilities. Physical strobe trains remain owned by the pin adapter.
 use crate::{
     Result,
-    device::BankKey,
     config::TransferFailurePolicy,
     data_trust::{WriteFault, WriteFaultKind},
-    response::ObligationRef,
+    device::BankKey,
     memory::{Beat, BurstAddress},
+    response::ObligationRef,
     response::{ExecutionResult, Failure},
     types::SimTime,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FactKey {
@@ -78,6 +78,7 @@ pub struct Obligation {
     pub status: Status,
     pub supplied: Option<Beat>,
     pub failure: Option<WriteFault>,
+    pub input_evidence: Option<crate::data_trust::DataEvidence>,
     pub evidence: RuleRef,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +225,7 @@ pub struct Blocker {
     pub required: SimTime,
     pub earliest_start: Option<SimTime>,
     pub detail: String,
+    pub failures: Vec<WriteFault>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evaluation {
@@ -382,7 +384,7 @@ impl Ledger {
                         fact: key,
                     };
                     if !result.checked_facts.contains(&reference) {
-                        result.checked_facts.push(reference);
+                        result.checked_facts.push(reference.clone());
                     }
                     let (status, detail) = if let Some(reason) = Self::failed_dependency(old, key) {
                         (EvaluationStatus::NeedsAction, reason)
@@ -427,6 +429,7 @@ impl Ledger {
                             None
                         },
                         detail,
+                        failures: self.fact_failures(&reference)?,
                     });
                 }
             }
@@ -455,6 +458,10 @@ impl Ledger {
                                     "DWORD data window conflict on PC{}; half-open intervals",
                                     new.pc
                                 ),
+                                failures: self.fact_failures(&FactRef {
+                                    operation: old.id.clone(),
+                                    fact: claim.end,
+                                })?,
                             });
                         }
                     }
@@ -504,46 +511,6 @@ impl Ledger {
         self.operations.insert(plan.id.clone(), plan);
         Ok(())
     }
-    /// Validate all evidence before accepting any of it. This transaction is
-    /// independent of candidate commands: these obligations already exist.
-    /// Duplicate payloads for one slot cannot select an arbitrary first value.
-    pub fn supply_batch<'a>(
-        &mut self,
-        at: SimTime,
-        inputs: impl IntoIterator<Item = (&'a str, u8, Beat)>,
-    ) -> Result<()> {
-        let inputs: Vec<_> = inputs.into_iter().collect();
-        let mut slots = BTreeSet::new();
-        for &(id, index, _) in &inputs {
-            if !slots.insert((id, index)) {
-                return Err(format!(
-                    "duplicate write beat within input batch; operation={id}; index={index}"
-                ));
-            }
-            let plan = self
-                .operations
-                .get(id)
-                .ok_or("write beat has no accepted WRITE")?;
-            let obligation = plan
-                .obligations
-                .get(index as usize)
-                .ok_or("unexpected write beat index")?;
-            if plan.cancellation.is_some()
-                || obligation.owner != Responsibility::Controller
-                || obligation.at != at
-                || obligation.status != Status::Planned
-                || obligation.supplied.is_some()
-            {
-                return Err("unexpected, duplicate or mistimed write beat".into());
-            }
-        }
-        for (id, index, beat) in inputs {
-            // All lookups and distinct slots were validated above; no operation
-            // can be removed or changed between preparation and commit.
-            self.operations.get_mut(id).unwrap().obligations[index as usize].supplied = Some(beat);
-        }
-        Ok(())
-    }
     /// Digital continuation receives distinct slots independently. Unknown
     /// identity/address has no scoped recovery contract and aborts preparation.
     /// A duplicate of an already confirmed slot never rewrites past evidence.
@@ -554,10 +521,6 @@ impl Ledger {
         policy: TransferFailurePolicy,
     ) -> ExecutionResult<Vec<Failure>> {
         let inputs: Vec<_> = inputs.into_iter().collect();
-        if policy == TransferFailurePolicy::Stop {
-            self.supply_batch(at, inputs).map_err(Failure::input)?;
-            return Ok(vec![]);
-        }
         let mut groups: BTreeMap<(&str, u8), Vec<Beat>> = BTreeMap::new();
         for (id, index, beat) in inputs {
             groups.entry((id, index)).or_default().push(beat);
@@ -565,38 +528,119 @@ impl Ledger {
         let mut valid = vec![];
         let mut failures = vec![];
         for ((id, index), beats) in groups {
-            let plan = self.operations.get(id)
-                .ok_or_else(|| Failure::unbound_input("write beat has no accepted WRITE; no target recovery contract"))?;
-            let obligation = plan.obligations.get(index as usize)
-                .ok_or_else(|| Failure::unbound_input("unexpected write beat index; no target recovery contract"))?;
+            let plan = self.operations.get(id).ok_or_else(|| {
+                Failure::unbound_input(
+                    "write beat has no accepted WRITE; no target recovery contract",
+                )
+            })?;
+            let obligation = plan.obligations.get(index as usize).ok_or_else(|| {
+                Failure::unbound_input("unexpected write beat index; no target recovery contract")
+            })?;
             if !plan.is_write() || plan.cancellation.is_some() {
-                return Err(Failure::unbound_input("write evidence has no active WRITE target"));
+                return Err(Failure::unbound_input(
+                    "write evidence has no active WRITE target",
+                ));
             }
             if obligation.status != Status::Planned {
-                failures.push(Failure::input(format!("unexpected write evidence for terminal obligation {id}:beat{index}; prior result retained")));
+                failures.push(Failure::terminal_write(format!("unexpected write evidence for terminal obligation {id}:beat{index}; prior result retained"), obligation.failure.clone()));
                 continue;
             }
             let kind = if obligation.at != at {
                 Some(WriteFaultKind::Mistimed)
             } else if beats.len() != 1 || obligation.supplied.is_some() {
                 Some(WriteFaultKind::Duplicate)
-            } else { None };
+            } else {
+                None
+            };
             if let Some(kind) = kind {
                 failures.push(Failure::invalid_write(
-                    format!("invalid WRITE evidence {kind:?}; obligation={id}:beat{index}"),
-                    WriteFault { obligation: ObligationRef { operation: id.into(), index }, kind, expected_at: obligation.at, detected_at: at },
+                    format!(
+                        "{}; obligation={id}:beat{index}",
+                        match kind {
+                            WriteFaultKind::Duplicate => "duplicate write beat within input batch",
+                            WriteFaultKind::Mistimed => "mistimed write beat",
+                            WriteFaultKind::Missing => "missing write beat",
+                        }
+                    ),
+                    WriteFault {
+                        obligation: ObligationRef {
+                            operation: id.into(),
+                            index,
+                        },
+                        kind,
+                        expected_at: obligation.at,
+                        detected_at: at,
+                    },
                 ));
             } else {
                 valid.push((id, index, beats[0]));
             }
         }
-        for (id, index, beat) in valid {
-            self.operations.get_mut(id).unwrap().obligations[index as usize].supplied = Some(beat);
+        if failures.is_empty() || policy == TransferFailurePolicy::InvalidateBeatAndContinue {
+            for (id, index, beat) in valid {
+                self.operations.get_mut(id).unwrap().obligations[index as usize].supplied =
+                    Some(beat);
+            }
+        }
+        Ok(failures)
+    }
+    pub fn receive_sampled_batch(
+        &mut self,
+        at: SimTime,
+        beats: &[crate::write_strobe::ReceivedWriteBeat],
+        policy: TransferFailurePolicy,
+    ) -> ExecutionResult<Vec<Failure>> {
+        // Preserve physical sampling causes before projection into logical data.
+        // Validate all metadata before the logical receipt transaction commits.
+        let mut evidence = vec![];
+        for beat in beats {
+            if beat.at != at
+                || beat
+                    .lane_reports
+                    .iter()
+                    .any(|r| r.sampled_at != at || r.finalized_at != beat.confirmed_at)
+            {
+                return Err(Failure::internal(
+                    "internal: sampled WRITE evidence has inconsistent frontiers",
+                ));
+            }
+            evidence.push(
+                crate::data_trust::DataEvidence::sampled(
+                    !beat.input.beat.known_mask,
+                    &beat.lane_reports,
+                )
+                .map_err(Failure::internal)?,
+            );
+        }
+        let failures = self.receive_batch(
+            at,
+            beats
+                .iter()
+                .map(|b| (b.input.transfer.as_str(), b.input.index, b.input.beat)),
+            policy,
+        )?;
+        for (beat, evidence) in beats.iter().zip(evidence) {
+            let obligation = &mut self
+                .operations
+                .get_mut(&beat.input.transfer)
+                .unwrap()
+                .obligations[beat.input.index as usize];
+            if obligation.status == Status::Planned
+                && obligation.supplied.is_some()
+                && !evidence.unknown.is_empty()
+            {
+                obligation.input_evidence = Some(evidence);
+            }
         }
         Ok(failures)
     }
     pub fn operation_failures(&self, id: &str) -> Result<Vec<WriteFault>> {
-        Ok(self.get(id)?.obligations.iter().filter_map(|o| o.failure.clone()).collect())
+        Ok(self
+            .get(id)?
+            .obligations
+            .iter()
+            .filter_map(|o| o.failure.clone())
+            .collect())
     }
     /// Reconstruct the exact causal roots through the same dependency graph
     /// used by projection and confirmation, including cross-operation AP.
@@ -605,17 +649,30 @@ impl Ledger {
         let mut failures = vec![];
         for dependency in &plan.fact(reference.fact).dependencies {
             let roots = match dependency {
-                Dependency::Obligation(index) => plan.obligations[*index as usize].failure.clone().into_iter().collect(),
-                Dependency::Fact(fact) => self.fact_failures(&FactRef { operation: reference.operation.clone(), fact: *fact })?,
+                Dependency::Obligation(index) => plan.obligations[*index as usize]
+                    .failure
+                    .clone()
+                    .into_iter()
+                    .collect(),
+                Dependency::Fact(fact) => self.fact_failures(&FactRef {
+                    operation: reference.operation.clone(),
+                    fact: *fact,
+                })?,
             };
             for fault in roots {
-                if !failures.contains(&fault) { failures.push(fault); }
+                if !failures.contains(&fault) {
+                    failures.push(fault);
+                }
             }
         }
-        if let Some(close) = &plan.scheduled_close && close.start == reference.fact {
+        if let Some(close) = &plan.scheduled_close
+            && close.start == reference.fact
+        {
             for dependency in &close.dependencies {
                 for fault in self.fact_failures(dependency)? {
-                    if !failures.contains(&fault) { failures.push(fault); }
+                    if !failures.contains(&fault) {
+                        failures.push(fault);
+                    }
                 }
             }
         }
@@ -642,8 +699,13 @@ impl Ledger {
                 obligation.evidence.source
             ));
             failure.write_fault = Some(WriteFault {
-                obligation: ObligationRef { operation: id.into(), index },
-                kind: WriteFaultKind::Missing, expected_at: obligation.at, detected_at: at,
+                obligation: ObligationRef {
+                    operation: id.into(),
+                    index,
+                },
+                kind: WriteFaultKind::Missing,
+                expected_at: obligation.at,
+                detected_at: at,
             });
             return Err(failure);
         }
@@ -692,9 +754,15 @@ impl Ledger {
     /// Accepted obligations fail outside candidate rollback. Their dependent
     /// milestones cannot become confirmed merely because time passes.
     pub fn fail_obligation(&mut self, fault: WriteFault, reason: &str) -> Result<Vec<FactRef>> {
-        let plan = self.operations.get_mut(&fault.obligation.operation).ok_or("internal: failure without an operation")?;
+        let plan = self
+            .operations
+            .get_mut(&fault.obligation.operation)
+            .ok_or("internal: failure without an operation")?;
         let index = fault.obligation.index;
-        let obligation = plan.obligations.get_mut(index as usize).ok_or("internal: failure without an obligation")?;
+        let obligation = plan
+            .obligations
+            .get_mut(index as usize)
+            .ok_or("internal: failure without an obligation")?;
         if obligation.status != Status::Planned || obligation.owner != Responsibility::Controller {
             return Err("internal: attempt to fail terminal or device-owned obligation".into());
         }

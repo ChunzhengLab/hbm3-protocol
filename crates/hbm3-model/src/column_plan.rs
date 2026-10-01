@@ -139,6 +139,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             status: Status::Planned,
             supplied: None,
             failure: None,
+            input_evidence: None,
             evidence: burst_rule.clone(),
         });
     }

@@ -27,7 +27,10 @@ struct StoredBeat {
 }
 impl Default for StoredBeat {
     fn default() -> Self {
-        Self { beat: Beat::default(), evidence: DataEvidence::uninitialized() }
+        Self {
+            beat: Beat::default(),
+            evidence: DataEvidence::uninitialized(),
+        }
     }
 }
 impl BurstAddress {
@@ -50,26 +53,51 @@ impl BurstAddress {
 }
 impl SparseMemory {
     pub fn read(&self, addr: BurstAddress) -> [Beat; 8] {
-        self.bursts.get(&addr).map(|burst| std::array::from_fn(|i| burst[i].beat)).unwrap_or_default()
+        self.bursts
+            .get(&addr)
+            .map(|burst| std::array::from_fn(|i| burst[i].beat))
+            .unwrap_or_default()
     }
     pub fn write_beat(&mut self, addr: BurstAddress, index: u8, beat: Beat) -> Result<()> {
-        self.write_with_evidence(addr, index, beat, DataEvidence::input(!beat.known_mask, None, vec![]))
+        self.write_with_evidence(
+            addr,
+            index,
+            beat,
+            DataEvidence::input(!beat.known_mask, None, vec![]),
+        )
     }
     pub fn read_evidence(&self, addr: BurstAddress) -> [DataEvidence; 8] {
-        std::array::from_fn(|i| self.bursts.get(&addr).map(|burst| burst[i].evidence.clone()).unwrap_or_else(DataEvidence::uninitialized))
+        std::array::from_fn(|i| {
+            self.bursts
+                .get(&addr)
+                .map(|burst| burst[i].evidence.clone())
+                .unwrap_or_else(DataEvidence::uninitialized)
+        })
     }
     /// A full logical beat overwrite is the data recovery boundary. It replaces
     /// prior causes only for this beat; it cannot repair protocol ledger facts.
-    pub fn write_with_evidence(&mut self, addr: BurstAddress, index: u8, beat: Beat, evidence: DataEvidence) -> Result<()> {
+    pub fn write_with_evidence(
+        &mut self,
+        addr: BurstAddress,
+        index: u8,
+        beat: Beat,
+        evidence: DataEvidence,
+    ) -> Result<()> {
         if index >= 8 {
             return Err("BL8 beat index outside 0..8".into());
         }
-        let unknown_mask = evidence.unknown.iter().fold(0, |mask, cause| mask | cause.mask);
+        let unknown_mask = evidence
+            .unknown
+            .iter()
+            .fold(0, |mask, cause| mask | cause.mask);
         if unknown_mask != !beat.known_mask {
             return Err("data evidence does not cover exactly the unknown value bits".into());
         }
         self.bursts.entry(addr).or_default()[index as usize] = StoredBeat {
-            beat: Beat { value: beat.value & beat.known_mask, known_mask: beat.known_mask },
+            beat: Beat {
+                value: beat.value & beat.known_mask,
+                known_mask: beat.known_mask,
+            },
             evidence,
         };
         Ok(())

@@ -4,8 +4,8 @@ use crate::{
     act::Catalog,
     config::{Timing, TransferFailurePolicy, ValidatedConfig, ViolationPolicy},
     contracts::{Evaluation, FactKey, Ledger, ModeSnapshot, OperationPlan},
-    memory::{Beat, BurstAddress, SparseMemory},
     data_trust::DataEvidence,
+    memory::{Beat, BurstAddress, SparseMemory},
     response::{
         Cause, DIAGNOSTIC_SCHEMA, DataRegion, DeviceConsequence, Diagnostic, DiagnosticKind,
         ExecutionResult, Failure, FailureKind, HostAction, ObligationRef, ReportPolicy,
@@ -159,12 +159,28 @@ struct SlotClaim {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Event {
     Batch(InputBatch),
+    SampledWrites {
+        at: SimTime,
+        beats: Vec<crate::write_strobe::ReceivedWriteBeat>,
+    },
     Decode(Issued),
-    ObligationDue { operation: String, index: u8 },
-    Milestone { operation: String, fact: FactKey },
-    PrechargeDone { bank: BankKey, until: u64 },
+    ObligationDue {
+        operation: String,
+        index: u8,
+    },
+    Milestone {
+        operation: String,
+        fact: FactKey,
+    },
+    PrechargeDone {
+        bank: BankKey,
+        until: u64,
+    },
     RefreshAudit,
-    RefreshDone { bank: BankKey, until: u64 },
+    RefreshDone {
+        bank: BankKey,
+        until: u64,
+    },
 }
 impl Event {
     fn causes(&self) -> Vec<Cause> {
@@ -182,6 +198,15 @@ impl Event {
                         index: w.index,
                     })
                 }))
+                .collect(),
+            Self::SampledWrites { beats, .. } => beats
+                .iter()
+                .map(|b| {
+                    Cause::InputBeat(ObligationRef {
+                        operation: b.input.transfer.clone(),
+                        index: b.input.index,
+                    })
+                })
                 .collect(),
             Self::Decode(issued) => vec![Cause::Command {
                 operation: issued.id.clone(),
@@ -488,15 +513,35 @@ impl Simulator {
             operation: operation.into(),
             index,
         };
+        let mut causes = vec![
+            Cause::Command {
+                operation: operation.into(),
+                start: plan.start,
+            },
+            Cause::InputBeat(reference.clone()),
+            Cause::Obligation(reference.clone()),
+        ];
+        let mut rules = vec![crate::contracts::RuleRef::new(
+            "model.write.unknown-data",
+            "SPEC sections 8 and 10: separate value certainty, input evidence and protocol confidence",
+        )];
+        for unknown in &self.memory.read_evidence(address)[index as usize].unknown {
+            if let crate::data_trust::UnknownCause::Sampling(report) = &unknown.cause {
+                let cause = Cause::Sampling(report.clone());
+                if !causes.contains(&cause) {
+                    causes.push(cause);
+                }
+                let rule = crate::contracts::RuleRef::new(&report.rule, &report.source);
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
+            }
+        }
         self.record_diagnostic(Diagnostic {
             schema: DIAGNOSTIC_SCHEMA.into(), id: 0, at: SimTime(self.now),
             kind: DiagnosticKind::DataUncertainty,
-            causes: vec![
-                Cause::Command { operation: operation.into(), start: plan.start },
-                Cause::InputBeat(reference.clone()),
-                Cause::Obligation(reference.clone()),
-            ],
-            rules: vec![crate::contracts::RuleRef::new("model.write.unknown-data", "SPEC sections 8 and 10: value/known_mask and explicit data trust; logical input does not identify a physical X/Z or sampling cause")],
+            causes,
+            rules,
             evidence_complete: true,
             timing: vec![],
             decision: None,
@@ -506,11 +551,19 @@ impl Simulator {
         })
     }
     fn handle_failure(&mut self, failure: Failure, mut causes: Vec<Cause>) -> Result<()> {
-        let continue_transfer = matches!(failure.kind, FailureKind::MissingInput | FailureKind::InvalidWriteInput)
-            && self.config.raw().transfer_failure_policy == TransferFailurePolicy::InvalidateBeatAndContinue;
-        let continue_candidate = matches!(failure.kind, FailureKind::Candidate | FailureKind::Input)
-            && self.config.raw().violation_policy == ViolationPolicy::RejectAndContinue;
-        let host_action = if continue_transfer || continue_candidate {
+        let continue_transfer = matches!(
+            failure.kind,
+            FailureKind::MissingInput
+                | FailureKind::InvalidWriteInput
+                | FailureKind::TerminalWriteInput
+        ) && self.config.raw().transfer_failure_policy
+            == TransferFailurePolicy::InvalidateBeatAndContinue;
+        let continue_candidate = matches!(
+            failure.kind,
+            FailureKind::Candidate | FailureKind::Input | FailureKind::TerminalWriteInput
+        ) && self.config.raw().violation_policy
+            == ViolationPolicy::RejectAndContinue;
+        let host_action = if !self.stopped && (continue_transfer || continue_candidate) {
             HostAction::Continue
         } else {
             HostAction::Stop
@@ -536,7 +589,7 @@ impl Simulator {
                         .collect(),
                 },
             ),
-            FailureKind::Input => (
+            FailureKind::Input | FailureKind::TerminalWriteInput => (
                 DiagnosticKind::InputError,
                 DeviceConsequence::InputEvidenceRejected,
             ),
@@ -553,22 +606,46 @@ impl Simulator {
                 DeviceConsequence::NoRecoveryContract,
             ),
             FailureKind::MissingInput | FailureKind::InvalidWriteInput => {
-                let fault = failure.write_fault.clone().ok_or("internal: WRITE failure without bound evidence")?;
+                let fault = failure
+                    .write_fault
+                    .clone()
+                    .ok_or("internal: WRITE failure without bound evidence")?;
                 let reference = fault.obligation.clone();
                 let plan = self.contracts.get(&reference.operation)?;
                 let address = plan.address;
-                if !plan.is_write() { return Err("internal: external failure refers to a device-owned transfer".into()); }
+                if !plan.is_write() {
+                    return Err(
+                        "internal: external failure refers to a device-owned transfer".into(),
+                    );
+                }
                 rules.push(plan.obligations[reference.index as usize].evidence.clone());
                 rules.push(crate::contracts::RuleRef::new(
                     "model.write.invalidate-beat",
                     "SPEC section 10: digital WRITE fault contract; only known target beat is invalidated; dependent facts remain failed",
                 ));
-                causes.push(Cause::Command { operation: plan.id.clone(), start: plan.start });
+                causes.push(Cause::Command {
+                    operation: plan.id.clone(),
+                    start: plan.start,
+                });
                 causes.push(Cause::Obligation(reference.clone()));
+                if failure.kind == FailureKind::InvalidWriteInput {
+                    causes.push(Cause::InputBeat(reference.clone()));
+                }
                 causes.push(Cause::WriteFault(fault.clone()));
-                let dependent_facts = self.contracts.fail_obligation(fault.clone(), &failure.message)?;
-                self.memory.write_with_evidence(address, reference.index, Beat::default(), DataEvidence::failed(fault))?;
-                let invalidated_data = Some(DataRegion { address, index: reference.index, mask: u32::MAX });
+                let dependent_facts = self
+                    .contracts
+                    .fail_obligation(fault.clone(), &failure.message)?;
+                self.memory.write_with_evidence(
+                    address,
+                    reference.index,
+                    Beat::default(),
+                    DataEvidence::failed(fault),
+                )?;
+                let invalidated_data = Some(DataRegion {
+                    address,
+                    index: reference.index,
+                    mask: u32::MAX,
+                });
                 self.observe(
                     "ObligationFailed",
                     &reference.operation,
@@ -622,9 +699,11 @@ impl Simulator {
                 if !causes.contains(&cause) {
                     causes.push(cause);
                 }
-                for fault in self.contracts.fact_failures(&blocker.producer)? {
-                    let cause = Cause::WriteFault(fault);
-                    if !causes.contains(&cause) { causes.push(cause); }
+                for fault in &blocker.failures {
+                    let cause = Cause::WriteFault(fault.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
                 }
             }
         }
@@ -833,20 +912,12 @@ impl Simulator {
     pub(crate) fn enqueue_sampled_writes(
         &mut self,
         at: SimTime,
-        writes: Vec<WriteInput>,
+        beats: Vec<crate::write_strobe::ReceivedWriteBeat>,
     ) -> Result<()> {
         if self.stopped || self.closed.is_some_and(|t| at.0 <= t) {
             return Err("sampled data at closed frontier".into());
         }
-        self.schedule(
-            at.0,
-            1,
-            Event::Batch(InputBatch {
-                at,
-                commands: vec![],
-                writes,
-            }),
-        )
+        self.schedule(at.0, 1, Event::SampledWrites { at, beats })
     }
     pub fn run_until(&mut self, at: SimTime) -> Result<()> {
         if self.stopped {
@@ -888,13 +959,28 @@ impl Simulator {
                         .map(|w| (w.transfer.as_str(), w.index, w.beat)),
                     self.config.raw().transfer_failure_policy,
                 ),
+                [Event::SampledWrites { at, beats }] => self.contracts.receive_sampled_batch(
+                    *at,
+                    beats,
+                    self.config.raw().transfer_failure_policy,
+                ),
                 _ => Ok(vec![]),
             };
             // Accepted-transfer failures commit before candidate rollback,
             // just like valid evidence for already accepted operations.
             let input_result = match input_result {
                 Ok(failures) => {
-                    for failure in failures { self.handle_failure(failure, vec![])?; }
+                    let mut fatal = None;
+                    for failure in failures {
+                        if let Err(error) = self.handle_failure(failure, vec![])
+                            && fatal.is_none()
+                        {
+                            fatal = Some(error);
+                        }
+                    }
+                    if let Some(error) = fatal {
+                        return Err(error);
+                    }
                     Ok(())
                 }
                 Err(failure) => Err(failure),
@@ -934,6 +1020,7 @@ impl Simulator {
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {
         match event {
             Event::Batch(batch) => self.accept_input(batch),
+            Event::SampledWrites { .. } => Ok(()),
             Event::Decode(issued) => self.commit_decodes(vec![issued]),
             Event::PrechargeDone { bank, until } => {
                 if self.bank(bank) == (BankState::Precharging { until }) {
@@ -963,14 +1050,19 @@ impl Simulator {
             Event::ObligationDue { operation, index } => {
                 let plan = self.contracts.get(&operation).map_err(Failure::internal)?;
                 let (address, write) = (plan.address, plan.is_write());
-                let obligation = plan.obligations.get(index as usize)
+                let obligation = plan
+                    .obligations
+                    .get(index as usize)
                     .ok_or_else(|| Failure::internal("internal: invalid obligation index"))?;
                 if matches!(obligation.status, crate::contracts::Status::Failed { .. }) {
                     if obligation.at != SimTime(self.now) || obligation.failure.is_none() {
-                        return Err(Failure::internal("internal: failed obligation audit has invalid evidence"));
+                        return Err(Failure::internal(
+                            "internal: failed obligation audit has invalid evidence",
+                        ));
                     }
                     return Ok(());
                 }
+                let input_evidence = obligation.input_evidence.clone();
                 let supplied = self
                     .contracts
                     .fulfill(&operation, index, SimTime(self.now))?;
@@ -980,10 +1072,22 @@ impl Simulator {
                     let beat = supplied.ok_or_else(|| {
                         Failure::internal("internal: confirmed write without data")
                     })?;
-                    let evidence = DataEvidence::input(!beat.known_mask,
-                        Some(ObligationRef { operation: operation.clone(), index }),
-                        self.contracts.operation_failures(&operation).map_err(Failure::internal)?);
-                    self.memory.write_with_evidence(address, index, beat, evidence)
+                    let mut evidence = input_evidence.unwrap_or_else(|| {
+                        DataEvidence::input(
+                            !beat.known_mask,
+                            Some(ObligationRef {
+                                operation: operation.clone(),
+                                index,
+                            }),
+                            vec![],
+                        )
+                    });
+                    evidence.protocol_failures = self
+                        .contracts
+                        .operation_failures(&operation)
+                        .map_err(Failure::internal)?;
+                    self.memory
+                        .write_with_evidence(address, index, beat, evidence)
                         .map_err(Failure::internal)?;
                     beat
                 } else {
@@ -1010,14 +1114,25 @@ impl Simulator {
             }
             Event::Milestone { operation, fact } => {
                 let plan = self.contracts.get(&operation).map_err(Failure::internal)?;
-                if matches!(plan.fact(fact).status, crate::contracts::Status::Failed { .. }) {
+                if matches!(
+                    plan.fact(fact).status,
+                    crate::contracts::Status::Failed { .. }
+                ) {
                     if plan.fact(fact).at != SimTime(self.now) {
                         return Err(Failure::internal("internal: invalid failed milestone time"));
                     }
-                    let reference = crate::contracts::FactRef { operation: operation.clone(), fact };
-                    let roots = self.contracts.fact_failures(&reference).map_err(Failure::internal)?;
+                    let reference = crate::contracts::FactRef {
+                        operation: operation.clone(),
+                        fact,
+                    };
+                    let roots = self
+                        .contracts
+                        .fact_failures(&reference)
+                        .map_err(Failure::internal)?;
                     if roots.is_empty() {
-                        return Err(Failure::internal("internal: failed milestone without a causal obligation"));
+                        return Err(Failure::internal(
+                            "internal: failed milestone without a causal obligation",
+                        ));
                     }
                     let detail = serde_json::to_string(&(reference, &plan.fact(fact), roots))
                         .map_err(|e| Failure::internal(e.to_string()))?;

@@ -66,7 +66,7 @@ mutations = [
     ("early_write_recovery", "column_plan.rs", "add(reference, delay)?", "add(reference, delay.saturating_sub(ck))?"),
     ("bank_scope_widened", "column_plan.rs", "scope: Scope::Bank(bank),", "scope: Scope::Channel,"),
     ("bank_scope_displaced", "column_plan.rs", "scope: Scope::Bank(bank),", "scope: Scope::Bank(BankKey { bank: bank.bank ^ 1, ..bank }),"),
-    ("missing_beat_deadline", "device.rs", "for obligation in &plan.obligations {", "for obligation in plan.obligations.iter().filter(|o| o.index != 7) {"),
+    ("missing_beat_deadline", "device.rs", "for obligation in &plan.obligations {\n                    prepared.events.push((", "for obligation in plan.obligations.iter().filter(|o| o.index != 7) {\n                    prepared.events.push(("),
     ("table33_requirement_removed", "column_plan.rs", "if !input.write {", "if false {"),
     ("adjacent_windows_conflict", "contracts.rs", "a < d && c < b", "a <= d && c <= b"),
     ("state_predicates_not_connected", "device.rs", "crate::transaction::check_peers(&states)?;", "let _ = &states;"),
@@ -91,12 +91,12 @@ mutations = [
     ('duplicate_payload_first_wins', 'contracts.rs', 'beats.len() != 1 || obligation.supplied.is_some()', 'obligation.supplied.is_some()'),
     ('failed_milestone_is_executed', 'device.rs', 'if matches!(\n                    plan.fact(fact).status,\n                    crate::contracts::Status::Failed { .. }\n                ) {', 'if false {'),
     ('read_data_causes_dropped', 'device.rs', 'self.observations.last_mut().unwrap().data_evidence = Some(evidence);', 'self.observations.last_mut().unwrap().data_evidence = None;'),
-    ('physical_sampling_cause_dropped', 'contracts.rs', 'obligation.input_evidence = Some(evidence);', 'obligation.input_evidence = None;'),
+    ('physical_sampling_cause_dropped', 'contracts.rs', 'obligation.input_evidence = Some(evidence.clone());', 'obligation.input_evidence = None;'),
     ('old_data_causes_survive_legal_overwrite', 'memory.rs', 'self.bursts.entry(addr).or_default()[index as usize] = StoredBeat {', 'let evidence = self.bursts.get(&addr).map_or(evidence.clone(), |burst| burst[index as usize].evidence.clone());\n        self.bursts.entry(addr).or_default()[index as usize] = StoredBeat {'),
-    ('cross_operation_failure_roots_dropped', 'contracts.rs', 'close.start == reference.fact', 'false'),
+    ('cross_operation_failure_roots_dropped', 'contracts.rs', 'close.start == reference.fact\n        {\n            for dependency in &close.dependencies {', 'false\n        {\n            for dependency in &close.dependencies {'),
     ('later_batch_error_revives_fatal_state', 'device.rs', 'if !self.stopped && (continue_transfer || continue_candidate) {', 'if continue_transfer || continue_candidate {'),
     ('later_beats_lose_protocol_confidence', 'device.rs', '                    evidence.protocol_failures = self\n                        .contracts\n                        .operation_failures(&operation)\n                        .map_err(Failure::internal)?;', '                    evidence.protocol_failures = vec![];'),
-    ('fault_erases_another_confirmed_beat', 'device.rs', 'self.memory.write_with_evidence(\n                    address,\n                    reference.index,\n                    Beat::default(),\n                    DataEvidence::failed(fault),\n                )?;', 'self.memory.write_with_evidence(\n                    address,\n                    0,\n                    Beat::default(),\n                    DataEvidence::failed(fault),\n                )?;'),
+    ('fault_erases_another_confirmed_beat', 'device.rs', 'self.memory\n                    .write_with_evidence(address, reference.index, beat, metadata)?;', 'self.memory\n                    .write_with_evidence(address, 0, beat, metadata)?;'),
 ]
 results = []
 for name, filename, before, after in mutations:

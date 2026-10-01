@@ -63,7 +63,7 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-3");
+        hash.update(b"hbm3-command-view-4");
         hash.update(
             bincode::serialize(&(
                 &self.config,
@@ -432,6 +432,12 @@ impl Simulator {
                 for reference in references {
                     for fault in self.contracts.fact_failures(&reference)? {
                         let cause = Cause::WriteFault(fault);
+                        if !causes.contains(&cause) {
+                            causes.push(cause);
+                        }
+                    }
+                    for fault in self.contracts.fact_physical_failures(&reference)? {
+                        let cause = Cause::PhysicalWrite(fault);
                         if !causes.contains(&cause) {
                             causes.push(cause);
                         }

@@ -325,6 +325,7 @@ impl ActPinSession {
                         .extend(updates.iter().filter(|d| d.pin.starts_with("DQ")).cloned());
                 }
             }
+            let mut physical_faults = vec![];
             let mut writes = std::collections::BTreeMap::<
                 SimTime,
                 Vec<crate::write_strobe::ReceivedWriteBeat>,
@@ -374,7 +375,19 @@ impl ActPinSession {
                     }
                 }
                 if let Some(receiver) = &mut self.write_receivers[pc] {
-                    let output = receiver.advance(at, updates)?;
+                    let output = match receiver.advance(at, updates) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            let Some(fault) = receiver.last_fault().cloned() else {
+                                return Err(error);
+                            };
+                            physical_faults.push((fault, error));
+                            crate::write_strobe::WriteStrobeBatch {
+                                beats: receiver.take_confirmed_before_fault(),
+                                completed: false,
+                            }
+                        }
+                    };
                     for beat in output.beats {
                         if beat.lane_reports.iter().any(|l| !l.faults.is_empty()) {
                             self.pin_observations.push(Observation {
@@ -551,7 +564,12 @@ impl ActPinSession {
                 }
             }
 
-            if let Some(confirmed) = at.0.checked_sub(self.hold.0) {
+            if let Some(mut confirmed) = at.0.checked_sub(self.hold.0) {
+                for (fault, _) in &physical_faults {
+                    if let Some(expected) = fault.expected_at {
+                        confirmed = confirmed.min(expected.0.saturating_sub(1));
+                    }
+                }
                 self.core.run_until(SimTime(confirmed))?;
                 self.confirmed_until = Some(SimTime(confirmed));
                 if self.read_config.is_some() {
@@ -613,6 +631,13 @@ impl ActPinSession {
                         }
                     }
                 }
+            }
+            if !physical_faults.is_empty() {
+                let message = physical_faults[0].1.clone();
+                for (fault, _) in physical_faults {
+                    self.core.fail_physical_write(fault)?;
+                }
+                return Err(message);
             }
             Ok(())
         })();

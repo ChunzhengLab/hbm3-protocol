@@ -8,6 +8,8 @@ pub enum WriteFaultKind {
     Missing,
     Duplicate,
     Mistimed,
+    Strobe,
+    Sampling,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteFault {
@@ -15,6 +17,8 @@ pub struct WriteFault {
     pub kind: WriteFaultKind,
     pub expected_at: SimTime,
     pub detected_at: SimTime,
+    pub physical: Option<crate::write_strobe::PhysicalWriteFault>,
+    pub sampling: Vec<crate::sampling::SampleReport>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnknownCause {
@@ -38,6 +42,7 @@ pub struct DataEvidence {
     /// This can be nonempty even when every value bit is known. It must never
     /// be encoded by clearing known_mask or disappear merely as time passes.
     pub protocol_failures: Vec<WriteFault>,
+    pub physical_failures: Vec<crate::write_strobe::PhysicalWriteFault>,
 }
 impl DataEvidence {
     pub fn uninitialized() -> Self {
@@ -47,6 +52,7 @@ impl DataEvidence {
                 cause: UnknownCause::Uninitialized,
             }],
             protocol_failures: vec![],
+            physical_failures: vec![],
         }
     }
     pub fn input(
@@ -64,6 +70,7 @@ impl DataEvidence {
                 }]
             },
             protocol_failures,
+            physical_failures: vec![],
         }
     }
     pub fn sampled(
@@ -90,6 +97,7 @@ impl DataEvidence {
         Ok(Self {
             unknown,
             protocol_failures: vec![],
+            physical_failures: vec![],
         })
     }
     pub fn failed(fault: WriteFault) -> Self {
@@ -98,6 +106,7 @@ impl DataEvidence {
                 mask: u32::MAX,
                 cause: UnknownCause::TransferFailure(fault.clone()),
             }],
+            physical_failures: fault.physical.clone().into_iter().collect(),
             protocol_failures: vec![fault],
         }
     }

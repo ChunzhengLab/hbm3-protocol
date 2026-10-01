@@ -550,3 +550,375 @@ fn write_ap_from_column_pins_preserves_data_and_finishes_recovery() {
         );
     }
 }
+
+#[test]
+fn wdqs_failures_reach_core_facts_without_erasing_confirmed_data_or_other_pc() {
+    use hbm3_model::{
+        contracts::{FactKey, Status},
+        response::{DeviceConsequence, DiagnosticKind, HostAction},
+        write_strobe::StrobeFaultKind,
+    };
+    // Figure 40: first WDQS edge at WRITE+WL-1, data on edges 4..11.
+    // Include preamble, first/middle data and postamble, after DataEnd confirmed.
+    for edge in [0u64, 4, 7, 14, 15] {
+        let failed_at = 16 * CK + edge * CK / 4;
+        let confirmed_count = edge.saturating_sub(4).min(8) as usize;
+        let mut input = events(false, false);
+        input
+            .get_mut(&failed_at)
+            .unwrap()
+            .retain(|d| !d.pin.starts_with("WDQS0_"));
+        let mut s = session();
+        for (at, drives) in input {
+            let result = s.advance(SimTime(at), &drives);
+            if at == failed_at {
+                assert!(result.unwrap_err().contains("missing WDQS"));
+                break;
+            }
+            result.unwrap();
+        }
+        let state = s.inspect_core();
+        assert!(state.stopped && s.stopped());
+        assert_eq!(state.now, s.confirmed_until().unwrap());
+        assert!(state.now < SimTime(failed_at));
+        let own = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+        let other = state.operations.iter().find(|p| p.address.pc == 1).unwrap();
+        let fault = &own.physical_failures[0];
+        assert_eq!(fault.kind, StrobeFaultKind::MissingEdge);
+        assert_eq!(fault.expected_at, Some(SimTime(failed_at)));
+        assert_eq!(fault.detected_at, SimTime(failed_at));
+        assert_eq!(fault.operations, vec![own.id.clone()]);
+        assert!(fault.source.contains("Figures 40-42"));
+        assert!(other.physical_failures.is_empty());
+        assert!(
+            s.read_memory_evidence(address(1))
+                .iter()
+                .all(|e| e.physical_failures.is_empty())
+        );
+        for index in 0..8 {
+            let beat = s.read_memory(address(0))[index];
+            if index < confirmed_count {
+                assert_eq!(own.obligations[index].status, Status::Confirmed);
+                assert_eq!(beat.value, 100 + index as u32);
+                assert_eq!(beat.known_mask, u32::MAX);
+            } else {
+                assert!(matches!(
+                    own.obligations[index].status,
+                    Status::Failed { .. }
+                ));
+                assert_eq!(beat.known_mask, 0);
+            }
+            assert_eq!(
+                s.read_memory_evidence(address(0))[index].physical_failures,
+                vec![fault.clone()]
+            );
+        }
+        if edge >= 14 {
+            assert_eq!(own.fact(FactKey::DataEnd).status, Status::Confirmed);
+        } else {
+            assert!(matches!(
+                own.fact(FactKey::DataEnd).status,
+                Status::Failed { .. }
+            ));
+        }
+        assert!(matches!(
+            own.fact(FactKey::RowCloseReady).status,
+            Status::Failed { .. }
+        ));
+        let d = state
+            .diagnostics
+            .iter()
+            .find(|d| d.kind == DiagnosticKind::ExternalObligationFailed)
+            .unwrap();
+        assert_eq!(d.at, SimTime(failed_at));
+        assert_eq!(d.host_action, HostAction::Stop);
+        let DeviceConsequence::PhysicalWriteFailed {
+            failed_obligations, ..
+        } = &d.consequence
+        else {
+            panic!("wrong physical response")
+        };
+        assert_eq!(failed_obligations.len(), 8 - confirmed_count);
+        let bytes = s.snapshot_bytes("physical-fault").unwrap();
+        let mut restored = ActPinSession::from_snapshot_bytes(&bytes, "physical-fault").unwrap();
+        assert_eq!(bytes, restored.snapshot_bytes("physical-fault").unwrap());
+        assert!(restored.advance(SimTime(failed_at + 1), &[]).is_err());
+    }
+}
+
+#[test]
+fn shared_train_fault_scope_excludes_an_earlier_completed_write() {
+    use hbm3_model::contracts::Status;
+    for failed_at in [17 * CK + CK / 2, 19 * CK + CK / 2] {
+        let mut input = events_mode(false, false, true);
+        input
+            .get_mut(&failed_at)
+            .unwrap()
+            .retain(|d| !d.pin.starts_with("WDQS0_"));
+        let mut s = session();
+        for (at, drives) in input {
+            let result = s.advance(SimTime(at), &drives);
+            if at == failed_at {
+                assert!(result.is_err());
+                break;
+            }
+            result.unwrap();
+        }
+        let state = s.inspect_core();
+        let first = state
+            .operations
+            .iter()
+            .find(|p| p.address.bank == 0)
+            .unwrap();
+        let second = state
+            .operations
+            .iter()
+            .find(|p| p.address.bank == 4)
+            .unwrap();
+        assert_eq!(second.physical_failures.len(), 1);
+        if failed_at > 18 * CK + 3 * CK / 4 {
+            assert!(first.physical_failures.is_empty());
+            assert!(
+                first
+                    .obligations
+                    .iter()
+                    .all(|o| o.status == Status::Confirmed)
+            );
+            assert!(
+                s.read_memory_evidence(address(0))
+                    .iter()
+                    .all(|e| e.physical_failures.is_empty())
+            );
+            assert_eq!(
+                second.physical_failures[0].operations,
+                vec![second.id.clone()]
+            );
+        } else {
+            assert_eq!(first.physical_failures.len(), 1);
+            assert_eq!(first.physical_failures[0], second.physical_failures[0]);
+            assert_eq!(first.physical_failures[0].operations.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn dq_setup_and_hold_fail_the_obligation_at_discovery_and_preserve_unaffected_lanes() {
+    use hbm3_model::{
+        contracts::{FactKey, Status},
+        data_trust::WriteFaultKind,
+        response::{DeviceConsequence, DiagnosticKind},
+        sampling::SampleFault,
+    };
+    for hold in [false, true] {
+        let mut input = events(false, false);
+        let change_at = if hold {
+            17 * CK + 5_000
+        } else {
+            17 * CK - 5_000
+        };
+        input
+            .entry(change_at)
+            .or_default()
+            .push(drive("DQ0".into(), true));
+        let mut s = session();
+        for (at, drives) in input {
+            let result = s.advance(SimTime(at), &drives);
+            if at < 17 * CK + 10_000 {
+                result.unwrap();
+                assert!(!s.stopped());
+            } else {
+                assert!(result.unwrap_err().contains("setup/hold"));
+                break;
+            }
+        }
+        let state = s.inspect_core();
+        assert!(state.stopped && s.stopped());
+        let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+        assert!(matches!(plan.obligations[0].status, Status::Failed { .. }));
+        let fault = plan.obligations[0].failure.as_ref().unwrap();
+        assert_eq!(fault.kind, WriteFaultKind::Sampling);
+        assert_eq!(fault.expected_at, SimTime(17 * CK));
+        assert_eq!(fault.detected_at, SimTime(17 * CK + 10_000));
+        assert_eq!(fault.sampling.len(), 1);
+        assert!(fault.sampling[0].faults.iter().any(|f| if hold {
+            matches!(f, SampleFault::Hold { .. })
+        } else {
+            matches!(f, SampleFault::Setup { .. })
+        }));
+        assert_eq!(s.read_memory(address(0))[0].known_mask, !1);
+        assert_eq!(s.read_memory(address(0))[0].value, 100);
+        assert!(matches!(
+            plan.fact(FactKey::DataEnd).status,
+            Status::Failed { .. }
+        ));
+        let diagnostic = state
+            .diagnostics
+            .iter()
+            .find(|d| d.kind == DiagnosticKind::ExternalObligationFailed)
+            .unwrap();
+        assert_eq!(diagnostic.at, SimTime(17 * CK + 10_000));
+        let DeviceConsequence::ObligationFailed {
+            invalidated_data: Some(region),
+            ..
+        } = &diagnostic.consequence
+        else {
+            panic!("wrong sampling consequence")
+        };
+        assert_eq!(region.mask, 1);
+        let bytes = s.snapshot_bytes("sample-fault").unwrap();
+        let restored = ActPinSession::from_snapshot_bytes(&bytes, "sample-fault").unwrap();
+        assert_eq!(bytes, restored.snapshot_bytes("sample-fault").unwrap());
+    }
+}
+
+#[test]
+fn write_ap_postamble_fault_keeps_confirmed_data_and_fails_future_close() {
+    use hbm3_model::contracts::{FactKey, Status};
+    let c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
+    let mut s = ActPinSession::with_write_data(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic WRITE/AP physical fault".into(),
+    )
+    .unwrap();
+    let mut input = events(false, false);
+    // Table 31: C3 on the first rising edge requests WRITE with AP.
+    for d in input.get_mut(&(13 * CK - 20_000)).unwrap() {
+        if d.pin == "C3" {
+            d.value = Logic::One;
+        }
+    }
+    let failed_at = 19 * CK + CK / 2;
+    input
+        .get_mut(&failed_at)
+        .unwrap()
+        .retain(|d| !d.pin.starts_with("WDQS0_"));
+    for (at, drives) in input {
+        let result = s.advance(SimTime(at), &drives);
+        if at == failed_at {
+            assert!(result.is_err());
+            break;
+        }
+        result.unwrap();
+    }
+    let state = s.inspect_core();
+    let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+    assert!(plan.scheduled_close.is_some());
+    assert_eq!(plan.fact(FactKey::DataEnd).status, Status::Confirmed);
+    assert!(matches!(
+        plan.fact(FactKey::AutoPrechargeStart).status,
+        Status::Failed { .. }
+    ));
+    assert!(matches!(
+        plan.fact(FactKey::AutoPrechargeDone).status,
+        Status::Failed { .. }
+    ));
+    assert!(
+        s.read_memory(address(0))
+            .iter()
+            .all(|b| b.known_mask == u32::MAX)
+    );
+    assert!(
+        !s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "AutoPrechargeStarted")
+    );
+}
+
+#[test]
+fn hold_confirmation_in_the_failing_batch_is_preserved_on_both_pcs() {
+    use hbm3_model::contracts::Status;
+    let mut input = events(false, false);
+    input.remove(&(18 * CK + 10_000));
+    input.remove(&(18 * CK + CK / 4 - 20_000));
+    let failed_at = 18 * CK + CK / 4;
+    input
+        .get_mut(&failed_at)
+        .unwrap()
+        .retain(|d| !d.pin.starts_with("WDQS0_"));
+    let mut s = session();
+    for (at, drives) in input {
+        let result = s.advance(SimTime(at), &drives);
+        if at == failed_at {
+            assert!(result.is_err());
+            break;
+        }
+        result.unwrap();
+    }
+    let state = s.inspect_core();
+    let own = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+    let other = state.operations.iter().find(|p| p.address.pc == 1).unwrap();
+    assert_eq!(own.obligations[4].status, Status::Confirmed);
+    assert_eq!(other.obligations[0].status, Status::Confirmed);
+    assert_eq!(s.read_memory(address(0))[4].value, 104);
+    assert_eq!(s.read_memory(address(1))[0].value, 200);
+    assert!(
+        s.read_memory_evidence(address(1))[0]
+            .physical_failures
+            .is_empty()
+    );
+}
+
+#[test]
+fn invalid_differential_wdqs_keeps_its_physical_cause_in_core_response() {
+    use hbm3_model::write_strobe::StrobeFaultKind;
+    let mut input = events(false, false);
+    for drive in input.get_mut(&(16 * CK)).unwrap() {
+        if drive.pin == "WDQS0_c" {
+            drive.value = Logic::One;
+        }
+    }
+    let mut s = session();
+    for (at, drives) in input {
+        let result = s.advance(SimTime(at), &drives);
+        if at == 16 * CK {
+            assert!(result.unwrap_err().contains("differential WDQS"));
+            break;
+        }
+        result.unwrap();
+    }
+    let state = s.inspect_core();
+    let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+    assert_eq!(
+        plan.physical_failures[0].kind,
+        StrobeFaultKind::InvalidDifferential
+    );
+    assert_eq!(plan.physical_failures[0].actual_edge, None);
+    assert!(state.stopped);
+}
+
+#[test]
+fn late_wdqs_discovery_keeps_physical_deadline_distinct_from_logical_audit() {
+    use hbm3_model::response::DeviceConsequence;
+    let expected = 17 * CK + CK / 4;
+    let detected = expected + 10_000;
+    let mut input = events(false, false);
+    input.remove(&expected);
+    let mut s = session();
+    for (at, drives) in input {
+        let result = s.advance(SimTime(at), &drives);
+        if at == detected {
+            assert!(result.unwrap_err().contains("missing WDQS"));
+            break;
+        }
+        result.unwrap();
+    }
+    let state = s.inspect_core();
+    let fault = &state
+        .operations
+        .iter()
+        .find(|p| p.address.pc == 0)
+        .unwrap()
+        .physical_failures[0];
+    assert_eq!(fault.expected_at, Some(SimTime(expected)));
+    assert_eq!(fault.detected_at, SimTime(detected));
+    assert_eq!(state.now, SimTime(expected - 1));
+    assert!(
+        state
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d.consequence, DeviceConsequence::PhysicalWriteFailed { .. }))
+    );
+}

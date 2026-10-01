@@ -550,6 +550,81 @@ impl Simulator {
             message: format!("WRITE data committed with unknown bits 0x{mask:08x}; remaining operation effects retained; not a parity/AERR report"),
         })
     }
+    /// The physical adapter owns WDQS timing. The core consumes its typed
+    /// failure against accepted plans, without recomputing a strobe formula or
+    /// pretending to roll its logical confirmation frontier back or forward.
+    pub(crate) fn fail_physical_write(
+        &mut self,
+        fault: crate::write_strobe::PhysicalWriteFault,
+    ) -> Result<()> {
+        self.stopped = true;
+        let (failed, dependent_facts) = match self.contracts.fail_physical(&fault) {
+            Ok(effects) => effects,
+            Err(error) => {
+                return self
+                    .handle_failure(Failure::internal(error), vec![Cause::PhysicalWrite(fault)]);
+            }
+        };
+        let mut causes = vec![Cause::PhysicalWrite(fault.clone())];
+        let mut invalidated_data = vec![];
+        let mut failed_obligations = vec![];
+        for id in &fault.operations {
+            let plan = self.contracts.get(id)?;
+            causes.push(Cause::Command {
+                operation: id.clone(),
+                start: plan.start,
+            });
+            let address = plan.address;
+            let values = self.memory.read(address);
+            let evidence = self.memory.read_evidence(address);
+            // Value certainty is preserved for confirmed beats, including a
+            // postamble failure discovered after all data has been committed.
+            for obligation in &plan.obligations {
+                if obligation.status == crate::contracts::Status::Confirmed {
+                    let mut metadata = evidence[obligation.index as usize].clone();
+                    if !metadata.physical_failures.contains(&fault) {
+                        metadata.physical_failures.push(fault.clone());
+                    }
+                    self.memory.write_with_evidence(
+                        address,
+                        obligation.index,
+                        values[obligation.index as usize],
+                        metadata,
+                    )?;
+                }
+            }
+        }
+        for failure in failed {
+            let address = self.contracts.get(&failure.obligation.operation)?.address;
+            causes.push(Cause::Obligation(failure.obligation.clone()));
+            failed_obligations.push(failure.obligation.clone());
+            let region = DataRegion {
+                address,
+                index: failure.obligation.index,
+                mask: u32::MAX,
+            };
+            self.memory.write_with_evidence(
+                address,
+                region.index,
+                Beat::default(),
+                DataEvidence::failed(failure),
+            )?;
+            invalidated_data.push(region);
+        }
+        self.record_diagnostic(Diagnostic {
+            schema: DIAGNOSTIC_SCHEMA.into(), id: 0, at: fault.detected_at,
+            kind: DiagnosticKind::ExternalObligationFailed, causes,
+            rules: vec![crate::contracts::RuleRef::new("WRITE.WDQS", &fault.source),
+                crate::contracts::RuleRef::new("model.write.abort-physical-train", "SPEC section 10: stop at physical WRITE fault; preserve confirmed effects, fail unfinished scoped work; no physical continuation contract")],
+            evidence_complete: true,
+            consequence: DeviceConsequence::PhysicalWriteFailed { fault: fault.clone(), failed_obligations, dependent_facts, invalidated_data },
+            host_action: HostAction::Stop,
+            message: format!("physical WRITE {:?} at {} fs; accepted train effects retained and unfinished work failed", fault.kind, fault.detected_at.0),
+            timing: vec![], decision: None,
+        })?;
+        self.observations.last_mut().unwrap().at = fault.detected_at;
+        Ok(())
+    }
     fn handle_failure(&mut self, failure: Failure, mut causes: Vec<Cause>) -> Result<()> {
         let continue_transfer = matches!(
             failure.kind,
@@ -608,7 +683,8 @@ impl Simulator {
             FailureKind::MissingInput | FailureKind::InvalidWriteInput => {
                 let fault = failure
                     .write_fault
-                    .clone()
+                    .as_deref()
+                    .cloned()
                     .ok_or("internal: WRITE failure without bound evidence")?;
                 let reference = fault.obligation.clone();
                 let plan = self.contracts.get(&reference.operation)?;
@@ -635,16 +711,24 @@ impl Simulator {
                 let dependent_facts = self
                     .contracts
                     .fail_obligation(fault.clone(), &failure.message)?;
-                self.memory.write_with_evidence(
-                    address,
-                    reference.index,
-                    Beat::default(),
-                    DataEvidence::failed(fault),
-                )?;
+                for report in &fault.sampling {
+                    causes.push(Cause::Sampling(report.clone()));
+                    let rule = crate::contracts::RuleRef::new(&report.rule, &report.source);
+                    if !rules.contains(&rule) {
+                        rules.push(rule);
+                    }
+                }
+                let (beat, metadata) = failure
+                    .confirmed_data
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| (Beat::default(), DataEvidence::failed(fault)));
+                self.memory
+                    .write_with_evidence(address, reference.index, beat, metadata)?;
                 let invalidated_data = Some(DataRegion {
                     address,
                     index: reference.index,
-                    mask: u32::MAX,
+                    mask: !beat.known_mask,
                 });
                 self.observe(
                     "ObligationFailed",
@@ -705,13 +789,24 @@ impl Simulator {
                         causes.push(cause);
                     }
                 }
+                for fault in &blocker.physical_failures {
+                    let cause = Cause::PhysicalWrite(fault.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
             }
         }
         evidence_complete |= !failure.timing.is_empty() || failure.decision.is_some();
+        let diagnostic_at = failure
+            .write_fault
+            .as_ref()
+            .filter(|f| f.kind == crate::data_trust::WriteFaultKind::Sampling)
+            .map_or(SimTime(self.now), |f| f.detected_at);
         self.record_diagnostic(Diagnostic {
             schema: DIAGNOSTIC_SCHEMA.into(),
             id: 0,
-            at: SimTime(self.now),
+            at: diagnostic_at,
             kind,
             causes,
             rules,
@@ -722,6 +817,7 @@ impl Simulator {
             timing: failure.timing,
             decision: failure.decision,
         })?;
+        self.observations.last_mut().unwrap().at = diagnostic_at;
         self.observe("Violation", "", failure.message.clone(), None, None);
         if self.stopped {
             Err(failure.message)

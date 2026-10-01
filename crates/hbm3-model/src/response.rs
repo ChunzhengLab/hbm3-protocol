@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.5";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.6";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -43,6 +43,7 @@ pub enum Cause {
     Fact(FactRef),
     WriteFault(crate::data_trust::WriteFault),
     Sampling(crate::sampling::SampleReport),
+    PhysicalWrite(crate::write_strobe::PhysicalWriteFault),
     TimingReference(crate::timing::TimingEvent),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +67,12 @@ pub enum DeviceConsequence {
     DataCommitted {
         obligation: ObligationRef,
         unknown: DataRegion,
+    },
+    PhysicalWriteFailed {
+        fault: crate::write_strobe::PhysicalWriteFault,
+        failed_obligations: Vec<ObligationRef>,
+        dependent_facts: Vec<FactRef>,
+        invalidated_data: Vec<DataRegion>,
     },
     InputEvidenceRejected,
     NoRecoveryContract,
@@ -104,7 +111,8 @@ pub(crate) enum FailureKind {
 pub(crate) struct Failure {
     pub kind: FailureKind,
     pub message: String,
-    pub write_fault: Option<crate::data_trust::WriteFault>,
+    pub write_fault: Option<Box<crate::data_trust::WriteFault>>,
+    pub confirmed_data: Option<Box<(crate::memory::Beat, crate::data_trust::DataEvidence)>>,
     pub timing: Vec<crate::timing::Violation>,
     pub decision: Option<Box<crate::decision::CommandDecision>>,
 }
@@ -112,6 +120,7 @@ impl Failure {
     pub fn decision(decision: crate::decision::CommandDecision) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::Candidate,
             message: decision.message(),
             timing: decision.timing.violations.clone(),
@@ -122,6 +131,7 @@ impl Failure {
     pub fn candidate(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::Candidate,
             message: message.into(),
             timing: vec![],
@@ -131,6 +141,7 @@ impl Failure {
     pub fn input(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::Input,
             message: message.into(),
             timing: vec![],
@@ -140,6 +151,7 @@ impl Failure {
     pub fn missing_input(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::MissingInput,
             message: message.into(),
             timing: vec![],
@@ -149,7 +161,7 @@ impl Failure {
     pub fn invalid_write(message: impl Into<String>, fault: crate::data_trust::WriteFault) -> Self {
         Self {
             kind: FailureKind::InvalidWriteInput,
-            write_fault: Some(fault),
+            write_fault: Some(Box::new(fault)),
             ..Self::input(message)
         }
     }
@@ -165,13 +177,14 @@ impl Failure {
     ) -> Self {
         Self {
             kind: FailureKind::TerminalWriteInput,
-            write_fault: fault,
+            write_fault: fault.map(Box::new),
             ..Self::input(message)
         }
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::Internal,
             message: message.into(),
             timing: vec![],
@@ -181,6 +194,7 @@ impl Failure {
     pub fn refresh(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::Refresh,
             message: message.into(),
             timing: vec![],
@@ -190,6 +204,7 @@ impl Failure {
     pub fn timing(violations: Vec<crate::timing::Violation>) -> Self {
         Self {
             write_fault: None,
+            confirmed_data: None,
             kind: FailureKind::Candidate,
             message: violations
                 .iter()

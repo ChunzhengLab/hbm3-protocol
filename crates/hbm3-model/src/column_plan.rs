@@ -112,6 +112,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
         requirements: vec![],
         scheduled_close: None,
         cancellation: None,
+        physical_failures: vec![],
     };
     plan.add_fact(FactKey::DataStart, first, vec![], burst_rule.clone());
     // E is the exclusive end of the data interval, not the eighth sample.

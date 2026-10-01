@@ -9,6 +9,29 @@ use crate::{
     sampling::SampleReport,
     types::{SimDuration, SimTime},
 };
+/// Physical evidence retains its detection time independently of the logical
+/// confirmation frontier. Only unfinished members of this shared train are
+/// affected; an earlier completed train member is not retroactively failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StrobeFaultKind {
+    MissingEdge,
+    UnexpectedPhase,
+    ExtraEdge,
+    InvalidDifferential,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhysicalWriteFault {
+    pub kind: StrobeFaultKind,
+    pub operations: Vec<String>,
+    pub expected_at: Option<SimTime>,
+    pub expected_edge: Option<Edge>,
+    pub actual_edge: Option<Edge>,
+    pub detected_at: SimTime,
+    pub ck_fs: u64,
+    pub wl_cycles: u64,
+    pub dqss_fs: i64,
+    pub source: String,
+}
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeConfig {
     pub ck: SimDuration,
@@ -41,6 +64,9 @@ pub struct WriteStrobeReceiver {
     frontier: Option<SimTime>,
     completed: bool,
     stopped: bool,
+    contracts: std::collections::BTreeMap<String, (SimTime, SimTime)>,
+    last_fault: Option<PhysicalWriteFault>,
+    confirmed_before_fault: Vec<ReceivedWriteBeat>,
 }
 impl WriteStrobeReceiver {
     pub fn new(transfer: String, command_at: SimTime, config: WriteStrobeConfig) -> Result<Self> {
@@ -122,7 +148,13 @@ impl WriteStrobeReceiver {
             first_edge: SimTime(first),
             expected,
             data_slots,
-            ids: std::collections::BTreeSet::from([transfer]),
+            ids: std::collections::BTreeSet::from([transfer.clone()]),
+            contracts: std::collections::BTreeMap::from([(
+                transfer,
+                (SimTime(first), SimTime(end)),
+            )]),
+            last_fault: None,
+            confirmed_before_fault: vec![],
             frontier: None,
             completed: false,
             stopped: false,
@@ -157,10 +189,62 @@ impl WriteStrobeReceiver {
         }
         self.expected.extend(candidate.expected);
         self.data_slots.extend(candidate.data_slots);
+        self.contracts.extend(candidate.contracts);
         self.ids.insert(transfer);
         Ok(())
     }
 
+    pub(crate) fn take_confirmed_before_fault(&mut self) -> Vec<ReceivedWriteBeat> {
+        std::mem::take(&mut self.confirmed_before_fault)
+    }
+    pub fn last_fault(&self) -> Option<&PhysicalWriteFault> {
+        self.last_fault.as_ref()
+    }
+    fn physical_failure(
+        &mut self,
+        at: SimTime,
+        kind: StrobeFaultKind,
+        actual_edge: Option<Edge>,
+        message: String,
+    ) -> String {
+        let expected = self
+            .expected
+            .first_key_value()
+            .map(|(at, edge)| (*at, *edge));
+        let reference = expected.map_or(at, |(t, _)| t);
+        let mut operations: Vec<_> = self
+            .contracts
+            .iter()
+            .filter(|(_, (_, end))| *end >= reference)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if operations.is_empty()
+            && let Some(last) = self.contracts.values().map(|(_, end)| *end).max()
+        {
+            operations = self
+                .contracts
+                .iter()
+                .filter(|(_, (_, end))| *end == last)
+                .map(|(id, _)| id.clone())
+                .collect();
+        }
+        self.last_fault = Some(PhysicalWriteFault {
+            kind,
+            operations,
+            expected_at: expected.map(|(t, _)| t),
+            expected_edge: expected.map(|(_, edge)| edge),
+            actual_edge,
+            detected_at: at,
+            ck_fs: self.config.ck.0,
+            wl_cycles: self.config.wl,
+            dqss_fs: self.config.dqss_fs,
+            source: format!(
+                "JESD238B.01 section 6.3.3.3; Figures 40-42; {}",
+                self.config.source
+            ),
+        });
+        message
+    }
     pub fn stopped(&self) -> bool {
         self.stopped
     }
@@ -179,57 +263,81 @@ impl WriteStrobeReceiver {
         }
         let batch = self.sampler.advance(at, drives)?;
         self.frontier = Some(at);
+        let mut beats = Vec::new();
+        for frame in batch.frames {
+            if let Some((transfer, index)) = self.data_slots.remove(&frame.at) {
+                let mut beat = Beat::default();
+                for (lane, report) in frame.lanes.iter().enumerate() {
+                    if let Some(value) = report.value.filter(|_| report.faults.is_empty()) {
+                        beat.known_mask |= 1 << lane;
+                        if value {
+                            beat.value |= 1 << lane;
+                        }
+                    }
+                }
+                beats.push(ReceivedWriteBeat {
+                    at: frame.at,
+                    confirmed_at: frame.confirmed_at,
+                    input: WriteInput {
+                        transfer,
+                        index,
+                        beat,
+                    },
+                    lane_reports: frame.lanes,
+                });
+            }
+        }
         let result = (|| {
             if batch.invalid_clock {
-                return Err("invalid differential WDQS".into());
+                return Err(self.physical_failure(
+                    at,
+                    StrobeFaultKind::InvalidDifferential,
+                    batch.edge,
+                    "invalid differential WDQS".into(),
+                ));
             }
             if let Some((&expected, &polarity)) = self.expected.first_key_value() {
                 if at > expected || (at == expected && batch.edge.is_none()) {
-                    return Err(format!("missing WDQS edge at {} fs", expected.0));
+                    return Err(self.physical_failure(
+                        at,
+                        StrobeFaultKind::MissingEdge,
+                        batch.edge,
+                        format!("missing WDQS edge at {} fs", expected.0),
+                    ));
                 }
                 if let Some(edge) = batch.edge {
                     if at != expected || edge != polarity {
-                        return Err("unexpected WDQS phase or polarity".into());
+                        return Err(self.physical_failure(
+                            at,
+                            StrobeFaultKind::UnexpectedPhase,
+                            Some(edge),
+                            "unexpected WDQS phase or polarity".into(),
+                        ));
                     }
                     self.expected.remove(&expected);
                 }
             } else if batch.edge.is_some() {
-                return Err("extra WDQS edge after WRITE train".into());
-            }
-            let mut beats = Vec::new();
-            for frame in batch.frames {
-                if let Some((transfer, index)) = self.data_slots.remove(&frame.at) {
-                    let mut beat = Beat::default();
-                    for (lane, report) in frame.lanes.iter().enumerate() {
-                        if let Some(value) = report.value.filter(|_| report.faults.is_empty()) {
-                            beat.known_mask |= 1 << lane;
-                            if value {
-                                beat.value |= 1 << lane;
-                            }
-                        }
-                    }
-                    beats.push(ReceivedWriteBeat {
-                        at: frame.at,
-                        confirmed_at: frame.confirmed_at,
-                        input: WriteInput {
-                            transfer,
-                            index,
-                            beat,
-                        },
-                        lane_reports: frame.lanes,
-                    });
-                }
+                return Err(self.physical_failure(
+                    at,
+                    StrobeFaultKind::ExtraEdge,
+                    batch.edge,
+                    "extra WDQS edge after WRITE train".into(),
+                ));
             }
             let finished = self.expected.is_empty()
                 && self.data_slots.is_empty()
                 && self.sampler.next_completion().is_none();
             let completed = finished && !self.completed;
             self.completed |= finished;
-            Ok(WriteStrobeBatch { beats, completed })
+            Ok(completed)
         })();
-        if result.is_err() {
-            self.stopped = true;
+        match result {
+            Ok(completed) => Ok(WriteStrobeBatch { beats, completed }),
+            Err(error) => {
+                self.stopped = true;
+                self.confirmed_before_fault = beats;
+                Err(error)
+            }
         }
-        result
     }
 }

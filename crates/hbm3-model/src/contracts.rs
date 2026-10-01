@@ -176,6 +176,7 @@ pub struct OperationPlan {
     pub scheduled_close: Option<ScheduledClose>,
     /// Reset cancels this operation's remaining work, preserving past evidence.
     pub cancellation: Option<(SimTime, String)>,
+    pub physical_failures: Vec<crate::write_strobe::PhysicalWriteFault>,
 }
 impl OperationPlan {
     pub fn fact(&self, key: FactKey) -> &Fact {
@@ -226,6 +227,7 @@ pub struct Blocker {
     pub earliest_start: Option<SimTime>,
     pub detail: String,
     pub failures: Vec<WriteFault>,
+    pub physical_failures: Vec<crate::write_strobe::PhysicalWriteFault>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evaluation {
@@ -430,6 +432,7 @@ impl Ledger {
                         },
                         detail,
                         failures: self.fact_failures(&reference)?,
+                        physical_failures: self.fact_physical_failures(&reference)?,
                     });
                 }
             }
@@ -462,6 +465,10 @@ impl Ledger {
                                     operation: old.id.clone(),
                                     fact: claim.end,
                                 })?,
+                                physical_failures: self.fact_physical_failures(&FactRef {
+                                    operation: old.id.clone(),
+                                    fact: claim.end,
+                                })?,
                             });
                         }
                     }
@@ -472,6 +479,9 @@ impl Ledger {
     }
     fn failed_dependency(plan: &OperationPlan, key: FactKey) -> Option<String> {
         let fact = plan.fact(key);
+        if !plan.physical_failures.is_empty() {
+            return Some("physical WRITE contract failed".into());
+        }
         if let Status::Failed { reason } = &fact.status {
             return Some(reason.clone());
         }
@@ -560,6 +570,8 @@ impl Ledger {
                             WriteFaultKind::Duplicate => "duplicate write beat within input batch",
                             WriteFaultKind::Mistimed => "mistimed write beat",
                             WriteFaultKind::Missing => "missing write beat",
+                            WriteFaultKind::Strobe => "failed WRITE strobe",
+                            WriteFaultKind::Sampling => "failed WRITE sampling window",
                         }
                     ),
                     WriteFault {
@@ -570,6 +582,8 @@ impl Ledger {
                         kind,
                         expected_at: obligation.at,
                         detected_at: at,
+                        physical: None,
+                        sampling: vec![],
                     },
                 ));
             } else {
@@ -612,7 +626,7 @@ impl Ledger {
                 .map_err(Failure::internal)?,
             );
         }
-        let failures = self.receive_batch(
+        let mut failures = self.receive_batch(
             at,
             beats
                 .iter()
@@ -629,7 +643,45 @@ impl Ledger {
                 && obligation.supplied.is_some()
                 && !evidence.unknown.is_empty()
             {
-                obligation.input_evidence = Some(evidence);
+                obligation.input_evidence = Some(evidence.clone());
+            }
+            let timing_faults: Vec<_> = beat
+                .lane_reports
+                .iter()
+                .filter(|r| {
+                    r.faults.iter().any(|f| {
+                        matches!(
+                            f,
+                            crate::sampling::SampleFault::Setup { .. }
+                                | crate::sampling::SampleFault::Hold { .. }
+                        )
+                    })
+                })
+                .cloned()
+                .collect();
+            if obligation.status == Status::Planned
+                && obligation.supplied.is_some()
+                && !timing_faults.is_empty()
+            {
+                let fault = WriteFault {
+                    obligation: ObligationRef {
+                        operation: beat.input.transfer.clone(),
+                        index: beat.input.index,
+                    },
+                    kind: WriteFaultKind::Sampling,
+                    expected_at: beat.at,
+                    detected_at: beat.confirmed_at,
+                    physical: None,
+                    sampling: timing_faults,
+                };
+                let mut metadata = evidence;
+                metadata.protocol_failures.push(fault.clone());
+                let mut failure = Failure::invalid_write(
+                    "invalid WRITE DQ setup/hold evidence; confirmed unaffected lanes retained",
+                    fault,
+                );
+                failure.confirmed_data = Some(Box::new((beat.input.beat, metadata)));
+                failures.push(failure);
             }
         }
         Ok(failures)
@@ -698,7 +750,7 @@ impl Ledger {
                 "missing BL8 beat {index} for {id}; obligation={id}:beat{index}; {}",
                 obligation.evidence.source
             ));
-            failure.write_fault = Some(WriteFault {
+            failure.write_fault = Some(Box::new(WriteFault {
                 obligation: ObligationRef {
                     operation: id.into(),
                     index,
@@ -706,7 +758,9 @@ impl Ledger {
                 kind: WriteFaultKind::Missing,
                 expected_at: obligation.at,
                 detected_at: at,
-            });
+                physical: None,
+                sampling: vec![],
+            }));
             return Err(failure);
         }
         obligation.status = Status::Confirmed;
@@ -771,6 +825,9 @@ impl Ledger {
         plan.obligations[index as usize].status = Status::Failed {
             reason: reason.into(),
         };
+        Ok(self.propagate_failures(reason))
+    }
+    fn propagate_failures(&mut self, reason: &str) -> Vec<FactRef> {
         let mut affected = vec![];
         loop {
             let mut failed = vec![];
@@ -782,12 +839,11 @@ impl Ledger {
                     let prior_failed = plan.scheduled_close.as_ref().is_some_and(|close| {
                         close.start == key
                             && close.dependencies.iter().any(|dependency| {
-                                matches!(
-                                    self.operations[&dependency.operation]
-                                        .fact(dependency.fact)
-                                        .status,
-                                    Status::Failed { .. }
+                                Self::failed_dependency(
+                                    &self.operations[&dependency.operation],
+                                    dependency.fact,
                                 )
+                                .is_some()
                             })
                     });
                     if prior_failed || Self::failed_dependency(plan, key).is_some() {
@@ -814,7 +870,91 @@ impl Ledger {
             }
             affected.extend(failed);
         }
-        Ok(affected)
+        affected
+    }
+    /// Abort unfinished work in the explicitly bounded physical train. Confirmed
+    /// facts and beats remain historical facts; confidence is recorded separately.
+    pub fn fail_physical(
+        &mut self,
+        fault: &crate::write_strobe::PhysicalWriteFault,
+    ) -> Result<(Vec<WriteFault>, Vec<FactRef>)> {
+        if fault.operations.is_empty() {
+            return Err("internal: physical fault has no operation scope".into());
+        }
+        for id in &fault.operations {
+            let plan = self.get(id)?;
+            if !plan.is_write() || plan.cancellation.is_some() {
+                return Err("internal: physical fault refers to an inactive WRITE".into());
+            }
+        }
+        let reason = format!(
+            "physical WRITE {:?} detected at {} fs",
+            fault.kind, fault.detected_at.0
+        );
+        let mut obligations = vec![];
+        let mut facts = vec![];
+        for id in &fault.operations {
+            let plan = self.operations.get_mut(id).unwrap();
+            plan.physical_failures.push(fault.clone());
+            for o in &mut plan.obligations {
+                if o.status == Status::Planned {
+                    let failure = WriteFault {
+                        obligation: ObligationRef {
+                            operation: id.clone(),
+                            index: o.index,
+                        },
+                        kind: WriteFaultKind::Strobe,
+                        expected_at: o.at,
+                        detected_at: fault.detected_at,
+                        physical: Some(fault.clone()),
+                        sampling: vec![],
+                    };
+                    o.status = Status::Failed {
+                        reason: reason.clone(),
+                    };
+                    o.supplied = None;
+                    o.failure = Some(failure.clone());
+                    obligations.push(failure);
+                }
+            }
+        }
+        facts.extend(self.propagate_failures(&reason));
+        Ok((obligations, facts))
+    }
+    pub fn fact_physical_failures(
+        &self,
+        reference: &FactRef,
+    ) -> Result<Vec<crate::write_strobe::PhysicalWriteFault>> {
+        let plan = self.get(&reference.operation)?;
+        let mut roots = plan.physical_failures.clone();
+        let mut prior: Vec<_> = plan
+            .fact(reference.fact)
+            .dependencies
+            .iter()
+            .filter_map(|d| {
+                if let Dependency::Fact(fact) = d {
+                    Some(FactRef {
+                        operation: plan.id.clone(),
+                        fact: *fact,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if let Some(close) = &plan.scheduled_close
+            && close.start == reference.fact
+        {
+            prior.extend(close.dependencies.clone());
+        }
+        for dependency in prior {
+            for root in self.fact_physical_failures(&dependency)? {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+        Ok(roots)
     }
     pub fn cancel_pending(&mut self, at: SimTime, reason: &str) -> Vec<String> {
         let mut cancelled = vec![];

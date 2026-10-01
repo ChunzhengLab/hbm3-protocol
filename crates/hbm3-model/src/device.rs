@@ -820,6 +820,12 @@ impl Simulator {
                         causes.push(cause);
                     }
                 }
+                for pending in &blocker.pending_inputs {
+                    let cause = Cause::PendingInput(pending.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
             }
         }
         evidence_complete |= !failure.timing.is_empty() || failure.decision.is_some();

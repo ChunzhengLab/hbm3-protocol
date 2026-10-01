@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.6";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.7";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -44,6 +44,7 @@ pub enum Cause {
     WriteFault(crate::data_trust::WriteFault),
     Sampling(crate::sampling::SampleReport),
     PhysicalWrite(crate::write_strobe::PhysicalWriteFault),
+    PendingInput(crate::contracts::PendingInput),
     TimingReference(crate::timing::TimingEvent),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

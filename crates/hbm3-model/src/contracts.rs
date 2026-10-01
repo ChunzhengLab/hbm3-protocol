@@ -214,6 +214,19 @@ pub enum EvaluationStatus {
     NeedsAction,
     Indeterminate,
 }
+/// Outstanding controller evidence, resolved from the same obligations used by
+/// execution. A physical sample replaces its logical beat in this explanation;
+/// it is not a second independently fulfillable obligation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingInput {
+    Beat {
+        obligation: ObligationRef,
+        at: SimTime,
+        evidence: RuleRef,
+    },
+    PhysicalEdge(PhysicalEdgeObligation),
+    PhysicalSample(PhysicalWriteSampleView),
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
     pub status: EvaluationStatus,
@@ -228,6 +241,7 @@ pub struct Blocker {
     pub detail: String,
     pub failures: Vec<WriteFault>,
     pub physical_failures: Vec<crate::write_strobe::PhysicalWriteFault>,
+    pub pending_inputs: Vec<PendingInput>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evaluation {
@@ -340,6 +354,20 @@ pub(crate) struct Ledger {
     physical_samples: BTreeMap<(String, u8), PhysicalWriteSample>,
 }
 impl Ledger {
+    fn sample_view(&self, window: &PhysicalWriteSample) -> PhysicalWriteSampleView {
+        let obligation = &self.operations[&window.operation].obligations[window.index as usize];
+        let state = if obligation.status != Status::Planned {
+            PhysicalSampleState::Complete(obligation.status.clone())
+        } else if self.physical_edges[&(window.pc, window.at)].status == Status::Confirmed {
+            PhysicalSampleState::Holding
+        } else {
+            PhysicalSampleState::WaitingForEdge
+        };
+        PhysicalWriteSampleView {
+            window: window.clone(),
+            state,
+        }
+    }
     pub fn next_physical_edge(&self, pc: u8) -> Option<(SimTime, crate::pins::Edge)> {
         self.physical_edges
             .values()
@@ -349,21 +377,7 @@ impl Ledger {
     pub fn physical_sample_views(&self) -> Vec<PhysicalWriteSampleView> {
         self.physical_samples
             .values()
-            .map(|window| {
-                let obligation =
-                    &self.operations[&window.operation].obligations[window.index as usize];
-                let state = if obligation.status != Status::Planned {
-                    PhysicalSampleState::Complete(obligation.status.clone())
-                } else if self.physical_edges[&(window.pc, window.at)].status == Status::Confirmed {
-                    PhysicalSampleState::Holding
-                } else {
-                    PhysicalSampleState::WaitingForEdge
-                };
-                PhysicalWriteSampleView {
-                    window: window.clone(),
-                    state,
-                }
-            })
+            .map(|window| self.sample_view(window))
             .collect()
     }
     pub fn next_physical_deadline(&self) -> Option<SimTime> {
@@ -610,6 +624,7 @@ impl Ledger {
                         detail,
                         failures: self.fact_failures(&reference)?,
                         physical_failures: self.fact_physical_failures(&reference)?,
+                        pending_inputs: self.pending_inputs(&reference)?,
                     });
                 }
             }
@@ -643,6 +658,10 @@ impl Ledger {
                                     fact: claim.end,
                                 })?,
                                 physical_failures: self.fact_physical_failures(&FactRef {
+                                    operation: old.id.clone(),
+                                    fact: claim.end,
+                                })?,
+                                pending_inputs: self.pending_inputs(&FactRef {
                                     operation: old.id.clone(),
                                     fact: claim.end,
                                 })?,
@@ -694,6 +713,84 @@ impl Ledger {
                         && obligation.status == Status::Planned
                 }
             })
+    }
+    fn pending_inputs(&self, reference: &FactRef) -> Result<Vec<PendingInput>> {
+        let mut inputs = vec![];
+        self.collect_pending_inputs(reference, &mut vec![], &mut inputs)?;
+        Ok(inputs)
+    }
+    fn collect_pending_inputs(
+        &self,
+        reference: &FactRef,
+        visited: &mut Vec<FactRef>,
+        inputs: &mut Vec<PendingInput>,
+    ) -> Result<()> {
+        if visited.contains(reference) {
+            return Ok(());
+        }
+        visited.push(reference.clone());
+        let plan = self.get(&reference.operation)?;
+        if plan.cancellation.is_some() || plan.fact(reference.fact).status == Status::Confirmed {
+            return Ok(());
+        }
+        let mut push = |input| {
+            if !inputs.contains(&input) {
+                inputs.push(input);
+            }
+        };
+        if !matches!(reference.fact, FactKey::DataStart | FactKey::DataEnd) {
+            for edge in self
+                .physical_edges
+                .values()
+                .filter(|edge| edge.status == Status::Planned && edge.operations.contains(&plan.id))
+            {
+                push(PendingInput::PhysicalEdge(edge.clone()));
+            }
+        }
+        for dependency in &plan.fact(reference.fact).dependencies {
+            if let Dependency::Obligation(index) = dependency {
+                let obligation = &plan.obligations[*index as usize];
+                if obligation.owner == Responsibility::Controller
+                    && obligation.status == Status::Planned
+                {
+                    push(
+                        if let Some(window) = self.physical_samples.get(&(plan.id.clone(), *index))
+                        {
+                            PendingInput::PhysicalSample(self.sample_view(window))
+                        } else {
+                            PendingInput::Beat {
+                                obligation: ObligationRef {
+                                    operation: plan.id.clone(),
+                                    index: *index,
+                                },
+                                at: obligation.at,
+                                evidence: obligation.evidence.clone(),
+                            }
+                        },
+                    );
+                }
+            }
+        }
+        for dependency in &plan.fact(reference.fact).dependencies {
+            if let Dependency::Fact(fact) = dependency {
+                self.collect_pending_inputs(
+                    &FactRef {
+                        operation: plan.id.clone(),
+                        fact: *fact,
+                    },
+                    visited,
+                    inputs,
+                )?;
+            }
+        }
+        if let Some(close) = &plan.scheduled_close
+            && close.start == reference.fact
+        {
+            for dependency in &close.dependencies {
+                self.collect_pending_inputs(dependency, visited, inputs)?;
+            }
+        }
+        Ok(())
     }
     pub fn commit(&mut self, plan: OperationPlan) -> Result<()> {
         if self.operations.contains_key(&plan.id) {
@@ -1296,11 +1393,88 @@ mod physical_tests {
                 .is_err()
         );
         let (at, edge) = declaration.edges[15];
+        let pending = ledger
+            .pending_inputs(&FactRef {
+                operation: "write".into(),
+                fact: FactKey::RowCloseReady,
+            })
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(&pending[0], PendingInput::PhysicalEdge(o)
+            if o.at == at && o.edge == edge && o.operations == ["write"]
+            && o.status == Status::Planned));
         ledger.confirm_physical_edge(0, at, edge).unwrap();
         ledger
             .confirm("write", FactKey::RowCloseReady, bound)
             .unwrap();
         assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
+        assert!(
+            ledger
+                .pending_inputs(&FactRef {
+                    operation: "write".into(),
+                    fact: FactKey::RowCloseReady,
+                })
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_sample_explains_edge_wait_and_hold_without_duplicate_beat() {
+        let (mut ledger, declaration) = accepted_write();
+        let window = declaration.samples[0].clone();
+        ledger.declare_physical_edges(0, declaration).unwrap();
+        let reference = FactRef {
+            operation: "write".into(),
+            fact: FactKey::RowCloseReady,
+        };
+        let pending = ledger.pending_inputs(&reference).unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|p| matches!(p, PendingInput::PhysicalEdge(_)))
+                .count(),
+            16
+        );
+        assert_eq!(
+            pending
+                .iter()
+                .filter(|p| matches!(p, PendingInput::PhysicalSample(_)))
+                .count(),
+            8
+        );
+        assert!(
+            !pending
+                .iter()
+                .any(|p| matches!(p, PendingInput::Beat { .. }))
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|p| matches!(p, PendingInput::PhysicalSample(s)
+            if s.window.index == 0 && s.state == PhysicalSampleState::WaitingForEdge))
+        );
+        ledger
+            .confirm_physical_edge(0, window.at, crate::pins::Edge::Rising)
+            .unwrap();
+        let holding = ledger.pending_inputs(&reference).unwrap();
+        assert!(
+            holding
+                .iter()
+                .any(|p| matches!(p, PendingInput::PhysicalSample(s)
+            if s.window.index == 0 && s.state == PhysicalSampleState::Holding
+            && s.window.hold_until == window.hold_until))
+        );
+        assert!(
+            !holding
+                .iter()
+                .any(|p| matches!(p, PendingInput::PhysicalEdge(e) if e.at == window.at))
+        );
+        let bytes = crate::snapshot::encode(b"pending", &ledger, "test").unwrap();
+        let restored: Ledger = crate::snapshot::decode(b"pending", &bytes, "test").unwrap();
+        assert_eq!(restored.pending_inputs(&reference).unwrap(), holding);
+        ledger.cancel_pending(window.at, "reset");
+        assert!(ledger.pending_inputs(&reference).unwrap().is_empty());
     }
 
     #[test]

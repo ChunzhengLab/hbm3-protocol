@@ -63,7 +63,7 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-6");
+        hash.update(b"hbm3-command-view-7");
         hash.update(
             bincode::serialize(&(
                 &self.config,

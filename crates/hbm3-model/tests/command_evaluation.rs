@@ -2,7 +2,7 @@
 //! Synthetic values exercise mechanisms; these are not device compliance tests.
 use hbm3_model::{
     config::{Config, Timing},
-    contracts::{EvaluationStatus, FactKey},
+    contracts::{EvaluationStatus, FactKey, PendingInput},
     decision::{DecisionStatus as S, Domain, Evidence},
     device::{BankKey, BankState, Command, CommandInput, InputBatch, Simulator, WriteInput},
     memory::Beat,
@@ -158,6 +158,16 @@ fn pre_reports_data_and_array_timing_without_early_return() {
     let query = s.evaluate(SimTime(114 * CK), &pre).unwrap();
     assert_eq!(query.decision.status, S::Indeterminate);
     assert_eq!(query.decision.data.status, EvaluationStatus::Indeterminate);
+    let pending = &query.decision.data.blockers[0].pending_inputs;
+    assert_eq!(pending.len(), 8);
+    for (index, cause) in pending.iter().enumerate() {
+        assert!(
+            matches!(cause, PendingInput::Beat { obligation, at, evidence }
+            if obligation.operation == "w" && obligation.index as usize == index
+            && at.0 == 115 * CK + index as u64 * CK / 4
+            && evidence.source.contains("6.3.3.3"))
+        );
+    }
     assert!(
         query
             .decision
@@ -178,6 +188,46 @@ fn pre_reports_data_and_array_timing_without_early_return() {
     assert!(d.causes.iter().any(
         |c| matches!(c, Cause::Fact(f) if f.operation == "w" && f.fact == FactKey::RowCloseReady)
     ));
+    for pending in pending {
+        assert!(d.causes.contains(&Cause::PendingInput(pending.clone())));
+    }
+}
+
+#[test]
+fn pending_input_explanation_tracks_receipts_and_survives_snapshot() {
+    let mut s = write_setup(false);
+    let pre = input("pre", Command::Precharge { bank: bank(0, 0) });
+    for received in 0..=8 {
+        if received > 0 {
+            s.run_until(SimTime(104 * CK + (received - 1) * CK / 4))
+                .unwrap();
+        }
+        let before = s.snapshot_bytes("pending-inputs").unwrap();
+        let query = s.evaluate(SimTime(126 * CK), &pre).unwrap();
+        assert_eq!(s.snapshot_bytes("pending-inputs").unwrap(), before);
+        let restored = Simulator::from_snapshot_bytes(&before, "pending-inputs").unwrap();
+        assert_eq!(restored.evaluate(SimTime(126 * CK), &pre).unwrap(), query);
+        let remaining: Vec<_> = query
+            .decision
+            .data
+            .blockers
+            .iter()
+            .flat_map(|b| b.pending_inputs.iter())
+            .filter_map(|cause| match cause {
+                PendingInput::Beat { obligation, .. } => Some(obligation.index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remaining, (received as u8..8).collect::<Vec<_>>());
+        assert_eq!(
+            query.decision.status,
+            if received == 8 {
+                S::Allowed
+            } else {
+                S::Indeterminate
+            }
+        );
+    }
 }
 #[test]
 fn activation_projects_precharge_completion_at_second_rising_edge() {

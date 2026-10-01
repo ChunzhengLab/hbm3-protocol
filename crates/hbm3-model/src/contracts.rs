@@ -309,12 +309,77 @@ pub struct PhysicalEdgeObligation {
     pub evidence: RuleRef,
 }
 
+/// A physical window binds the existing logical beat obligation. There is no
+/// second mutable beat status: confirmation/failure comes from that obligation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalWriteSample {
+    pub pc: u8,
+    pub operation: String,
+    pub index: u8,
+    pub at: SimTime,
+    pub setup_fs: u64,
+    pub hold_until: SimTime,
+    pub evidence: RuleRef,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhysicalSampleState {
+    WaitingForEdge,
+    Holding,
+    Complete(Status),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalWriteSampleView {
+    pub window: PhysicalWriteSample,
+    pub state: PhysicalSampleState,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Ledger {
     operations: BTreeMap<String, OperationPlan>,
     physical_edges: BTreeMap<(u8, SimTime), PhysicalEdgeObligation>,
+    physical_samples: BTreeMap<(String, u8), PhysicalWriteSample>,
 }
 impl Ledger {
+    pub fn next_physical_edge(&self, pc: u8) -> Option<(SimTime, crate::pins::Edge)> {
+        self.physical_edges
+            .values()
+            .find(|o| o.pc == pc && o.status == Status::Planned)
+            .map(|o| (o.at, o.edge))
+    }
+    pub fn physical_sample_views(&self) -> Vec<PhysicalWriteSampleView> {
+        self.physical_samples
+            .values()
+            .map(|window| {
+                let obligation =
+                    &self.operations[&window.operation].obligations[window.index as usize];
+                let state = if obligation.status != Status::Planned {
+                    PhysicalSampleState::Complete(obligation.status.clone())
+                } else if self.physical_edges[&(window.pc, window.at)].status == Status::Confirmed {
+                    PhysicalSampleState::Holding
+                } else {
+                    PhysicalSampleState::WaitingForEdge
+                };
+                PhysicalWriteSampleView {
+                    window: window.clone(),
+                    state,
+                }
+            })
+            .collect()
+    }
+    pub fn next_physical_deadline(&self) -> Option<SimTime> {
+        self.physical_edges
+            .values()
+            .filter(|o| o.status == Status::Planned)
+            .map(|o| o.at)
+            .chain(self.physical_samples.values().filter_map(|window| {
+                let obligation =
+                    &self.operations[&window.operation].obligations[window.index as usize];
+                (obligation.status == Status::Planned
+                    && self.physical_edges[&(window.pc, window.at)].status == Status::Confirmed)
+                    .then_some(window.hold_until)
+            }))
+            .min()
+    }
     pub fn physical_edges(&self) -> impl Iterator<Item = &PhysicalEdgeObligation> {
         self.physical_edges.values()
     }
@@ -330,6 +395,24 @@ impl Ledger {
         if declaration.edges.len() != 16 || declaration.edges.windows(2).any(|w| w[0].0 >= w[1].0) {
             return Err("internal: malformed physical WRITE declaration".into());
         }
+        if declaration.samples.len() != 8 {
+            return Err("internal: incomplete physical WRITE sample declaration".into());
+        }
+        for (index, sample) in declaration.samples.iter().enumerate() {
+            if sample.index as usize != index
+                || sample.at != plan.obligations[index].at
+                || sample.setup_fs == 0
+                || sample.hold_until <= sample.at
+                || !declaration.edges.iter().any(|(at, _)| *at == sample.at)
+                || self
+                    .physical_samples
+                    .contains_key(&(declaration.operation.clone(), sample.index))
+            {
+                return Err(
+                    "internal: physical sample is not bound to its logical WRITE slot".into(),
+                );
+            }
+        }
         for (at, edge) in &declaration.edges {
             if let Some(old) = self.physical_edges.get(&(pc, *at))
                 && (old.edge != *edge
@@ -338,6 +421,20 @@ impl Ledger {
             {
                 return Err("internal: incompatible or closed physical edge declaration".into());
             }
+        }
+        for sample in declaration.samples {
+            self.physical_samples.insert(
+                (declaration.operation.clone(), sample.index),
+                PhysicalWriteSample {
+                    pc,
+                    operation: declaration.operation.clone(),
+                    index: sample.index,
+                    at: sample.at,
+                    setup_fs: sample.setup_fs,
+                    hold_until: sample.hold_until,
+                    evidence: RuleRef::new("WRITE-tDIVW", &declaration.source),
+                },
+            );
         }
         for (at, edge) in declaration.edges {
             let entry =
@@ -692,6 +789,19 @@ impl Ledger {
         // Validate all metadata before the logical receipt transaction commits.
         let mut evidence = vec![];
         for beat in beats {
+            if let Some(window) = self
+                .physical_samples
+                .get(&(beat.input.transfer.clone(), beat.input.index))
+            {
+                if beat.at != window.at
+                    || beat.confirmed_at != window.hold_until
+                    || self.physical_edges[&(window.pc, window.at)].status != Status::Confirmed
+                {
+                    return Err(Failure::internal(
+                        "internal: sampled WRITE does not fulfill its declared physical window",
+                    ));
+                }
+            }
             if beat.at != at
                 || beat
                     .lane_reports

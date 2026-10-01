@@ -1012,3 +1012,87 @@ fn physical_edge_failure_preserves_confirmed_edges_and_exposes_unfulfilled_tail(
             .all(|e| !matches!(e.status, Status::Failed { .. }))
     );
 }
+
+#[test]
+fn physical_write_samples_bind_hold_confirmation_to_the_same_beat_obligation() {
+    use hbm3_model::contracts::{PhysicalSampleState, Status};
+    let mut s = session();
+    let mut saw_holding = false;
+    for (at, drives) in events(false, false) {
+        s.advance(SimTime(at), &drives).unwrap();
+        let state = s.inspect_core();
+        for sample in &state.physical_samples {
+            let plan = state
+                .operations
+                .iter()
+                .find(|p| p.id == sample.window.operation)
+                .unwrap();
+            let beat = &plan.obligations[sample.window.index as usize];
+            assert_eq!(sample.window.at, beat.at);
+            assert_eq!(sample.window.setup_fs, 10_000);
+            assert_eq!(sample.window.hold_until.0, sample.window.at.0 + 10_000);
+            match &sample.state {
+                PhysicalSampleState::Holding => {
+                    saw_holding = true;
+                    assert_eq!(beat.status, Status::Planned);
+                    assert!(sample.window.at.0 <= at);
+                    assert!(at < sample.window.hold_until.0);
+                    // Host wakeup comes from the declared common hold deadline.
+                    assert_eq!(s.next_completion(), Some(sample.window.hold_until));
+                }
+                PhysicalSampleState::WaitingForEdge => {
+                    assert!(at < sample.window.at.0);
+                    assert_eq!(beat.status, Status::Planned);
+                }
+                PhysicalSampleState::Complete(status) => {
+                    assert_eq!(*status, beat.status);
+                    assert_eq!(*status, Status::Confirmed);
+                    assert!(at >= sample.window.hold_until.0);
+                }
+            }
+        }
+    }
+    assert!(saw_holding);
+    let state = s.inspect_core();
+    assert_eq!(state.physical_samples.len(), 16);
+    assert!(
+        state
+            .physical_samples
+            .iter()
+            .all(|s| s.state == PhysicalSampleState::Complete(Status::Confirmed))
+    );
+}
+
+#[test]
+fn common_physical_deadline_wakes_without_further_controller_input() {
+    let mut s = session();
+    for (at, drives) in events(false, false)
+        .into_iter()
+        .take_while(|(at, _)| *at <= 16_010_000)
+    {
+        s.advance(SimTime(at), &drives).unwrap();
+    }
+    // After preamble edge 0 and its sampler hold close, edge 1 is due
+    // before the next CK edge. No controller drive is scheduled for it.
+    let deadline = SimTime(16_250_000);
+    assert_eq!(s.next_completion(), Some(deadline));
+    assert!(s.advance(deadline, &[]).is_err());
+    let state = s.inspect_core();
+    let failure = &state
+        .operations
+        .iter()
+        .find(|p| p.address.pc == 0)
+        .unwrap()
+        .physical_failures[0];
+    assert_eq!(failure.expected_at, Some(deadline));
+    assert_eq!(failure.detected_at, deadline);
+    assert!(
+        state
+            .operations
+            .iter()
+            .find(|p| p.address.pc == 1)
+            .unwrap()
+            .physical_failures
+            .is_empty()
+    );
+}

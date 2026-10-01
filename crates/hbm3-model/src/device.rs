@@ -140,6 +140,7 @@ pub struct Inspection {
     pub last_violation: Option<Observation>,
     pub operations: Vec<OperationPlan>,
     pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
+    pub physical_samples: Vec<crate::contracts::PhysicalWriteSampleView>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Issued {
@@ -426,6 +427,7 @@ impl Simulator {
             last_violation: self.last_violation.clone(),
             operations: self.contracts.plans().cloned().collect(),
             physical_edges: self.contracts.physical_edges().cloned().collect(),
+            physical_samples: self.contracts.physical_sample_views(),
         }
     }
     /// Complete the next timestamp, keeping simultaneous decode atomic, unless
@@ -555,6 +557,12 @@ impl Simulator {
     /// The physical adapter owns WDQS timing. The core consumes its typed
     /// failure against accepted plans, without recomputing a strobe formula or
     /// pretending to roll its logical confirmation frontier back or forward.
+    pub(crate) fn next_physical_write_edge(&self, pc: u8) -> Option<(SimTime, crate::pins::Edge)> {
+        self.contracts.next_physical_edge(pc)
+    }
+    pub(crate) fn next_physical_write_deadline(&self) -> Option<SimTime> {
+        self.contracts.next_physical_deadline()
+    }
     pub(crate) fn declare_physical_write(
         &mut self,
         pc: u8,

@@ -50,9 +50,17 @@ pub struct ReceivedWriteBeat {
 }
 /// Produced from the receiver's exact schedule, never recomputed by consumers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WriteSampleDeclaration {
+    pub index: u8,
+    pub at: SimTime,
+    pub setup_fs: u64,
+    pub hold_until: SimTime,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WriteEdgeDeclaration {
     pub operation: String,
     pub edges: Vec<(SimTime, Edge)>,
+    pub samples: Vec<WriteSampleDeclaration>,
     pub source: String,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -143,7 +151,7 @@ impl WriteStrobeReceiver {
                 )
             })
             .collect();
-        let data_slots = (0..8u8)
+        let data_slots: std::collections::BTreeMap<SimTime, (String, u8)> = (0..8u8)
             .map(|i| {
                 (
                     SimTime(first + (u64::from(i) + 4) * (config.ck.0 / 4)),
@@ -154,6 +162,15 @@ impl WriteStrobeReceiver {
         let declaration = WriteEdgeDeclaration {
             operation: transfer.clone(),
             edges: expected.iter().map(|(at, edge)| (*at, *edge)).collect(),
+            samples: data_slots
+                .iter()
+                .map(|(at, (_, index))| WriteSampleDeclaration {
+                    index: *index,
+                    at: *at,
+                    setup_fs: config.setup.0,
+                    hold_until: SimTime(at.0 + config.hold.0),
+                })
+                .collect(),
             source: config.source.clone(),
         };
         Ok(Self {
@@ -229,11 +246,8 @@ impl WriteStrobeReceiver {
         kind: StrobeFaultKind,
         actual_edge: Option<Edge>,
         message: String,
+        expected: Option<(SimTime, Edge)>,
     ) -> String {
-        let expected = self
-            .expected
-            .first_key_value()
-            .map(|(at, edge)| (*at, *edge));
         let reference = expected.map_or(at, |(t, _)| t);
         let mut operations: Vec<_> = self
             .contracts
@@ -280,7 +294,32 @@ impl WriteStrobeReceiver {
             .min()
     }
 
+    pub(crate) fn next_sample_completion(&self) -> Option<SimTime> {
+        self.sampler.next_completion()
+    }
     pub fn advance(&mut self, at: SimTime, drives: &[PinDrive]) -> Result<WriteStrobeBatch> {
+        let expected = self
+            .expected
+            .first_key_value()
+            .map(|(at, edge)| (*at, *edge));
+        self.advance_with_edge(at, drives, expected)
+    }
+    /// Integrated pin execution obtains the authoritative pending edge from
+    /// the common ledger. The local schedule is a producer/append cache only.
+    pub(crate) fn advance_with_edge(
+        &mut self,
+        at: SimTime,
+        drives: &[PinDrive],
+        expected: Option<(SimTime, Edge)>,
+    ) -> Result<WriteStrobeBatch> {
+        if expected
+            != self
+                .expected
+                .first_key_value()
+                .map(|(at, edge)| (*at, *edge))
+        {
+            return Err("internal: WRITE edge schedule diverged from common obligation".into());
+        }
         if self.stopped {
             return Err("WRITE strobe receiver stopped".into());
         }
@@ -317,15 +356,18 @@ impl WriteStrobeReceiver {
                     StrobeFaultKind::InvalidDifferential,
                     batch.edge,
                     "invalid differential WDQS".into(),
+                    expected,
                 ));
             }
-            if let Some((&expected, &polarity)) = self.expected.first_key_value() {
+            if let Some((expected_at, polarity)) = expected {
+                let expected = expected_at;
                 if at > expected || (at == expected && batch.edge.is_none()) {
                     return Err(self.physical_failure(
                         at,
                         StrobeFaultKind::MissingEdge,
                         batch.edge,
                         format!("missing WDQS edge at {} fs", expected.0),
+                        Some((expected, polarity)),
                     ));
                 }
                 if let Some(edge) = batch.edge {
@@ -335,6 +377,7 @@ impl WriteStrobeReceiver {
                             StrobeFaultKind::UnexpectedPhase,
                             Some(edge),
                             "unexpected WDQS phase or polarity".into(),
+                            Some((expected, polarity)),
                         ));
                     }
                     self.expected.remove(&expected);
@@ -346,6 +389,7 @@ impl WriteStrobeReceiver {
                     StrobeFaultKind::ExtraEdge,
                     batch.edge,
                     "extra WDQS edge after WRITE train".into(),
+                    None,
                 ));
             }
             let finished = self.expected.is_empty()

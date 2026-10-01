@@ -260,8 +260,9 @@ impl ActPinSession {
                 self.write_receivers
                     .iter()
                     .flatten()
-                    .filter_map(|r| r.next_completion()),
+                    .filter_map(|r| r.next_sample_completion()),
             )
+            .chain(self.core.next_physical_write_deadline())
             .min()
     }
     pub fn drain_observations(&mut self) -> Vec<Observation> {
@@ -376,7 +377,11 @@ impl ActPinSession {
                     }
                 }
                 if let Some(receiver) = &mut self.write_receivers[pc] {
-                    let output = match receiver.advance(at, updates) {
+                    let output = match receiver.advance_with_edge(
+                        at,
+                        updates,
+                        self.core.next_physical_write_edge(pc as u8),
+                    ) {
                         Ok(output) => output,
                         Err(error) => {
                             let Some(fault) = receiver.last_fault().cloned() else {

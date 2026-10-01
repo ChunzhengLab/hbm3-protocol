@@ -1,0 +1,203 @@
+{
+  "schema": "hbm3-spec-review-case-0.1",
+  "id": "write_rda_prior_recovery",
+  "source": "JESD238B.01 Table 33 WRITE to READ with AP (same bank)",
+  "base_profile": "../../profiles/synthetic-ap.json",
+  "overrides": {
+    "timings.Wr.value": 20000000,
+    "auto_precharge.wr_cycles": 20,
+    "timings.WtrLong.value": 4,
+    "timings.WtrLong.unit": "CkCycles",
+    "timings.WtrShort.value": 4,
+    "timings.WtrShort.unit": "CkCycles"
+  },
+  "input_template": "InputBatch; use the base batches then append read_ap at each variant start independently",
+  "variants": [
+    {
+      "rda_start_fs": 110000000,
+      "expected": "reject",
+      "reason": "AP before prior WRITE recovery",
+      "observed_core": "accepted AP at 114000000",
+      "observed_checker": "accepted"
+    },
+    {
+      "rda_start_fs": 122000000,
+      "expected": "allow",
+      "ap_start_fs": 126000000,
+      "observed_core": "accepted AP at 126000000",
+      "observed_checker": "accepted"
+    }
+  ],
+  "until_fs": 150000000,
+  "bank": {
+    "pc": 0,
+    "sid": 0,
+    "bank": 0
+  },
+  "read_ap_column": 0,
+  "observed_date": "2026-10-01",
+  "base_batches": [
+    {
+      "at": 70000000,
+      "commands": [
+        {
+          "id": "act",
+          "command": {
+            "Activate": {
+              "bank": {
+                "pc": 0,
+                "sid": 0,
+                "bank": 0
+              },
+              "row": 7
+            }
+          }
+        }
+      ],
+      "writes": []
+    },
+    {
+      "at": 100000000,
+      "commands": [
+        {
+          "id": "write",
+          "command": {
+            "Write": {
+              "bank": {
+                "pc": 0,
+                "sid": 0,
+                "bank": 0
+              },
+              "column": 0
+            }
+          }
+        }
+      ],
+      "writes": []
+    },
+    {
+      "at": 104000000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 0,
+          "beat": {
+            "value": 0,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 104250000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 1,
+          "beat": {
+            "value": 1,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 104500000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 2,
+          "beat": {
+            "value": 2,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 104750000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 3,
+          "beat": {
+            "value": 3,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 105000000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 4,
+          "beat": {
+            "value": 4,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 105250000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 5,
+          "beat": {
+            "value": 5,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 105500000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 6,
+          "beat": {
+            "value": 6,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    },
+    {
+      "at": 105750000,
+      "commands": [],
+      "writes": [
+        {
+          "transfer": "write",
+          "index": 7,
+          "beat": {
+            "value": 7,
+            "known_mask": 4294967295
+          }
+        }
+      ]
+    }
+  ],
+  "observed_build_source_sha256": "0f7205d60476e1639d7b473763e1fe622b30aa99e4b1948d5b6911c385069d53",
+  "observed_profile_sha256": "b45dbccbe41aace9189589d48f7fa857b631b7de0cf384b024fafa6ffc72ba34",
+  "expected_write_recovery_fs": 126000000,
+  "core_resolution": {
+    "date": "2026-10-01",
+    "status": "fixed_by_shared_write_recovery_and_future_close_constraints",
+    "tests": "crates/hbm3-model/tests/write_contracts.rs::historical_review_case_rejects_early_rda_and_preserves_exact_ap_boundary",
+    "early_rda": "rejected at decode; no AP committed",
+    "boundary_rda": "accepted; AP remains at 126000000 fs",
+    "checker": "unchanged; historical combination gap remains",
+    "scope": "synthetic, fixed CK, PL=0; not full architecture or device compliance"
+  }
+}

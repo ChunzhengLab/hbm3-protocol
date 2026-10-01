@@ -1,0 +1,4 @@
+{"at": 800000000, "commands": [{"id": "sre", "command": "SelfRefreshEnter"}], "writes": []}
+{"at": 2000000000, "commands": [{"id": "srx", "command": "SelfRefreshExit"}], "writes": []}
+{"at": 2050000000, "commands": [{"id": "r0", "command": {"RefreshAll": {"pc": 0}}}], "writes": []}
+{"at": 2051000000, "commands": [{"id": "r1", "command": {"RefreshAll": {"pc": 1}}}], "writes": []}

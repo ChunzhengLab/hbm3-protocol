@@ -1,0 +1,16 @@
+{"at": 0, "commands": [{"id": "power", "command": {"Initialize": {"action": {"PowerStable": {"reset_low": true, "wrst_low": true}}}}}], "writes": []}
+{"at": 1000000, "commands": [{"id": "static", "command": {"Initialize": {"action": "ClockStatic"}}}], "writes": []}
+{"at": 200000000000, "commands": [{"id": "release", "command": {"Initialize": {"action": "ReleaseReset"}}}], "writes": []}
+{"at": 200001000000, "commands": [{"id": "pde", "command": {"Initialize": {"action": "DrivePdeCnop"}}}], "writes": []}
+{"at": 200003000000, "commands": [{"id": "clock", "command": {"Initialize": {"action": "StartClock"}}}], "writes": []}
+{"at": 4200000000000, "commands": [{"id": "exit", "command": {"Initialize": {"action": {"ExitPowerDown": {"wdqs_static": true}}}}}], "writes": []}
+{"at": 4200200000000, "commands": [{"id": "mr0", "command": {"ModeRegisterSet": {"address": 0, "value": 4}}}], "writes": []}
+{"at": 4200204000000, "commands": [{"id": "mr1", "command": {"ModeRegisterSet": {"address": 1, "value": 4}}}], "writes": []}
+{"at": 4200208000000, "commands": [{"id": "mr2", "command": {"ModeRegisterSet": {"address": 2, "value": 6}}}], "writes": []}
+{"at": 4200212000000, "commands": [{"id": "mr3", "command": {"ModeRegisterSet": {"address": 3, "value": 10}}}], "writes": []}
+{"at": 4200216000000, "commands": [{"id": "mr4", "command": {"ModeRegisterSet": {"address": 4, "value": 20}}}], "writes": []}
+{"at": 4200220000000, "commands": [{"id": "mr5", "command": {"ModeRegisterSet": {"address": 5, "value": 4}}}], "writes": []}
+{"at": 4200224000000, "commands": [{"id": "mr6", "command": {"ModeRegisterSet": {"address": 6, "value": 18}}}], "writes": []}
+{"at": 4200234000000, "commands": [{"id": "ready", "command": {"Initialize": {"action": "Complete"}}}], "writes": []}
+{"at": 4200235000000, "commands": [{"id": "act", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 0}}}], "writes": []}
+{"at": 4200247000000, "commands": [{"id": "read", "command": {"Read": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "column": 0}}}], "writes": []}

@@ -1,0 +1,4 @@
+{"at": 0, "commands": [{"id": "act", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 7}}}], "writes": []}
+{"at": 12000000, "commands": [{"id": "read", "command": {"ReadAuto": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "column": 3}}}], "writes": []}
+{"at": 22000000, "commands": [{"id": "preab", "command": {"PrechargeAll": {"pc": 0}}}], "writes": []}
+{"at": 50000000, "commands": [{"id": "next", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 8}}}], "writes": []}

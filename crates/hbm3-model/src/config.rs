@@ -1,0 +1,515 @@
+//! Explicit parameter provenance; missing or unsupported inputs never acquire defaults.
+use crate::{
+    Result,
+    act::{Catalog, SOURCE_HASH},
+    types::SimDuration,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvidenceKind {
+    Jedec,
+    Vendor,
+    System,
+    Synthetic,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub kind: EvidenceKind,
+    pub document: String,
+    pub locator: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    Fs,
+    CkCycles,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parameter {
+    pub value: u64,
+    pub unit: Unit,
+    pub evidence: Evidence,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Timing {
+    Rc,
+    Ras,
+    RcdRead,
+    RcdWrite,
+    RrdLong,
+    RrdShort,
+    Faw,
+    Rtp,
+    Rp,
+    Wr,
+    Ppd,
+    CcdLong,
+    CcdShort,
+    CcdReadSid,
+    WtrLong,
+    WtrShort,
+    Rtw,
+}
+impl Timing {
+    pub const ALL: [Self; 17] = [
+        Self::Rc,
+        Self::Ras,
+        Self::RcdRead,
+        Self::RcdWrite,
+        Self::RrdLong,
+        Self::RrdShort,
+        Self::Faw,
+        Self::Rtp,
+        Self::Rp,
+        Self::Wr,
+        Self::Ppd,
+        Self::CcdLong,
+        Self::CcdShort,
+        Self::CcdReadSid,
+        Self::WtrLong,
+        Self::WtrShort,
+        Self::Rtw,
+    ];
+    fn unit(self) -> Unit {
+        match self {
+            Self::Rtp
+            | Self::Ppd
+            | Self::CcdLong
+            | Self::CcdShort
+            | Self::CcdReadSid
+            | Self::WtrLong
+            | Self::WtrShort => Unit::CkCycles,
+            _ => Unit::Fs,
+        }
+    }
+    fn vendor_required(self) -> bool {
+        !matches!(self, Self::Ppd | Self::CcdLong | Self::CcdShort | Self::Rtw)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProfileKind {
+    Synthetic,
+    Device,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputMode {
+    Command,
+    Pins,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Startup {
+    Preinitialized,
+    Reset,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViolationPolicy {
+    StrictStop,
+    RejectAndContinue,
+}
+/// Explicit digital debugging contract, independent of candidate rejection.
+/// Failed WRITE slots become unknown; dependent facts stay failed, remaining
+/// slots and unrelated operations may proceed. This is not DRAM fault behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferFailurePolicy {
+    #[default]
+    Stop,
+    InvalidateBeatAndContinue,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoPrechargeConfig {
+    pub ras_cycles: u64,
+    pub rtp_cycles: u64,
+    pub wr_cycles: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshConfig {
+    pub rfc_ab: Parameter,
+    pub rfc_pb: Parameter,
+    pub rrefd: Parameter,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefreshAccountingConfig {
+    pub interval: Parameter,
+    pub epoch_fs: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MrsConfig {
+    pub mrd: Parameter,
+    pub mode_delay: Parameter,
+    pub read_to_mrs: Parameter,
+    pub write_to_mrs: Parameter,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfRefreshConfig {
+    pub minimum_stay: Parameter,
+    pub exit_delay: Parameter,
+    pub exit_mrs_delay: Parameter,
+    pub read_to_entry: Parameter,
+    pub command_disable: Parameter,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PowerDownConfig {
+    pub command_disable: Parameter,
+    pub minimum_stay: Parameter,
+    pub exit_delay: Parameter,
+    pub read_tail_cycles: Parameter,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema: String,
+    pub standard: String,
+    pub source_sha256: String,
+    pub kind: ProfileKind,
+    pub density_code: String,
+    pub ck_period_fs: u64,
+    pub read_latency: Parameter,
+    pub write_latency: Parameter,
+    pub timings: BTreeMap<Timing, Parameter>,
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub auto_precharge: Option<AutoPrechargeConfig>,
+    #[serde(default)]
+    pub refresh: Option<RefreshConfig>,
+    #[serde(default)]
+    pub refresh_accounting: Option<RefreshAccountingConfig>,
+    #[serde(default)]
+    pub mrs: Option<MrsConfig>,
+    #[serde(default)]
+    pub self_refresh: Option<SelfRefreshConfig>,
+    #[serde(default)]
+    pub power_down: Option<PowerDownConfig>,
+    pub input_mode: InputMode,
+    pub startup: Startup,
+    pub violation_policy: ViolationPolicy,
+    #[serde(default)]
+    pub transfer_failure_policy: TransferFailurePolicy,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "Config", into = "Config")]
+pub struct ValidatedConfig {
+    raw: Config,
+    timings: BTreeMap<Timing, SimDuration>,
+}
+impl Config {
+    pub fn validate(self) -> Result<ValidatedConfig> {
+        if self.schema != "hbm3-profile-0.1"
+            || self.standard != "JESD238B.01"
+            || self.source_sha256 != SOURCE_HASH
+        {
+            return Err("unknown profile schema or source identity".into());
+        }
+        let c = Catalog::embedded()?;
+        let p = c.profile(&self.density_code)?;
+        if self.ck_period_fs == 0 || !self.ck_period_fs.is_multiple_of(4) {
+            return Err("command clock requires positive integer-fs quarter periods; use explicit rational clock adapter otherwise".into());
+        }
+        if self.input_mode != InputMode::Command
+            || self.features.iter().any(|f| {
+                f != "auto_precharge"
+                    && f != "refresh"
+                    && f != "mrs"
+                    && f != "self_refresh"
+                    && f != "power_down"
+            })
+        {
+            return Err("requested mode/startup/features not implemented".into());
+        }
+        for (name, param) in [("RL", &self.read_latency), ("WL", &self.write_latency)] {
+            validate_parameter(param, self.kind)?;
+            if param.unit != Unit::CkCycles
+                || param.value < 4
+                || (name == "RL" && param.value > 90)
+                || (name == "WL" && param.value > 19)
+            {
+                return Err(format!(
+                    "{name} must be standard MR encoding (RL 4..90, WL 4..19)"
+                ));
+            }
+            if self.kind == ProfileKind::Device && param.evidence.kind != EvidenceKind::Vendor {
+                return Err(format!("{name} requires vendor-supported operating point"));
+            }
+        }
+        let mut timings = BTreeMap::new();
+        for t in Timing::ALL {
+            if t == Timing::CcdReadSid && p.sid_bits == 0 && !self.timings.contains_key(&t) {
+                continue;
+            }
+            let param = self
+                .timings
+                .get(&t)
+                .ok_or_else(|| format!("missing required timing {t:?}"))?;
+            validate_parameter(param, self.kind)?;
+            if param.unit != t.unit() {
+                return Err(format!("incorrect unit for {t:?}"));
+            }
+            if self.kind == ProfileKind::Device
+                && t.vendor_required()
+                && param.evidence.kind != EvidenceKind::Vendor
+            {
+                return Err(format!(
+                    "{t:?}: JEDEC Table 93 does not supply a complete device value; vendor evidence required"
+                ));
+            }
+            if self.kind == ProfileKind::Device
+                && t == Timing::Rtw
+                && param.evidence.kind != EvidenceKind::System
+            {
+                return Err("Rtw requires system turnaround evidence".into());
+            }
+            let fs = match param.unit {
+                Unit::Fs => param.value,
+                Unit::CkCycles => param
+                    .value
+                    .checked_mul(self.ck_period_fs)
+                    .ok_or("timing conversion overflow")?,
+            };
+            timings.insert(t, SimDuration(fs));
+        }
+        let ck = self.ck_period_fs;
+        // Explicit JEDEC minima, including ceil(2.5 ns/tCK) for integer cycle fields.
+        for (t, cycles) in [
+            (Timing::Ppd, 2),
+            (Timing::CcdShort, 2),
+            (Timing::CcdLong, 4u64.max(2_500_000u64.div_ceil(ck))),
+        ] {
+            let min = cycles.checked_mul(ck).ok_or("timing minimum overflow")?;
+            if timings[&t].0 < min {
+                return Err(format!("{t:?} below Table 93 minimum"));
+            }
+        }
+        self.read_latency
+            .value
+            .checked_mul(ck)
+            .and_then(|v| v.checked_add(ck.checked_mul(2)?))
+            .ok_or("read duration overflow")?;
+        self.write_latency
+            .value
+            .checked_mul(ck)
+            .and_then(|v| v.checked_add(ck.checked_mul(2)?))
+            .ok_or("write duration overflow")?;
+        if self
+            .features
+            .iter()
+            .filter(|f| f.as_str() == "auto_precharge")
+            .count()
+            > 1
+        {
+            return Err("duplicate feature".into());
+        }
+        if self.features.iter().any(|f| f == "auto_precharge") != self.auto_precharge.is_some() {
+            return Err(
+                "auto_precharge requires explicit MR cycle configuration and feature flag".into(),
+            );
+        }
+        if let Some(ap) = &self.auto_precharge {
+            for (cycles, timing) in [
+                (ap.ras_cycles, Timing::Ras),
+                (ap.rtp_cycles, Timing::Rtp),
+                (ap.wr_cycles, Timing::Wr),
+            ] {
+                if cycles == 0
+                    || cycles > 63
+                    || cycles
+                        .checked_mul(ck)
+                        .ok_or("AP cycle conversion overflow")?
+                        < timings[&timing].0
+                {
+                    return Err("AP MR cycles below AC minimum or outside supported range".into());
+                }
+            }
+            if ap.rtp_cycles > 15 {
+                return Err("MR5 RTP field outside four bits".into());
+            }
+        }
+        if self
+            .features
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != self.features.len()
+        {
+            return Err("duplicate feature".into());
+        }
+        if self.features.iter().any(|f| f == "refresh") != self.refresh.is_some() {
+            return Err("refresh requires explicit timings and feature flag".into());
+        }
+        if let Some(refresh) = &self.refresh {
+            for p in [&refresh.rfc_ab, &refresh.rfc_pb, &refresh.rrefd] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("refresh recovery parameters require fs".into());
+                }
+            }
+        }
+        if let Some(accounting) = &self.refresh_accounting {
+            if self.refresh.is_none() {
+                return Err("refresh accounting needs refresh feature".into());
+            }
+            validate_parameter(&accounting.interval, self.kind)?;
+            if accounting.interval.unit != Unit::Fs || accounting.epoch_fs != 0 {
+                return Err(
+                    "current Preinitialized accounting requires fs interval and epoch 0".into(),
+                );
+            }
+            accounting
+                .interval
+                .value
+                .checked_mul(9)
+                .ok_or("refresh deadline overflow")?;
+        }
+        if self.features.iter().any(|f| f == "mrs") != self.mrs.is_some() {
+            return Err("mrs feature requires explicit timing parameters".into());
+        }
+        if let Some(mrs) = &self.mrs {
+            for p in [
+                &mrs.mrd,
+                &mrs.mode_delay,
+                &mrs.read_to_mrs,
+                &mrs.write_to_mrs,
+            ] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("MRS durations require explicit fs".into());
+                }
+            }
+        }
+        if let Some(ap) = &self.auto_precharge
+            && (!(4..=63).contains(&ap.ras_cycles)
+                || !(4..=63).contains(&ap.wr_cycles)
+                || !(2..=15).contains(&ap.rtp_cycles))
+        {
+            return Err("AP cycle field uses reserved MR3/MR4/MR5 encoding".into());
+        }
+        if self.startup == Startup::Reset && self.mrs.is_none() {
+            return Err("Reset startup requires MRS support and timings".into());
+        }
+        if self.features.iter().any(|f| f == "self_refresh") != self.self_refresh.is_some() {
+            return Err("self refresh needs explicit timings and feature".into());
+        }
+        if let Some(sr) = &self.self_refresh {
+            if self.refresh.is_none() {
+                return Err("self refresh requires refresh support".into());
+            }
+            for p in [
+                &sr.minimum_stay,
+                &sr.exit_delay,
+                &sr.exit_mrs_delay,
+                &sr.read_to_entry,
+                &sr.command_disable,
+            ] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("self refresh times require fs".into());
+                }
+            }
+        }
+        if let Some(sr) = &self.self_refresh {
+            let ten = ck.checked_mul(10).ok_or("SR bound overflow")?;
+            let stay = sr
+                .command_disable
+                .value
+                .checked_add(ck.checked_mul(6).ok_or("SR bound overflow")?)
+                .ok_or("SR bound overflow")?;
+            let xs = self
+                .refresh
+                .as_ref()
+                .ok_or("refresh missing")?
+                .rfc_ab
+                .value
+                .checked_add(10_000_000)
+                .ok_or("SR bound overflow")?
+                .max(ten);
+            let read = self
+                .read_latency
+                .value
+                .checked_add(3)
+                .and_then(|v| v.checked_mul(ck))
+                .ok_or("SR bound overflow")?;
+            if sr.command_disable.value < ten.max(7_500_000)
+                || sr.minimum_stay.value < stay
+                || sr.exit_delay.value < xs
+                || sr.exit_mrs_delay.value < ten.max(15_000_000)
+                || sr.read_to_entry.value < read
+            {
+                return Err("self-refresh profile below Table 93 minima".into());
+            }
+        }
+        if self.features.iter().any(|f| f == "power_down") != self.power_down.is_some() {
+            return Err("power_down requires explicit timings and feature".into());
+        }
+        if let Some(pd) = &self.power_down {
+            for p in [&pd.command_disable, &pd.minimum_stay, &pd.exit_delay] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("power-down durations require fs".into());
+                }
+            }
+            validate_parameter(&pd.read_tail_cycles, self.kind)?;
+            if pd.read_tail_cycles.unit != Unit::CkCycles {
+                return Err("power-down read tail requires cycles".into());
+            }
+            let minimum = ck
+                .checked_mul(10)
+                .ok_or("power-down bound overflow")?
+                .max(7_500_000);
+            if pd.command_disable.value < minimum
+                || pd.exit_delay.value < minimum
+                || pd.minimum_stay.value
+                    < pd.command_disable
+                        .value
+                        .checked_add(ck.checked_mul(6).ok_or("PD overflow")?)
+                        .ok_or("PD overflow")?
+            {
+                return Err("power-down timings below Table 93 minima".into());
+            }
+        }
+        // Device profiles remain unavailable until speed-bin/MR and system-offset validation is implemented.
+        if self.kind == ProfileKind::Device {
+            return Err("device profile acceptance pending speed-bin/MR and strobe-offset validation; cannot claim validated device timing".into());
+        }
+        Ok(ValidatedConfig { raw: self, timings })
+    }
+}
+fn validate_parameter(p: &Parameter, kind: ProfileKind) -> Result<()> {
+    if p.value == 0 || p.evidence.document.trim().is_empty() || p.evidence.locator.trim().is_empty()
+    {
+        return Err("parameter requires positive value and concrete source".into());
+    }
+    if kind == ProfileKind::Device && p.evidence.kind == EvidenceKind::Synthetic {
+        return Err("synthetic parameter in device profile".into());
+    }
+    Ok(())
+}
+impl ValidatedConfig {
+    pub fn raw(&self) -> &Config {
+        &self.raw
+    }
+    pub fn timing(&self, t: Timing) -> Result<SimDuration> {
+        self.timings
+            .get(&t)
+            .copied()
+            .ok_or_else(|| format!("timing {t:?} not applicable or absent"))
+    }
+}
+
+impl TryFrom<Config> for ValidatedConfig {
+    type Error = String;
+    fn try_from(config: Config) -> Result<Self> {
+        config.validate()
+    }
+}
+impl From<ValidatedConfig> for Config {
+    fn from(config: ValidatedConfig) -> Self {
+        config.raw
+    }
+}

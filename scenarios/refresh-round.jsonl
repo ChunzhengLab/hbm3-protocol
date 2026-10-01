@@ -1,0 +1,17 @@
+{"at": 0, "commands": [{"id": "ref0", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 0}}}}], "writes": []}
+{"at": 4000000, "commands": [{"id": "ref1", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 1}}}}], "writes": []}
+{"at": 8000000, "commands": [{"id": "ref2", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 2}}}}], "writes": []}
+{"at": 12000000, "commands": [{"id": "ref3", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 3}}}}], "writes": []}
+{"at": 16000000, "commands": [{"id": "ref4", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 4}}}}], "writes": []}
+{"at": 20000000, "commands": [{"id": "ref5", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 5}}}}], "writes": []}
+{"at": 24000000, "commands": [{"id": "ref6", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 6}}}}], "writes": []}
+{"at": 28000000, "commands": [{"id": "ref7", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 7}}}}], "writes": []}
+{"at": 32000000, "commands": [{"id": "ref8", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 8}}}}], "writes": []}
+{"at": 36000000, "commands": [{"id": "ref9", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 9}}}}], "writes": []}
+{"at": 40000000, "commands": [{"id": "ref10", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 10}}}}], "writes": []}
+{"at": 44000000, "commands": [{"id": "ref11", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 11}}}}], "writes": []}
+{"at": 48000000, "commands": [{"id": "ref12", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 12}}}}], "writes": []}
+{"at": 52000000, "commands": [{"id": "ref13", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 13}}}}], "writes": []}
+{"at": 56000000, "commands": [{"id": "ref14", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 14}}}}], "writes": []}
+{"at": 60000000, "commands": [{"id": "ref15", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 15}}}}], "writes": []}
+{"at": 70000000, "commands": [{"id": "next-round", "command": {"RefreshBank": {"bank": {"pc": 0, "sid": 0, "bank": 0}}}}], "writes": []}

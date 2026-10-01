@@ -1,0 +1,295 @@
+//! Fixed-CK protocol declarations for the shared timing operators. Data-end,
+//! WRITE recovery and AP stay in the operation ledger, not this history view.
+use crate::{
+    Result,
+    config::{Parameter, Timing, ValidatedConfig},
+    device::{BankKey, Command},
+    timing::{EventKind as K, Operator, Relation as R, Rule, Scope, TimingEvent},
+    types::{SimDuration, SimTime},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Family {
+    Core,
+    Mrs,
+    Refresh,
+}
+
+pub(crate) fn events(
+    id: &str,
+    start: u64,
+    command: &Command,
+    ck: u64,
+    targets: &[BankKey],
+) -> Result<Vec<TimingEvent>> {
+    let kind = match command {
+        Command::Activate { .. } => K::Activate,
+        Command::Read { .. } | Command::ReadAuto { .. } => K::ReadStart,
+        Command::Write { .. } | Command::WriteAuto { .. } => K::WriteStart,
+        Command::Precharge { .. } | Command::PrechargeAll { .. } => K::Precharge,
+        Command::RefreshBank { .. } => K::RefreshBank,
+        Command::RefreshAll { .. } => K::RefreshAll,
+        Command::ModeRegisterSet { .. } => K::ModeRegisterSet,
+        Command::PowerDownEnter => K::PowerDownEnter,
+        Command::PowerDownExit => K::PowerDownExit,
+        Command::SelfRefreshEnter => K::SelfRefreshEnter,
+        Command::SelfRefreshExit => K::SelfRefreshExit,
+        Command::SelfRefreshHold => K::SelfRefreshHold,
+        Command::RowNop | Command::ColumnNop => return Ok(vec![]),
+        Command::Initialize { .. } => {
+            return Err("initialization is outside command interval evaluation".into());
+        }
+    };
+    let at = SimTime(if kind == K::Activate {
+        start.checked_add(ck).ok_or("time overflow")?
+    } else {
+        start
+    });
+    let fallback = [BankKey {
+        pc: 0,
+        sid: 0,
+        bank: 0,
+    }];
+    let banks = if matches!(
+        kind,
+        K::ModeRegisterSet
+            | K::PowerDownEnter
+            | K::PowerDownExit
+            | K::SelfRefreshEnter
+            | K::SelfRefreshExit
+            | K::SelfRefreshHold
+    ) || targets.is_empty()
+    {
+        &fallback[..]
+    } else {
+        targets
+    };
+    Ok(banks
+        .iter()
+        .map(|b| TimingEvent {
+            id: id.into(),
+            at,
+            kind,
+            scope: Scope {
+                channel: 0,
+                pc: b.pc,
+                sid: b.sid,
+                bank: b.bank,
+            },
+        })
+        .collect())
+}
+
+fn interval(
+    id: &str,
+    source: &str,
+    from: K,
+    to: K,
+    relation: R,
+    minimum: u64,
+    parameter: &Parameter,
+) -> Rule {
+    Rule {
+        id: id.into(),
+        source: format!(
+            "{source}; parameter={} {:?}; {:?}: {} / {}",
+            parameter.value,
+            parameter.unit,
+            parameter.evidence.kind,
+            parameter.evidence.document,
+            parameter.evidence.locator
+        ),
+        operator: Operator::MinimumInterval {
+            from,
+            to,
+            relation,
+            minimum: SimDuration(minimum),
+        },
+    }
+}
+fn configured(c: &ValidatedConfig, timing: Timing, from: K, to: K, relation: R) -> Result<Rule> {
+    let parameter = c
+        .raw()
+        .timings
+        .get(&timing)
+        .ok_or_else(|| format!("missing {timing:?}"))?;
+    Ok(interval(
+        &format!("{timing:?}"),
+        "JESD238B.01 Table 93 / Figure 18; Table 5 scope",
+        from,
+        to,
+        relation,
+        c.timing(timing)?.0,
+        parameter,
+    ))
+}
+fn faw(c: &ValidatedConfig, counted: Vec<K>) -> Result<Rule> {
+    let parameter = &c.raw().timings[&Timing::Faw];
+    Ok(Rule {
+        id: "tFAW".into(),
+        source: format!(
+            "JESD238B.01 Table 93 note 10; {:?}: {} / {}",
+            parameter.evidence.kind, parameter.evidence.document, parameter.evidence.locator
+        ),
+        operator: Operator::RollingCount {
+            counted,
+            relation: R::SamePc,
+            window: c.timing(Timing::Faw)?,
+            limit: 4,
+        },
+    })
+}
+pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
+    let mut rules = vec![];
+    match family {
+        Family::Core => {
+            for (t, from, to, relation) in [
+                (Timing::Rc, K::Activate, K::Activate, R::SameBank),
+                (
+                    Timing::RrdLong,
+                    K::Activate,
+                    K::Activate,
+                    R::SameGroupDifferentBank,
+                ),
+                (
+                    Timing::RrdShort,
+                    K::Activate,
+                    K::Activate,
+                    R::DifferentGroup,
+                ),
+                (Timing::RcdRead, K::Activate, K::ReadStart, R::SameBank),
+                (Timing::RcdWrite, K::Activate, K::WriteStart, R::SameBank),
+                (Timing::Ras, K::Activate, K::Precharge, R::SameBank),
+                (Timing::Rp, K::Precharge, K::Activate, R::SameBank),
+                (Timing::Ppd, K::Precharge, K::Precharge, R::SamePc),
+                (Timing::CcdLong, K::ReadStart, K::ReadStart, R::SameGroup),
+                (
+                    Timing::CcdShort,
+                    K::ReadStart,
+                    K::ReadStart,
+                    R::DifferentGroupSameSid,
+                ),
+                (Timing::CcdLong, K::WriteStart, K::WriteStart, R::SameGroup),
+                (
+                    Timing::CcdShort,
+                    K::WriteStart,
+                    K::WriteStart,
+                    R::DifferentGroup,
+                ),
+                (Timing::Rtw, K::ReadStart, K::WriteStart, R::SamePc),
+            ] {
+                rules.push(configured(c, t, from, to, relation)?);
+            }
+            // SID-free validated profiles need not provide the vendor tCCDR.
+            if c.raw().timings.contains_key(&Timing::CcdReadSid) {
+                rules.push(configured(
+                    c,
+                    Timing::CcdReadSid,
+                    K::ReadStart,
+                    K::ReadStart,
+                    R::DifferentSid,
+                )?);
+            }
+            rules.push(faw(c, vec![K::Activate])?);
+        }
+        Family::Mrs => {
+            let Some(mrs) = &c.raw().mrs else {
+                return Ok(rules);
+            };
+            for to in [
+                K::Activate,
+                K::ReadStart,
+                K::WriteStart,
+                K::Precharge,
+                K::RefreshBank,
+                K::RefreshAll,
+                K::ModeRegisterSet,
+                K::PowerDownEnter,
+                K::PowerDownExit,
+                K::SelfRefreshEnter,
+                K::SelfRefreshExit,
+                K::SelfRefreshHold,
+            ] {
+                let (name, parameter) = if to == K::ModeRegisterSet {
+                    ("tMRD", &mrs.mrd)
+                } else {
+                    ("tMOD", &mrs.mode_delay)
+                };
+                rules.push(interval(
+                    &format!("MRS timing violation ({name})"),
+                    "JESD238B.01 section 6.3.3.4; Figure 18 note 4",
+                    K::ModeRegisterSet,
+                    to,
+                    R::SameChannel,
+                    parameter.value,
+                    parameter,
+                ));
+            }
+            for (from, name, parameter) in [
+                (K::ReadStart, "tRDMRS", &mrs.read_to_mrs),
+                (K::WriteStart, "tWRMRS", &mrs.write_to_mrs),
+            ] {
+                rules.push(interval(
+                    &format!("MRS timing violation ({name})"),
+                    "JESD238B.01 section 6.3.3.4",
+                    from,
+                    K::ModeRegisterSet,
+                    R::SameChannel,
+                    parameter.value,
+                    parameter,
+                ));
+            }
+        }
+        Family::Refresh => {
+            let Some(refresh) = &c.raw().refresh else {
+                return Ok(rules);
+            };
+            for to in [
+                K::Activate,
+                K::ReadStart,
+                K::WriteStart,
+                K::Precharge,
+                K::RefreshBank,
+                K::RefreshAll,
+            ] {
+                rules.push(interval(
+                    "tRFCab",
+                    "JESD238B.01 section 6.3.2.5; Figure 18 note 4",
+                    K::RefreshAll,
+                    to,
+                    R::SamePc,
+                    refresh.rfc_ab.value,
+                    &refresh.rfc_ab,
+                ));
+                rules.push(interval(
+                    "tRFCpb",
+                    "JESD238B.01 section 6.3.2.6; Figure 18 note 4",
+                    K::RefreshBank,
+                    to,
+                    R::SameBank,
+                    refresh.rfc_pb.value,
+                    &refresh.rfc_pb,
+                ));
+            }
+            for to in [K::Activate, K::RefreshBank] {
+                rules.push(interval(
+                    "tRREFD",
+                    "JESD238B.01 section 6.3.2.6",
+                    K::RefreshBank,
+                    to,
+                    R::DifferentBank,
+                    refresh.rrefd.value,
+                    &refresh.rrefd,
+                ));
+            }
+            for (t, relation) in [
+                (Timing::RrdLong, R::SameGroupDifferentBank),
+                (Timing::RrdShort, R::DifferentGroup),
+            ] {
+                rules.push(configured(c, t, K::Activate, K::RefreshBank, relation)?);
+            }
+            rules.push(faw(c, vec![K::Activate, K::RefreshBank])?);
+        }
+    }
+    Ok(rules)
+}

@@ -1,0 +1,811 @@
+{
+  "schema_version": "0.1-pilot",
+  "id": "hbm3:figure:17",
+  "standard": "JESD238B.01",
+  "command": "ACT",
+  "source_pdf": "jedec/JESD238B.01-HBM3-clean.pdf",
+  "source_sha256": "0466bf0da37abff8c82e25cbdfff4ff9e1b5e61a4a1fd16fac010a3ff3aae4c7",
+  "figure_image_sha256": "38f32b51ec369f6250ead15213d504a54db8340f26218d78705968abf6586a54",
+  "sources": {
+    "figure17": {
+      "pdf_page": 53,
+      "printed_page": 39,
+      "figure": "17",
+      "kind": "figure",
+      "image": "output/hbm3/figures/fig-17.png"
+    },
+    "table30": {
+      "pdf_page": 49,
+      "printed_page": 35,
+      "table": "30",
+      "section": "6.3.1",
+      "kind": "command_truth_table"
+    },
+    "table4": {
+      "pdf_page": 20,
+      "printed_page": 6,
+      "table": "4",
+      "section": "3.2",
+      "kind": "addressing_configuration"
+    },
+    "act_text": {
+      "pdf_page": 52,
+      "printed_page": 38,
+      "section": "6.3.2.2",
+      "kind": "normative_text"
+    },
+    "act_parity": {
+      "pdf_page": 53,
+      "printed_page": 39,
+      "section": "6.3.2.2",
+      "kind": "normative_text"
+    },
+    "figure18_note4": {
+      "pdf_page": 54,
+      "printed_page": 40,
+      "figure": "18",
+      "note": 4,
+      "kind": "timing_reference_qualification"
+    }
+  },
+  "phases": [
+    {
+      "id": "rise1",
+      "order": 0,
+      "edge": "rising",
+      "cycle": 1,
+      "source_refs": [
+        "figure17",
+        "table30",
+        "act_text"
+      ]
+    },
+    {
+      "id": "fall1",
+      "order": 1,
+      "edge": "falling",
+      "cycle": 1,
+      "source_refs": [
+        "figure17",
+        "table30",
+        "act_text"
+      ]
+    },
+    {
+      "id": "rise2",
+      "order": 2,
+      "edge": "rising",
+      "cycle": 2,
+      "source_refs": [
+        "figure17",
+        "table30",
+        "act_text"
+      ]
+    }
+  ],
+  "pin_mapping": [
+    {
+      "phase": "rise1",
+      "pin": "R0",
+      "source_label": "L",
+      "kind": "fixed_level",
+      "value": "L",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R1",
+      "source_label": "H",
+      "kind": "fixed_level",
+      "value": "H",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R2",
+      "source_label": "H",
+      "kind": "fixed_level",
+      "value": "H",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R3",
+      "source_label": "PC",
+      "kind": "field",
+      "value": "PC",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R4",
+      "source_label": "SID0/V",
+      "kind": "conditional_field",
+      "value": "SID0",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ],
+      "required_dimension": "sid_bits",
+      "minimum_bits": 1,
+      "fallback": "V",
+      "condition_source_refs": [
+        "table4",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R5",
+      "source_label": "SID1/V",
+      "kind": "conditional_field",
+      "value": "SID1",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ],
+      "required_dimension": "sid_bits",
+      "minimum_bits": 2,
+      "fallback": "V",
+      "condition_source_refs": [
+        "table4",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R6",
+      "source_label": "BA0",
+      "kind": "field",
+      "value": "BA0",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R7",
+      "source_label": "BA1",
+      "kind": "field",
+      "value": "BA1",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R8",
+      "source_label": "BA2",
+      "kind": "field",
+      "value": "BA2",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise1",
+      "pin": "R9",
+      "source_label": "BA3",
+      "kind": "field",
+      "value": "BA3",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R0",
+      "source_label": "H",
+      "kind": "fixed_level",
+      "value": "H",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R1",
+      "source_label": "H",
+      "kind": "fixed_level",
+      "value": "H",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R2",
+      "source_label": "RA8",
+      "kind": "field",
+      "value": "RA8",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R3",
+      "source_label": "RA9",
+      "kind": "field",
+      "value": "RA9",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R4",
+      "source_label": "RA10",
+      "kind": "field",
+      "value": "RA10",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R5",
+      "source_label": "RA11",
+      "kind": "field",
+      "value": "RA11",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R6",
+      "source_label": "RA12",
+      "kind": "field",
+      "value": "RA12",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R7",
+      "source_label": "RA13/V",
+      "kind": "conditional_field",
+      "value": "RA13",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ],
+      "required_dimension": "row_bits",
+      "minimum_bits": 14,
+      "fallback": "V",
+      "condition_source_refs": [
+        "table4",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R8",
+      "source_label": "RA14/V",
+      "kind": "conditional_field",
+      "value": "RA14",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ],
+      "required_dimension": "row_bits",
+      "minimum_bits": 15,
+      "fallback": "V",
+      "condition_source_refs": [
+        "table4",
+        "table30"
+      ]
+    },
+    {
+      "phase": "fall1",
+      "pin": "R9",
+      "source_label": "V",
+      "kind": "valid_level",
+      "value": "V",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R0",
+      "source_label": "H",
+      "kind": "fixed_level",
+      "value": "H",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R1",
+      "source_label": "H",
+      "kind": "fixed_level",
+      "value": "H",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R2",
+      "source_label": "RA0",
+      "kind": "field",
+      "value": "RA0",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R3",
+      "source_label": "RA1",
+      "kind": "field",
+      "value": "RA1",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R4",
+      "source_label": "RA2",
+      "kind": "field",
+      "value": "RA2",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R5",
+      "source_label": "RA3",
+      "kind": "field",
+      "value": "RA3",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R6",
+      "source_label": "RA4",
+      "kind": "field",
+      "value": "RA4",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R7",
+      "source_label": "RA5",
+      "kind": "field",
+      "value": "RA5",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R8",
+      "source_label": "RA6",
+      "kind": "field",
+      "value": "RA6",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    },
+    {
+      "phase": "rise2",
+      "pin": "R9",
+      "source_label": "RA7",
+      "kind": "field",
+      "value": "RA7",
+      "source_refs": [
+        "figure17",
+        "table30"
+      ]
+    }
+  ],
+  "profiles": [
+    {
+      "density_code": "0000",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 2,
+      "configuration": "base configuration; stack height not specified here",
+      "row_bits": 13,
+      "sid_bits": 0,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 8,
+      "source_table_column": 1,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0100",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 4,
+      "configuration": "base configuration; stack height not specified here",
+      "row_bits": 14,
+      "sid_bits": 0,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 8,
+      "source_table_column": 2,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1000",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 6,
+      "configuration": "base configuration; stack height not specified here",
+      "row_bits": 15,
+      "sid_bits": 0,
+      "bank_bits": 4,
+      "invalid_row_top2": [
+        "11"
+      ],
+      "invalid_sid_values": [],
+      "source_table_row": 8,
+      "source_table_column": 3,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1100",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 8,
+      "configuration": "base configuration; stack height not specified here",
+      "row_bits": 15,
+      "sid_bits": 0,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 8,
+      "source_table_column": 4,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0001",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 4,
+      "configuration": "8 Gb 8High",
+      "row_bits": 13,
+      "sid_bits": 1,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 18,
+      "source_table_column": 1,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0010",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 6,
+      "configuration": "8 Gb 12High",
+      "row_bits": 13,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [
+        3
+      ],
+      "source_table_row": 18,
+      "source_table_column": 2,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0011",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 8,
+      "configuration": "8 Gb 16High",
+      "row_bits": 13,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 18,
+      "source_table_column": 3,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0101",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 8,
+      "configuration": "16 Gb 8High",
+      "row_bits": 14,
+      "sid_bits": 1,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 18,
+      "source_table_column": 4,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0110",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 12,
+      "configuration": "16 Gb 12High",
+      "row_bits": 14,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [
+        3
+      ],
+      "source_table_row": 18,
+      "source_table_column": 5,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "0111",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 16,
+      "configuration": "16 Gb 16High",
+      "row_bits": 14,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 18,
+      "source_table_column": 6,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1001",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 12,
+      "configuration": "24 Gb 8High",
+      "row_bits": 15,
+      "sid_bits": 1,
+      "bank_bits": 4,
+      "invalid_row_top2": [
+        "11"
+      ],
+      "invalid_sid_values": [],
+      "source_table_row": 28,
+      "source_table_column": 1,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1010",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 18,
+      "configuration": "24 Gb 12High",
+      "row_bits": 15,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [
+        "11"
+      ],
+      "invalid_sid_values": [
+        3
+      ],
+      "source_table_row": 28,
+      "source_table_column": 2,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1011",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 24,
+      "configuration": "24 Gb 16High",
+      "row_bits": 15,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [
+        "11"
+      ],
+      "invalid_sid_values": [],
+      "source_table_row": 28,
+      "source_table_column": 3,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1101",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 16,
+      "configuration": "32 Gb 8High",
+      "row_bits": 15,
+      "sid_bits": 1,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 28,
+      "source_table_column": 4,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1110",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 24,
+      "configuration": "32 Gb 12High",
+      "row_bits": 15,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [
+        3
+      ],
+      "source_table_row": 28,
+      "source_table_column": 5,
+      "source_refs": [
+        "table4"
+      ]
+    },
+    {
+      "density_code": "1111",
+      "density_code_register": "DEVICE_ID[27:24]",
+      "channel_density_Gb": 32,
+      "configuration": "32 Gb 16High",
+      "row_bits": 15,
+      "sid_bits": 2,
+      "bank_bits": 4,
+      "invalid_row_top2": [],
+      "invalid_sid_values": [],
+      "source_table_row": 28,
+      "source_table_column": 6,
+      "source_refs": [
+        "table4"
+      ]
+    }
+  ],
+  "rules": [
+    {
+      "id": "valid_level",
+      "kind": "level_domain",
+      "expression": "V in {H,L}; V != floating",
+      "scope": "All R[9:0], including unused SID/RA fields",
+      "source_refs": [
+        "table30"
+      ]
+    },
+    {
+      "id": "pseudo_channel",
+      "kind": "selection",
+      "expression": "PC=0 selects PC0; PC=1 selects PC1; unselected PC performs RNOP",
+      "source_refs": [
+        "table30"
+      ]
+    },
+    {
+      "id": "bank_identity",
+      "kind": "address_composition",
+      "expression": "For ACT, SID participates in the bank address; bank comparison must include applicable SID and PC scope",
+      "source_refs": [
+        "table30",
+        "table4"
+      ]
+    },
+    {
+      "id": "next_half_cycle",
+      "kind": "conditional_command_set",
+      "phase": "falling CK of cycle 2",
+      "alternatives": [
+        {
+          "command": "RNOP",
+          "condition": "always for this command-slot rule"
+        },
+        {
+          "command": "PREpb",
+          "condition": "other PC, or same PC and different bank (including SID)"
+        },
+        {
+          "command": "PREab",
+          "condition": "other PC"
+        }
+      ],
+      "qualification": "Applicable timing constraints must also be satisfied; this is not a complete legality check.",
+      "source_refs": [
+        "table30",
+        "act_text"
+      ]
+    },
+    {
+      "id": "parity",
+      "kind": "condition",
+      "expression": "If MR0 OP6 enables CA parity, all pins participate; APAR requires valid H/L even when parity disabled",
+      "source_refs": [
+        "table30",
+        "act_parity"
+      ]
+    },
+    {
+      "id": "activation_reference",
+      "kind": "timing_reference",
+      "event": "rise2",
+      "expression": "Actual bank/row activation initiates at the second rising edge",
+      "qualification": "Do not apply rise2 to all incoming timing rules: Figure 18 NOTE 4 uses first ACT cycle for tXP/tXS and second for tRFC/tMOD.",
+      "source_refs": [
+        "act_text",
+        "figure18_note4"
+      ]
+    }
+  ],
+  "coverage": {
+    "pin_slots": "30/30, visually cross-checked with Table 30",
+    "density_codes": "16/16 from Table 4",
+    "supported": [
+      "forward lookup",
+      "reverse lookup",
+      "configuration-dependent field resolution",
+      "next-half-cycle command-class check"
+    ],
+    "not_covered": [
+      "setup/hold and electrical thresholds",
+      "APAR calculation/waveform",
+      "complete bank-state/timing legality",
+      "device-specific support",
+      "RTL generation"
+    ],
+    "complete_pin_mapping": true,
+    "executable_protocol_model": false
+  }
+}

@@ -1,0 +1,3 @@
+{"at": 0, "commands": [{"id": "mrs", "command": {"ModeRegisterSet": {"address": 2, "value": 8}}}], "writes": []}
+{"at": 9000000, "commands": [{"id": "act", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 0}}}], "writes": []}
+{"at": 20000000, "commands": [{"id": "read", "command": {"Read": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "column": 0}}}], "writes": []}

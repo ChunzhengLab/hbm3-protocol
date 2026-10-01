@@ -1,0 +1,235 @@
+//! BL8 WRITE WDQS/DQ trains, JESD238B.01 6.3.3.3 and Figures 40–42.
+//! Fixed CK and explicit tDQSS; overlapping pre/postamble edges are shared.
+use crate::{
+    Result,
+    clocked::{ClockedConfig, ClockedSampler},
+    device::WriteInput,
+    memory::Beat,
+    pins::{Direction, Edge, PinBus, PinDrive},
+    sampling::SampleReport,
+    types::{SimDuration, SimTime},
+};
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WriteStrobeConfig {
+    pub ck: SimDuration,
+    pub wl: u64,
+    pub dqss_fs: i64,
+    pub setup: SimDuration,
+    pub hold: SimDuration,
+    pub source: String,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReceivedWriteBeat {
+    pub at: SimTime,
+    pub confirmed_at: SimTime,
+    pub input: WriteInput,
+    pub lane_reports: Vec<SampleReport>,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WriteStrobeBatch {
+    pub beats: Vec<ReceivedWriteBeat>,
+    pub completed: bool,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct WriteStrobeReceiver {
+    sampler: ClockedSampler,
+    config: WriteStrobeConfig,
+    first_edge: SimTime,
+    expected: std::collections::BTreeMap<SimTime, Edge>,
+    data_slots: std::collections::BTreeMap<SimTime, (String, u8)>,
+    ids: std::collections::BTreeSet<String>,
+    frontier: Option<SimTime>,
+    completed: bool,
+    stopped: bool,
+}
+impl WriteStrobeReceiver {
+    pub fn new(transfer: String, command_at: SimTime, config: WriteStrobeConfig) -> Result<Self> {
+        if transfer.trim().is_empty()
+            || config.ck.0 == 0
+            || !config.ck.0.is_multiple_of(4)
+            || !(4..=19).contains(&config.wl)
+            || config.setup.0 == 0
+            || config.hold.0 == 0
+            || config
+                .setup
+                .0
+                .checked_add(config.hold.0)
+                .is_none_or(|v| v >= config.ck.0 / 4)
+        {
+            return Err("invalid WRITE strobe contract".into());
+        }
+        let nominal = command_at
+            .0
+            .checked_add(
+                (config.wl - 1)
+                    .checked_mul(config.ck.0)
+                    .ok_or("WL overflow")?,
+            )
+            .ok_or("WRITE strobe time overflow")?;
+        let first = if config.dqss_fs >= 0 {
+            nominal.checked_add(config.dqss_fs as u64)
+        } else {
+            nominal.checked_sub(config.dqss_fs.unsigned_abs())
+        }
+        .ok_or("tDQSS time overflow")?;
+        if first < command_at.0 {
+            return Err("WDQS preamble predates WRITE".into());
+        }
+        let end = first
+            .checked_add((config.ck.0 / 4).checked_mul(15).ok_or("burst overflow")?)
+            .ok_or("burst overflow")?;
+        end.checked_add(config.hold.0).ok_or("hold overflow")?;
+        let mut definitions = vec![
+            ("WDQS_t".into(), Direction::Input),
+            ("WDQS_c".into(), Direction::Input),
+        ];
+        definitions.extend((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)));
+        let sampler = ClockedSampler::new(
+            PinBus::new(definitions)?,
+            ClockedConfig {
+                positive: "WDQS_t".into(),
+                negative: "WDQS_c".into(),
+                lanes: (0..32).map(|i| format!("DQ{i}")).collect(),
+                setup: config.setup,
+                hold: config.hold,
+                rule: "WRITE-tDIVW".into(),
+                source: config.source.clone(),
+            },
+        )?;
+        let expected = (0..16)
+            .map(|i| {
+                (
+                    SimTime(first + i * (config.ck.0 / 4)),
+                    if i % 2 == 0 {
+                        Edge::Rising
+                    } else {
+                        Edge::Falling
+                    },
+                )
+            })
+            .collect();
+        let data_slots = (0..8u8)
+            .map(|i| {
+                (
+                    SimTime(first + (u64::from(i) + 4) * (config.ck.0 / 4)),
+                    (transfer.clone(), i),
+                )
+            })
+            .collect();
+        Ok(Self {
+            sampler,
+            config,
+            first_edge: SimTime(first),
+            expected,
+            data_slots,
+            ids: std::collections::BTreeSet::from([transfer]),
+            frontier: None,
+            completed: false,
+            stopped: false,
+        })
+    }
+    /// Add a command before its preamble starts. Data slots may not overlap;
+    /// matching pre/postamble edges merge into a shared continuous WDQS train.
+    /// tCCD and bank legality remain the protocol core's responsibility.
+    pub fn append(&mut self, transfer: String, command_at: SimTime) -> Result<()> {
+        if self.stopped || self.completed || self.ids.contains(&transfer) {
+            return Err("closed train or duplicate WRITE transfer".into());
+        }
+        let candidate = Self::new(transfer.clone(), command_at, self.config.clone())?;
+        if self.frontier.is_some_and(|at| candidate.first_edge <= at)
+            || candidate.first_edge.0.abs_diff(self.first_edge.0) % self.config.ck.0 != 0
+        {
+            return Err("WRITE train begins in closed time or incompatible CK phase".into());
+        }
+        if candidate
+            .data_slots
+            .keys()
+            .any(|at| self.data_slots.contains_key(at))
+        {
+            return Err("overlapping WRITE data slots".into());
+        }
+        if candidate
+            .expected
+            .iter()
+            .any(|(at, edge)| self.expected.get(at).is_some_and(|old| old != edge))
+        {
+            return Err("conflicting WRITE strobe polarity".into());
+        }
+        self.expected.extend(candidate.expected);
+        self.data_slots.extend(candidate.data_slots);
+        self.ids.insert(transfer);
+        Ok(())
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub fn next_completion(&self) -> Option<SimTime> {
+        self.expected
+            .first_key_value()
+            .map(|(at, _)| *at)
+            .into_iter()
+            .chain(self.sampler.next_completion())
+            .min()
+    }
+
+    pub fn advance(&mut self, at: SimTime, drives: &[PinDrive]) -> Result<WriteStrobeBatch> {
+        if self.stopped {
+            return Err("WRITE strobe receiver stopped".into());
+        }
+        let batch = self.sampler.advance(at, drives)?;
+        self.frontier = Some(at);
+        let result = (|| {
+            if batch.invalid_clock {
+                return Err("invalid differential WDQS".into());
+            }
+            if let Some((&expected, &polarity)) = self.expected.first_key_value() {
+                if at > expected || (at == expected && batch.edge.is_none()) {
+                    return Err(format!("missing WDQS edge at {} fs", expected.0));
+                }
+                if let Some(edge) = batch.edge {
+                    if at != expected || edge != polarity {
+                        return Err("unexpected WDQS phase or polarity".into());
+                    }
+                    self.expected.remove(&expected);
+                }
+            } else if batch.edge.is_some() {
+                return Err("extra WDQS edge after WRITE train".into());
+            }
+            let mut beats = Vec::new();
+            for frame in batch.frames {
+                if let Some((transfer, index)) = self.data_slots.remove(&frame.at) {
+                    let mut beat = Beat::default();
+                    for (lane, report) in frame.lanes.iter().enumerate() {
+                        if let Some(value) = report.value.filter(|_| report.faults.is_empty()) {
+                            beat.known_mask |= 1 << lane;
+                            if value {
+                                beat.value |= 1 << lane;
+                            }
+                        }
+                    }
+                    beats.push(ReceivedWriteBeat {
+                        at: frame.at,
+                        confirmed_at: frame.confirmed_at,
+                        input: WriteInput {
+                            transfer,
+                            index,
+                            beat,
+                        },
+                        lane_reports: frame.lanes,
+                    });
+                }
+            }
+            let finished = self.expected.is_empty()
+                && self.data_slots.is_empty()
+                && self.sampler.next_completion().is_none();
+            let completed = finished && !self.completed;
+            self.completed |= finished;
+            Ok(WriteStrobeBatch { beats, completed })
+        })();
+        if result.is_err() {
+            self.stopped = true;
+        }
+        result
+    }
+}

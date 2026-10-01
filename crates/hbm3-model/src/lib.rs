@@ -1,0 +1,42 @@
+//! HBM3 command model and digital simulation primitives; see the support matrix for limits.
+pub mod act;
+pub mod sim;
+pub mod types;
+pub type Result<T> = std::result::Result<T, String>;
+pub mod clock;
+mod column_plan;
+pub mod config;
+pub mod contracts;
+pub mod data_trust;
+pub mod decision;
+pub mod device;
+pub mod lifecycle;
+pub mod memory;
+pub mod pins;
+pub mod refresh;
+pub mod registers;
+pub mod response;
+pub mod timing;
+mod timing_bindings;
+mod transaction;
+
+pub mod sampling;
+
+pub mod clocked;
+
+pub mod act_assembler;
+
+pub mod act_pin_session;
+
+pub mod clock_monitor;
+
+pub mod row_assembler;
+
+pub mod column_assembler;
+
+pub mod write_strobe;
+
+pub mod read_strobe;
+
+pub mod read_pins;
+mod snapshot;

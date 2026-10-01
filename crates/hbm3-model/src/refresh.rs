@@ -1,0 +1,340 @@
+//! Per-SID refresh rounds (JESD238B.01 §6.3.2.6, Figure 27).
+//! Long-term refresh debt is tracked separately; these are not retention guarantees.
+use crate::{Result, device::BankKey};
+use std::collections::BTreeMap;
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Round {
+    mask: u16,
+    barrier: u64,
+}
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct RefreshRounds {
+    rounds: BTreeMap<(u8, u8), Round>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoundViolation {
+    pub bank: BankKey,
+    pub at: u64,
+    pub mask: u16,
+    pub barrier: u64,
+    pub waiting_for_completion: bool,
+}
+impl RoundViolation {
+    pub fn message(&self) -> String {
+        if self.waiting_for_completion {
+            format!("REFpb round barrier until {}", self.barrier)
+        } else {
+            "REFpb repeats bank before all 16 banks in SID refreshed".into()
+        }
+    }
+}
+impl RefreshRounds {
+    /// A proposal changes no live round. The same assessment backs accept and
+    /// simulator preparation, so a query never increments the real mask.
+    pub fn prepare_accept(
+        &self,
+        bank: BankKey,
+        at: u64,
+        recovery: u64,
+    ) -> Result<(Self, Option<RoundViolation>)> {
+        if bank.pc > 1 || bank.bank >= 16 || bank.sid > 3 {
+            return Err("invalid refresh address".into());
+        }
+        let r = self
+            .rounds
+            .get(&(bank.pc, bank.sid))
+            .cloned()
+            .unwrap_or_default();
+        let mask = if r.mask == u16::MAX { 0 } else { r.mask };
+        let bit = 1u16 << bank.bank;
+        if at < r.barrier || mask & bit != 0 {
+            return Ok((
+                self.clone(),
+                Some(RoundViolation {
+                    bank,
+                    at,
+                    mask: r.mask,
+                    barrier: r.barrier,
+                    waiting_for_completion: at < r.barrier,
+                }),
+            ));
+        }
+        let mut next = self.clone();
+        let mask = mask | bit;
+        let barrier = if mask == u16::MAX {
+            at.checked_add(recovery).ok_or("refresh barrier overflow")?
+        } else {
+            r.barrier
+        };
+        next.rounds
+            .insert((bank.pc, bank.sid), Round { mask, barrier });
+        Ok((next, None))
+    }
+    pub fn accept(&mut self, bank: BankKey, at: u64, recovery: u64) -> Result<()> {
+        let (next, violation) = self.prepare_accept(bank, at, recovery)?;
+        if let Some(v) = violation {
+            return Err(v.message());
+        }
+        *self = next;
+        Ok(())
+    }
+    pub fn synchronize_pc(&mut self, pc: u8) {
+        self.rounds.retain(|(p, _), _| *p != pc);
+    }
+    pub fn mask(&self, pc: u8, sid: u8) -> u16 {
+        self.rounds.get(&(pc, sid)).map_or(0, |r| r.mask)
+    }
+}
+
+/// Fixed-temperature refresh accounting from an explicitly declared initialization epoch.
+/// Each bank receives one obligation per tREFI. REFab services every bank in its PC;
+/// REFpb services only its target, so partial rounds cannot erase another bank's debt.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Ledger {
+    serviced: u64,
+    last: u64,
+    recent: std::collections::VecDeque<u64>,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RefreshAccounting {
+    paused: Option<u64>,
+    epoch: u64,
+    interval: u64,
+    banks: BTreeMap<BankKey, Ledger>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AccountingFailure {
+    Paused,
+    GapOverdue,
+    EarlierDebt,
+    DenseRate,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountingViolation {
+    pub kind: AccountingFailure,
+    pub bank: Option<BankKey>,
+    pub at: u64,
+    pub earliest: Option<u64>,
+    pub epoch: u64,
+    pub interval: u64,
+    pub serviced: u64,
+    pub last: Option<u64>,
+    pub recent: Vec<u64>,
+}
+impl AccountingViolation {
+    pub fn message(&self) -> &'static str {
+        match self.kind {
+            AccountingFailure::Paused => "external refresh during self refresh",
+            AccountingFailure::GapOverdue => "refresh gap exceeds 9*tREFI",
+            AccountingFailure::EarlierDebt => {
+                "refresh service cannot erase an earlier overdue obligation"
+            }
+            AccountingFailure::DenseRate => "more than 9 refreshes to bank in tREFI window",
+        }
+    }
+}
+impl RefreshAccounting {
+    pub fn new(epoch: u64, interval: u64, keys: Vec<BankKey>) -> Result<Self> {
+        if interval == 0 || keys.is_empty() {
+            return Err("refresh accounting requires interval and banks".into());
+        }
+        let span = interval.checked_mul(9).ok_or("refresh interval overflow")?;
+        epoch.checked_add(span).ok_or("refresh epoch overflow")?;
+        let mut banks = BTreeMap::new();
+        for key in keys {
+            if banks
+                .insert(
+                    key,
+                    Ledger {
+                        serviced: 0,
+                        last: epoch,
+                        recent: Default::default(),
+                    },
+                )
+                .is_some()
+            {
+                return Err("duplicate refresh bank".into());
+            }
+        }
+        Ok(Self {
+            paused: None,
+            epoch,
+            interval,
+            banks,
+        })
+    }
+    fn bank_deadline(&self, ledger: &Ledger) -> u128 {
+        let debt =
+            u128::from(self.epoch) + (u128::from(ledger.serviced) + 9) * u128::from(self.interval);
+        // Gap may equal 9*tREFI. The first failing integer-fs instant is one fs later.
+        let gap = u128::from(ledger.last) + 9 * u128::from(self.interval) + 1;
+        debt.min(gap)
+    }
+    pub fn next_deadline(&self) -> Option<u64> {
+        if self.paused.is_some() {
+            return None;
+        }
+        self.banks
+            .values()
+            .map(|l| self.bank_deadline(l))
+            .min()
+            .and_then(|t| u64::try_from(t).ok())
+    }
+    pub fn check(&self, at: u64) -> Result<()> {
+        let at = self.paused.unwrap_or(at);
+        if at < self.epoch {
+            return Err("refresh time before initialization epoch".into());
+        }
+        for (bank, ledger) in &self.banks {
+            if u128::from(at) >= self.bank_deadline(ledger) {
+                return Err(format!(
+                    "refresh obligation overdue for {bank:?}; serviced={} elapsed_fs={}; JESD238B.01 6.3.2.5",
+                    ledger.serviced,
+                    at - self.epoch
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// Service at a deadline precedes the deadline audit at the same timestamp.
+    /// Transactional: any invalid bank or excessive rate rejects all service targets.
+    pub fn service(&mut self, at: u64, targets: &[BankKey]) -> Result<()> {
+        let (next, violations) = self.prepare_service(at, targets)?;
+        if !violations.is_empty() {
+            return Err(violations
+                .iter()
+                .map(|v| v.message())
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+        *self = next;
+        Ok(())
+    }
+    /// Preserve all applicable per-bank debt/rate blockers and prepare one
+    /// transactional successor. Invalid proposals cannot partially service debt.
+    pub fn prepare_service(
+        &self,
+        at: u64,
+        targets: &[BankKey],
+    ) -> Result<(Self, Vec<AccountingViolation>)> {
+        if at < self.epoch || targets.is_empty() {
+            return Err("invalid refresh service epoch/targets".into());
+        }
+        if self.paused.is_some() {
+            return Ok((
+                self.clone(),
+                vec![AccountingViolation {
+                    kind: AccountingFailure::Paused,
+                    bank: None,
+                    at,
+                    earliest: None,
+                    epoch: self.epoch,
+                    interval: self.interval,
+                    serviced: 0,
+                    last: None,
+                    recent: vec![],
+                }],
+            ));
+        }
+        let mut unique = std::collections::BTreeSet::new();
+        let mut staged = self.clone();
+        let mut violations = vec![];
+        for key in targets {
+            if !unique.insert(*key) {
+                return Err("duplicate refresh service target".into());
+            }
+            let ledger = staged.banks.get_mut(key).ok_or("unknown refresh bank")?;
+            if at < ledger.last {
+                return Err("nonmonotonic refresh service".into());
+            }
+            let mut fail = |kind, earliest| {
+                violations.push(AccountingViolation {
+                    kind,
+                    bank: Some(*key),
+                    at,
+                    earliest,
+                    epoch: self.epoch,
+                    interval: self.interval,
+                    serviced: ledger.serviced,
+                    last: Some(ledger.last),
+                    recent: ledger.recent.iter().copied().collect(),
+                })
+            };
+            if u128::from(at - ledger.last) > 9 * u128::from(self.interval) {
+                fail(AccountingFailure::GapOverdue, None);
+            }
+            if at > self.epoch
+                && ((at - 1 - self.epoch) / self.interval).saturating_sub(ledger.serviced) > 8
+            {
+                fail(AccountingFailure::EarlierDebt, None);
+            }
+            let recent: std::collections::VecDeque<_> = ledger
+                .recent
+                .iter()
+                .copied()
+                .filter(|t| at - *t < self.interval)
+                .collect();
+            if recent.len() >= 9 {
+                fail(
+                    AccountingFailure::DenseRate,
+                    Some(
+                        recent[0]
+                            .checked_add(self.interval)
+                            .ok_or("refresh rate time overflow")?,
+                    ),
+                );
+            }
+            ledger.recent = recent;
+            ledger.serviced = ledger
+                .serviced
+                .checked_add(1)
+                .ok_or("refresh count overflow")?;
+            ledger.last = at;
+            ledger.recent.push_back(at);
+        }
+        if violations.is_empty() {
+            Ok((staged, violations))
+        } else {
+            Ok((self.clone(), violations))
+        }
+    }
+    pub fn pause(&mut self, at: u64) -> Result<()> {
+        if self.paused.is_some() {
+            return Err("already in self refresh".into());
+        }
+        self.check(at)?;
+        self.paused = Some(at);
+        Ok(())
+    }
+    pub fn resume(&mut self, at: u64) -> Result<()> {
+        let start = self.paused.ok_or("not in self refresh")?;
+        let elapsed = at.checked_sub(start).ok_or("self refresh time backwards")?;
+        let mut next = self.clone();
+        next.epoch = next.epoch.checked_add(elapsed).ok_or("epoch overflow")?;
+        for ledger in next.banks.values_mut() {
+            ledger.last = ledger
+                .last
+                .checked_add(elapsed)
+                .ok_or("refresh last time overflow")?;
+            // Rate limits use physical service timestamps, not paused debt time.
+            while ledger
+                .recent
+                .front()
+                .is_some_and(|t| at - *t >= next.interval)
+            {
+                ledger.recent.pop_front();
+            }
+        }
+        next.paused = None;
+        *self = next;
+        Ok(())
+    }
+    pub fn postponed(&self, key: BankKey, at: u64) -> Result<u64> {
+        let at = self.paused.unwrap_or(at);
+        let l = self.banks.get(&key).ok_or("unknown refresh bank")?;
+        let elapsed = at
+            .checked_sub(self.epoch)
+            .ok_or("time before refresh epoch")?;
+        Ok((elapsed / self.interval).saturating_sub(l.serviced))
+    }
+}

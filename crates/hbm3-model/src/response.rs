@@ -1,0 +1,205 @@
+//! Device consequences and host policy are independent. These records describe
+//! implemented logical behavior; a data-uncertainty report is not CA parity/AERR.
+use crate::{
+    contracts::{FactRef, RuleRef},
+    memory::BurstAddress,
+    types::SimTime,
+};
+use serde::{Deserialize, Serialize};
+
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.5";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReportPolicy {
+    #[default]
+    Continue,
+    Pause,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostAction {
+    Continue,
+    Pause,
+    Stop,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiagnosticKind {
+    CandidateRejected,
+    InputError,
+    ExternalObligationFailed,
+    InternalError,
+    RefreshObligationFailed,
+    DataUncertainty,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObligationRef {
+    pub operation: String,
+    pub index: u8,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cause {
+    Command { operation: String, start: SimTime },
+    InputBeat(ObligationRef),
+    Obligation(ObligationRef),
+    Fact(FactRef),
+    WriteFault(crate::data_trust::WriteFault),
+    TimingReference(crate::timing::TimingEvent),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataRegion {
+    pub address: BurstAddress,
+    pub index: u8,
+    pub mask: u32,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceConsequence {
+    CandidatesRejected {
+        operations: Vec<String>,
+    },
+    ObligationFailed {
+        obligation: ObligationRef,
+        dependent_facts: Vec<FactRef>,
+        invalidated_data: Option<DataRegion>,
+    },
+    /// The beat and its known mask were committed; neither the operation nor
+    /// its future work is rejected or cancelled by this diagnostic.
+    DataCommitted {
+        obligation: ObligationRef,
+        unknown: DataRegion,
+    },
+    InputEvidenceRejected,
+    NoRecoveryContract,
+    InternalFailure,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub schema: String,
+    pub id: u64,
+    pub at: SimTime,
+    pub kind: DiagnosticKind,
+    pub causes: Vec<Cause>,
+    pub rules: Vec<RuleRef>,
+    /// False while legacy command rules still return a string instead of all
+    /// rule/parameter/fact metadata. Presence of a record is not full A8 coverage.
+    pub evidence_complete: bool,
+    pub consequence: DeviceConsequence,
+    pub host_action: HostAction,
+    pub message: String,
+    pub timing: Vec<crate::timing::Violation>,
+    pub decision: Option<Box<crate::decision::CommandDecision>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    Candidate,
+    Input,
+    MissingInput,
+    InvalidWriteInput,
+    UnboundInput,
+    Internal,
+    Refresh,
+}
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub kind: FailureKind,
+    pub message: String,
+    pub write_fault: Option<crate::data_trust::WriteFault>,
+    pub timing: Vec<crate::timing::Violation>,
+    pub decision: Option<Box<crate::decision::CommandDecision>>,
+}
+impl Failure {
+    pub fn decision(decision: crate::decision::CommandDecision) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::Candidate,
+            message: decision.message(),
+            timing: decision.timing.violations.clone(),
+            decision: Some(Box::new(decision)),
+        }
+    }
+
+    pub fn candidate(message: impl Into<String>) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::Candidate,
+            message: message.into(),
+            timing: vec![],
+            decision: None,
+        }
+    }
+    pub fn input(message: impl Into<String>) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::Input,
+            message: message.into(),
+            timing: vec![],
+            decision: None,
+        }
+    }
+    pub fn missing_input(message: impl Into<String>) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::MissingInput,
+            message: message.into(),
+            timing: vec![],
+            decision: None,
+        }
+    }
+    pub fn invalid_write(message: impl Into<String>, fault: crate::data_trust::WriteFault) -> Self {
+        Self { kind: FailureKind::InvalidWriteInput, write_fault: Some(fault), ..Self::input(message) }
+    }
+    pub fn unbound_input(message: impl Into<String>) -> Self {
+        Self { kind: FailureKind::UnboundInput, ..Self::input(message) }
+    }
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::Internal,
+            message: message.into(),
+            timing: vec![],
+            decision: None,
+        }
+    }
+    pub fn refresh(message: impl Into<String>) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::Refresh,
+            message: message.into(),
+            timing: vec![],
+            decision: None,
+        }
+    }
+    pub fn timing(violations: Vec<crate::timing::Violation>) -> Self {
+        Self {
+            write_fault: None,
+            kind: FailureKind::Candidate,
+            message: violations
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{}: {} reference={} earliest_fs={} actual_fs={}; {}",
+                        v.rule,
+                        v.event_id,
+                        v.reference_ids.join(","),
+                        v.earliest.0,
+                        v.candidate_at.0,
+                        v.source
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            timing: violations,
+            decision: None,
+        }
+    }
+}
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::candidate(message)
+    }
+}
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::candidate(message)
+    }
+}
+pub(crate) type ExecutionResult<T> = std::result::Result<T, Failure>;

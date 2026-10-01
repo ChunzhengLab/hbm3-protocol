@@ -1,0 +1,155 @@
+//! Setup/hold checked digital sampling. Samples remain provisional until hold closes.
+use crate::{
+    Result,
+    pins::{PinBus, PinDrive},
+    types::{SimDuration, SimTime},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampleRequest {
+    pub id: String,
+    pub pin: String,
+    pub setup: SimDuration,
+    pub hold: SimDuration,
+    pub rule: String,
+    pub source: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SampleFault {
+    UnknownOrContended,
+    Setup {
+        actual_fs: u64,
+        required_fs: u64,
+    },
+    Hold {
+        changed_at: SimTime,
+        required_until: SimTime,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleReport {
+    pub id: String,
+    pub pin: String,
+    pub sampled_at: SimTime,
+    pub finalized_at: SimTime,
+    pub value: Option<bool>,
+    pub rule: String,
+    pub source: String,
+    pub faults: Vec<SampleFault>,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SamplingBus {
+    bus: PinBus,
+    pending: BTreeMap<String, SampleReport>,
+    used_ids: BTreeSet<String>,
+}
+impl SamplingBus {
+    pub fn new(bus: PinBus) -> Self {
+        Self {
+            bus,
+            pending: BTreeMap::new(),
+            used_ids: BTreeSet::new(),
+        }
+    }
+    pub fn bus(&self) -> &PinBus {
+        &self.bus
+    }
+    pub fn pending_samples(&self) -> usize {
+        self.pending.len()
+    }
+    /// Earliest hold deadline. The caller must schedule a wakeup here even if
+    /// there are no more pin drives. Advancing past it still reports its exact time.
+    pub fn next_completion(&self) -> Option<SimTime> {
+        self.pending.values().map(|s| s.finalized_at).min()
+    }
+    /// Drives and samples share one physical-time batch. Hold violations poison
+    /// provisional results; no valid result escapes before its hold deadline.
+    pub fn advance(
+        &mut self,
+        at: SimTime,
+        drives: &[PinDrive],
+        requests: &[SampleRequest],
+    ) -> Result<Vec<SampleReport>> {
+        let mut staged = self.clone();
+        let result = staged.apply(at, drives, requests)?;
+        *self = staged;
+        Ok(result)
+    }
+    fn apply(
+        &mut self,
+        at: SimTime,
+        drives: &[PinDrive],
+        requests: &[SampleRequest],
+    ) -> Result<Vec<SampleReport>> {
+        for request in requests {
+            if request.id.trim().is_empty()
+                || request.rule.trim().is_empty()
+                || request.source.trim().is_empty()
+                || !self.used_ids.insert(request.id.clone())
+            {
+                return Err("sample requires unique ID, rule and source".into());
+            }
+            // Zero margins would hide same-batch data/edge ambiguity.
+            if request.setup.0 == 0 || request.hold.0 == 0 {
+                return Err("sampling requires positive setup and hold".into());
+            }
+            self.bus.inspect(&request.pin)?;
+            at.checked_add(request.hold)?;
+        }
+        let snapshot = self.bus.resolve(at, drives)?;
+        for sample in self.pending.values_mut() {
+            let pin = &snapshot[&sample.pin];
+            if at < sample.finalized_at && pin.changed_at == Some(at) {
+                sample.faults.push(SampleFault::Hold {
+                    changed_at: at,
+                    required_until: sample.finalized_at,
+                });
+                sample.value = None;
+            }
+        }
+        for request in requests {
+            let pin = &snapshot[&request.pin];
+            let mut faults = Vec::new();
+            let mut value = pin.value.known().filter(|_| !pin.contention);
+            if value.is_none() {
+                faults.push(SampleFault::UnknownOrContended);
+            }
+            // Initial undriven state is unknown; known values have a change timestamp.
+            let elapsed = pin.changed_at.map(|t| at.0 - t.0).unwrap_or(0);
+            if elapsed < request.setup.0 {
+                faults.push(SampleFault::Setup {
+                    actual_fs: elapsed,
+                    required_fs: request.setup.0,
+                });
+                value = None;
+            }
+            self.pending.insert(
+                request.id.clone(),
+                SampleReport {
+                    id: request.id.clone(),
+                    pin: request.pin.clone(),
+                    sampled_at: at,
+                    finalized_at: at.checked_add(request.hold)?,
+                    value,
+                    rule: request.rule.clone(),
+                    source: request.source.clone(),
+                    faults,
+                },
+            );
+        }
+        let completed: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, s)| s.finalized_at <= at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut reports: Vec<_> = completed
+            .into_iter()
+            .map(|id| self.pending.remove(&id).expect("pending sample"))
+            .collect();
+        reports.sort_by(|a, b| (a.finalized_at, &a.id).cmp(&(b.finalized_at, &b.id)));
+        Ok(reports)
+    }
+}

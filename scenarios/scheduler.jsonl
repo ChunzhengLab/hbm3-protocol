@@ -1,0 +1,2 @@
+{"at":1000,"events":[{"id":"sample","region":"Sample","label":"synthetic sample"},{"id":"drive-b","region":"Drive","label":"B"},{"id":"drive-a","region":"Drive","label":"A"}]}
+{"at":2000,"events":[{"id":"done","region":"Completion","label":"synthetic completion"}]}

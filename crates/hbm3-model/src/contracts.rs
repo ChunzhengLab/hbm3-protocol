@@ -1,0 +1,776 @@
+//! Shared logical facts for the fixed-clock data path. No command decoding or
+//! JEDEC timing formulas live here; producers declare bounds and consumers ask
+//! for capabilities. Physical strobe trains remain owned by the pin adapter.
+use crate::{
+    Result,
+    device::BankKey,
+    config::TransferFailurePolicy,
+    data_trust::{WriteFault, WriteFaultKind},
+    response::ObligationRef,
+    memory::{Beat, BurstAddress},
+    response::{ExecutionResult, Failure},
+    types::SimTime,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FactKey {
+    DataStart,
+    DataEnd,
+    RowCloseReady,
+    RowCloseFallingReady,
+    ReadSameGroupReady,
+    ReadOtherGroupReady,
+    PowerDownReady,
+    SelfRefreshReady,
+    AutoPrechargeStart,
+    AutoPrechargeDone,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactRef {
+    pub operation: String,
+    pub fact: FactKey,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleRef {
+    pub rule: String,
+    pub source: String,
+}
+impl RuleRef {
+    pub(crate) fn new(rule: &str, source: &str) -> Self {
+        Self {
+            rule: rule.into(),
+            source: source.into(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    Planned,
+    Confirmed,
+    Failed { reason: String },
+    Cancelled { at: SimTime, reason: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dependency {
+    Fact(FactKey),
+    Obligation(u8),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fact {
+    pub at: SimTime,
+    pub status: Status,
+    pub dependencies: Vec<Dependency>,
+    pub evidence: RuleRef,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Responsibility {
+    Controller,
+    Device,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Obligation {
+    pub index: u8,
+    /// Inclusive, exact logical beat slot. The deadline audit runs after input.
+    pub at: SimTime,
+    pub owner: Responsibility,
+    pub status: Status,
+    pub supplied: Option<Beat>,
+    pub failure: Option<WriteFault>,
+    pub evidence: RuleRef,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Capability {
+    CloseRow,
+    ReadColumn,
+    PowerDown,
+    SelfRefresh,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Scope {
+    Channel,
+    Dword(u8),
+    Bank(BankKey),
+    SameGroup(BankKey),
+    OtherGroupInPc(BankKey),
+}
+impl Scope {
+    fn matches(self, target: Option<BankKey>) -> bool {
+        match (self, target) {
+            (Self::Channel, _) => true,
+            (Self::Dword(pc), Some(b)) => pc == b.pc,
+            (Self::Bank(a), Some(b)) => a == b,
+            (Self::SameGroup(a), Some(b)) => {
+                a.pc == b.pc && a.sid == b.sid && a.bank / 4 == b.bank / 4
+            }
+            (Self::OtherGroupInPc(a), Some(b)) => {
+                a.pc == b.pc && (a.sid != b.sid || a.bank / 4 != b.bank / 4)
+            }
+            _ => false,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Edge {
+    Rising,
+    Falling,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restriction {
+    pub capability: Capability,
+    pub scope: Scope,
+    pub bound: FactKey,
+    pub falling_bound: Option<FactKey>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requirement {
+    pub capability: Capability,
+    pub target: Option<BankKey>,
+    pub at: SimTime,
+    pub edge: Edge,
+    /// A scheduled effect may depend on outstanding input obligations. The
+    /// dependency must be confirmed when the effect actually executes.
+    pub forecast: bool,
+    pub evidence: RuleRef,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceClaim {
+    pub pc: u8,
+    /// Half-open logical DQ interval; adjacent bursts are compatible.
+    pub start: FactKey,
+    pub end: FactKey,
+    pub evidence: RuleRef,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeSnapshot {
+    pub ck_fs: u64,
+    pub clock_epoch: u64,
+    pub pl_cycles: u64,
+    pub wl_cycles: u64,
+    pub rl_cycles: u64,
+    pub wr_cycles: u64,
+    pub ras_cycles: u64,
+    pub rtp_cycles: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledClose {
+    pub bank: BankKey,
+    pub start: FactKey,
+    pub completion: FactKey,
+    pub dependencies: Vec<FactRef>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationPlan {
+    pub id: String,
+    pub start: SimTime,
+    pub decode_complete: SimTime,
+    pub address: BurstAddress,
+    pub mode: ModeSnapshot,
+    pub facts: BTreeMap<FactKey, Fact>,
+    pub resources: Vec<ResourceClaim>,
+    pub obligations: Vec<Obligation>,
+    pub restrictions: Vec<Restriction>,
+    pub requirements: Vec<Requirement>,
+    pub scheduled_close: Option<ScheduledClose>,
+    /// Reset cancels this operation's remaining work, preserving past evidence.
+    pub cancellation: Option<(SimTime, String)>,
+}
+impl OperationPlan {
+    pub fn fact(&self, key: FactKey) -> &Fact {
+        &self.facts[&key]
+    }
+    pub fn is_write(&self) -> bool {
+        self.obligations[0].owner == Responsibility::Controller
+    }
+    pub fn data_pending(&self) -> bool {
+        self.cancellation.is_none() && self.obligations.iter().any(|o| o.status == Status::Planned)
+    }
+    pub(crate) fn add_fact(
+        &mut self,
+        key: FactKey,
+        at: u64,
+        dependencies: Vec<Dependency>,
+        evidence: RuleRef,
+    ) {
+        self.facts.insert(
+            key,
+            Fact {
+                at: SimTime(at),
+                status: Status::Planned,
+                dependencies,
+                evidence,
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvaluationStatus {
+    Allowed,
+    BlockedUntil,
+    NeedsAction,
+    Indeterminate,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blocker {
+    pub status: EvaluationStatus,
+    pub candidate: String,
+    pub producer: FactRef,
+    pub scope: Scope,
+    pub rule: RuleRef,
+    pub producer_rule: RuleRef,
+    pub actual: SimTime,
+    pub required: SimTime,
+    pub earliest_start: Option<SimTime>,
+    pub detail: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evaluation {
+    pub status: EvaluationStatus,
+    pub blockers: Vec<Blocker>,
+    pub checked_facts: Vec<FactRef>,
+    /// Conditional lower bound for this subset of constraints, never a promise
+    /// that the complete command (state, slots, other timings) can execute.
+    pub conditional_earliest: Option<SimTime>,
+}
+impl Evaluation {
+    pub(crate) fn allowed() -> Self {
+        Self {
+            status: EvaluationStatus::Allowed,
+            blockers: vec![],
+            checked_facts: vec![],
+            conditional_earliest: None,
+        }
+    }
+    fn push(&mut self, blocker: Blocker) {
+        if let Some(at) = blocker.earliest_start {
+            self.conditional_earliest =
+                Some(self.conditional_earliest.map_or(at, |old| old.max(at)));
+        }
+        self.blockers.push(blocker);
+        self.status = if self
+            .blockers
+            .iter()
+            .any(|b| b.status == EvaluationStatus::NeedsAction)
+        {
+            EvaluationStatus::NeedsAction
+        } else if self
+            .blockers
+            .iter()
+            .any(|b| b.status == EvaluationStatus::Indeterminate)
+        {
+            EvaluationStatus::Indeterminate
+        } else {
+            EvaluationStatus::BlockedUntil
+        };
+    }
+    pub(crate) fn require_allowed(&self) -> Result<()> {
+        if self.blockers.is_empty() {
+            return Ok(());
+        }
+        Err(self
+            .blockers
+            .iter()
+            .map(|b| {
+                format!(
+                    "{}: {} reference={}:{:?} actual_fs={} earliest_fs={}; {}; {} / {}",
+                    b.rule.rule,
+                    b.candidate,
+                    b.producer.operation,
+                    b.producer.fact,
+                    b.actual.0,
+                    b.required.0,
+                    b.detail,
+                    b.rule.source,
+                    b.producer_rule.source
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Ledger {
+    operations: BTreeMap<String, OperationPlan>,
+}
+impl Ledger {
+    pub fn plans(&self) -> impl Iterator<Item = &OperationPlan> {
+        self.operations.values()
+    }
+    pub fn get(&self, id: &str) -> Result<&OperationPlan> {
+        self.operations
+            .get(id)
+            .ok_or_else(|| format!("missing operation plan {id}"))
+    }
+    pub fn active_data(&self) -> Vec<String> {
+        self.plans()
+            .filter(|p| p.data_pending())
+            .map(|p| p.id.clone())
+            .collect()
+    }
+    pub fn pending_close_until(&self, bank: BankKey) -> Option<u64> {
+        self.plans()
+            .filter(|p| p.cancellation.is_none())
+            .filter_map(|p| {
+                let close = p.scheduled_close.as_ref()?;
+                let done = p.fact(close.completion);
+                (close.bank == bank && done.status != Status::Confirmed).then_some(done.at.0)
+            })
+            .max()
+    }
+    /// Can a committed internal effect be projected without inventing future
+    /// controller evidence? Follow both local and cross-operation AP inputs.
+    pub fn projection_status(&self, reference: &FactRef, now: SimTime) -> Result<EvaluationStatus> {
+        let plan = self.get(&reference.operation)?;
+        let fact = plan.fact(reference.fact);
+        if plan.cancellation.is_some() || Self::failed_dependency(plan, reference.fact).is_some() {
+            return Ok(EvaluationStatus::NeedsAction);
+        }
+        if fact.status == Status::Confirmed {
+            return Ok(EvaluationStatus::Allowed);
+        }
+        if Self::pending_input(plan, reference.fact) || fact.at <= now {
+            return Ok(EvaluationStatus::Indeterminate);
+        }
+        if matches!(
+            reference.fact,
+            FactKey::AutoPrechargeStart | FactKey::AutoPrechargeDone
+        ) && let Some(close) = &plan.scheduled_close
+        {
+            let mut result = EvaluationStatus::Allowed;
+            for dependency in &close.dependencies {
+                let status = self.projection_status(dependency, now)?;
+                if status == EvaluationStatus::NeedsAction {
+                    return Ok(status);
+                }
+                if status != EvaluationStatus::Allowed {
+                    result = status;
+                }
+            }
+            return Ok(result);
+        }
+        Ok(EvaluationStatus::Allowed)
+    }
+    pub fn evaluate(
+        &self,
+        id: &str,
+        start: SimTime,
+        now: SimTime,
+        requirements: &[Requirement],
+        resources: &[ResourceClaim],
+        candidate: Option<&OperationPlan>,
+    ) -> Result<Evaluation> {
+        let mut result = Evaluation::allowed();
+        for old in self.plans().filter(|p| p.cancellation.is_none()) {
+            for request in requirements {
+                for restriction in &old.restrictions {
+                    if restriction.capability != request.capability
+                        || !restriction.scope.matches(request.target)
+                    {
+                        continue;
+                    }
+                    let key = if request.edge == Edge::Falling {
+                        restriction.falling_bound.unwrap_or(restriction.bound)
+                    } else {
+                        restriction.bound
+                    };
+                    let bound = old.fact(key);
+                    let reference = FactRef {
+                        operation: old.id.clone(),
+                        fact: key,
+                    };
+                    if !result.checked_facts.contains(&reference) {
+                        result.checked_facts.push(reference);
+                    }
+                    let (status, detail) = if let Some(reason) = Self::failed_dependency(old, key) {
+                        (EvaluationStatus::NeedsAction, reason)
+                    } else if !request.forecast && Self::pending_input(old, key) {
+                        (
+                            EvaluationStatus::Indeterminate,
+                            "controller evidence is still pending".to_string(),
+                        )
+                    } else if request.at < bound.at {
+                        (
+                            EvaluationStatus::BlockedUntil,
+                            "minimum capability bound".to_string(),
+                        )
+                    } else if request.at <= now && bound.status != Status::Confirmed {
+                        (
+                            EvaluationStatus::Indeterminate,
+                            "required fact has not been confirmed".into(),
+                        )
+                    } else {
+                        continue;
+                    };
+                    result.push(Blocker {
+                        status,
+                        candidate: id.into(),
+                        producer: FactRef {
+                            operation: old.id.clone(),
+                            fact: key,
+                        },
+                        scope: restriction.scope,
+                        rule: request.evidence.clone(),
+                        producer_rule: bound.evidence.clone(),
+                        actual: request.at,
+                        required: bound.at,
+                        earliest_start: if request.at < bound.at {
+                            Some(SimTime(
+                                start
+                                    .0
+                                    .checked_add(bound.at.0 - request.at.0)
+                                    .ok_or("time overflow")?,
+                            ))
+                        } else {
+                            None
+                        },
+                        detail,
+                    });
+                }
+            }
+            if let Some(candidate) = candidate {
+                for new in resources {
+                    for claim in &old.resources {
+                        let (a, b) = (candidate.fact(new.start).at, candidate.fact(new.end).at);
+                        let (c, d) = (old.fact(claim.start).at, old.fact(claim.end).at);
+                        if new.pc == claim.pc && a < d && c < b {
+                            result.push(Blocker {
+                                status: EvaluationStatus::BlockedUntil,
+                                candidate: id.into(),
+                                producer: FactRef {
+                                    operation: old.id.clone(),
+                                    fact: claim.end,
+                                },
+                                scope: Scope::Dword(new.pc),
+                                rule: new.evidence.clone(),
+                                producer_rule: claim.evidence.clone(),
+                                actual: a,
+                                required: d,
+                                earliest_start: Some(SimTime(
+                                    start.0.checked_add(d.0 - a.0).ok_or("time overflow")?,
+                                )),
+                                detail: format!(
+                                    "DWORD data window conflict on PC{}; half-open intervals",
+                                    new.pc
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+    fn failed_dependency(plan: &OperationPlan, key: FactKey) -> Option<String> {
+        let fact = plan.fact(key);
+        if let Status::Failed { reason } = &fact.status {
+            return Some(reason.clone());
+        }
+        for dep in &fact.dependencies {
+            match dep {
+                Dependency::Fact(k) => {
+                    if let Some(reason) = Self::failed_dependency(plan, *k) {
+                        return Some(reason);
+                    }
+                }
+                Dependency::Obligation(i) => {
+                    if let Status::Failed { reason } = &plan.obligations[*i as usize].status {
+                        return Some(reason.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+    fn pending_input(plan: &OperationPlan, key: FactKey) -> bool {
+        plan.fact(key)
+            .dependencies
+            .iter()
+            .any(|dependency| match dependency {
+                Dependency::Fact(key) => Self::pending_input(plan, *key),
+                Dependency::Obligation(index) => {
+                    let obligation = &plan.obligations[*index as usize];
+                    obligation.owner == Responsibility::Controller
+                        && obligation.status == Status::Planned
+                }
+            })
+    }
+    pub fn commit(&mut self, plan: OperationPlan) -> Result<()> {
+        if self.operations.contains_key(&plan.id) {
+            return Err("duplicate operation plan".into());
+        }
+        self.operations.insert(plan.id.clone(), plan);
+        Ok(())
+    }
+    /// Validate all evidence before accepting any of it. This transaction is
+    /// independent of candidate commands: these obligations already exist.
+    /// Duplicate payloads for one slot cannot select an arbitrary first value.
+    pub fn supply_batch<'a>(
+        &mut self,
+        at: SimTime,
+        inputs: impl IntoIterator<Item = (&'a str, u8, Beat)>,
+    ) -> Result<()> {
+        let inputs: Vec<_> = inputs.into_iter().collect();
+        let mut slots = BTreeSet::new();
+        for &(id, index, _) in &inputs {
+            if !slots.insert((id, index)) {
+                return Err(format!(
+                    "duplicate write beat within input batch; operation={id}; index={index}"
+                ));
+            }
+            let plan = self
+                .operations
+                .get(id)
+                .ok_or("write beat has no accepted WRITE")?;
+            let obligation = plan
+                .obligations
+                .get(index as usize)
+                .ok_or("unexpected write beat index")?;
+            if plan.cancellation.is_some()
+                || obligation.owner != Responsibility::Controller
+                || obligation.at != at
+                || obligation.status != Status::Planned
+                || obligation.supplied.is_some()
+            {
+                return Err("unexpected, duplicate or mistimed write beat".into());
+            }
+        }
+        for (id, index, beat) in inputs {
+            // All lookups and distinct slots were validated above; no operation
+            // can be removed or changed between preparation and commit.
+            self.operations.get_mut(id).unwrap().obligations[index as usize].supplied = Some(beat);
+        }
+        Ok(())
+    }
+    /// Digital continuation receives distinct slots independently. Unknown
+    /// identity/address has no scoped recovery contract and aborts preparation.
+    /// A duplicate of an already confirmed slot never rewrites past evidence.
+    pub fn receive_batch<'a>(
+        &mut self,
+        at: SimTime,
+        inputs: impl IntoIterator<Item = (&'a str, u8, Beat)>,
+        policy: TransferFailurePolicy,
+    ) -> ExecutionResult<Vec<Failure>> {
+        let inputs: Vec<_> = inputs.into_iter().collect();
+        if policy == TransferFailurePolicy::Stop {
+            self.supply_batch(at, inputs).map_err(Failure::input)?;
+            return Ok(vec![]);
+        }
+        let mut groups: BTreeMap<(&str, u8), Vec<Beat>> = BTreeMap::new();
+        for (id, index, beat) in inputs {
+            groups.entry((id, index)).or_default().push(beat);
+        }
+        let mut valid = vec![];
+        let mut failures = vec![];
+        for ((id, index), beats) in groups {
+            let plan = self.operations.get(id)
+                .ok_or_else(|| Failure::unbound_input("write beat has no accepted WRITE; no target recovery contract"))?;
+            let obligation = plan.obligations.get(index as usize)
+                .ok_or_else(|| Failure::unbound_input("unexpected write beat index; no target recovery contract"))?;
+            if !plan.is_write() || plan.cancellation.is_some() {
+                return Err(Failure::unbound_input("write evidence has no active WRITE target"));
+            }
+            if obligation.status != Status::Planned {
+                failures.push(Failure::input(format!("unexpected write evidence for terminal obligation {id}:beat{index}; prior result retained")));
+                continue;
+            }
+            let kind = if obligation.at != at {
+                Some(WriteFaultKind::Mistimed)
+            } else if beats.len() != 1 || obligation.supplied.is_some() {
+                Some(WriteFaultKind::Duplicate)
+            } else { None };
+            if let Some(kind) = kind {
+                failures.push(Failure::invalid_write(
+                    format!("invalid WRITE evidence {kind:?}; obligation={id}:beat{index}"),
+                    WriteFault { obligation: ObligationRef { operation: id.into(), index }, kind, expected_at: obligation.at, detected_at: at },
+                ));
+            } else {
+                valid.push((id, index, beats[0]));
+            }
+        }
+        for (id, index, beat) in valid {
+            self.operations.get_mut(id).unwrap().obligations[index as usize].supplied = Some(beat);
+        }
+        Ok(failures)
+    }
+    pub fn operation_failures(&self, id: &str) -> Result<Vec<WriteFault>> {
+        Ok(self.get(id)?.obligations.iter().filter_map(|o| o.failure.clone()).collect())
+    }
+    /// Reconstruct the exact causal roots through the same dependency graph
+    /// used by projection and confirmation, including cross-operation AP.
+    pub fn fact_failures(&self, reference: &FactRef) -> Result<Vec<WriteFault>> {
+        let plan = self.get(&reference.operation)?;
+        let mut failures = vec![];
+        for dependency in &plan.fact(reference.fact).dependencies {
+            let roots = match dependency {
+                Dependency::Obligation(index) => plan.obligations[*index as usize].failure.clone().into_iter().collect(),
+                Dependency::Fact(fact) => self.fact_failures(&FactRef { operation: reference.operation.clone(), fact: *fact })?,
+            };
+            for fault in roots {
+                if !failures.contains(&fault) { failures.push(fault); }
+            }
+        }
+        if let Some(close) = &plan.scheduled_close && close.start == reference.fact {
+            for dependency in &close.dependencies {
+                for fault in self.fact_failures(dependency)? {
+                    if !failures.contains(&fault) { failures.push(fault); }
+                }
+            }
+        }
+        Ok(failures)
+    }
+    pub fn fulfill(&mut self, id: &str, index: u8, at: SimTime) -> ExecutionResult<Option<Beat>> {
+        let plan = self
+            .operations
+            .get_mut(id)
+            .ok_or_else(|| Failure::internal("internal: missing obligation operation"))?;
+        let obligation = plan
+            .obligations
+            .get_mut(index as usize)
+            .ok_or_else(|| Failure::internal("internal: invalid obligation index"))?;
+        if obligation.at != at
+            || obligation.status != Status::Planned
+            || plan.cancellation.is_some()
+        {
+            return Err(Failure::internal("internal: invalid obligation audit"));
+        }
+        if obligation.owner == Responsibility::Controller && obligation.supplied.is_none() {
+            let mut failure = Failure::missing_input(format!(
+                "missing BL8 beat {index} for {id}; obligation={id}:beat{index}; {}",
+                obligation.evidence.source
+            ));
+            failure.write_fault = Some(WriteFault {
+                obligation: ObligationRef { operation: id.into(), index },
+                kind: WriteFaultKind::Missing, expected_at: obligation.at, detected_at: at,
+            });
+            return Err(failure);
+        }
+        obligation.status = Status::Confirmed;
+        Ok(obligation.supplied.take())
+    }
+    pub fn confirm(&mut self, id: &str, key: FactKey, at: SimTime) -> Result<()> {
+        if let Some(close) = self.get(id)?.scheduled_close.as_ref()
+            && close.start == key
+        {
+            for dependency in &close.dependencies {
+                if self
+                    .get(&dependency.operation)?
+                    .fact(dependency.fact)
+                    .status
+                    != Status::Confirmed
+                {
+                    return Err(format!(
+                        "internal: {id}:{key:?} has unconfirmed prior fact {dependency:?}"
+                    ));
+                }
+            }
+        }
+        let plan = self
+            .operations
+            .get_mut(id)
+            .ok_or("internal: missing milestone operation")?;
+        let fact = plan.fact(key);
+        if fact.at != at || fact.status != Status::Planned || plan.cancellation.is_some() {
+            return Err("internal: invalid milestone completion".into());
+        }
+        for dependency in &fact.dependencies {
+            let status = match dependency {
+                Dependency::Fact(key) => &plan.fact(*key).status,
+                Dependency::Obligation(index) => &plan.obligations[*index as usize].status,
+            };
+            if *status != Status::Confirmed {
+                return Err(format!(
+                    "internal: {id}:{key:?} has unconfirmed dependency {dependency:?}"
+                ));
+            }
+        }
+        plan.facts.get_mut(&key).unwrap().status = Status::Confirmed;
+        Ok(())
+    }
+    /// Accepted obligations fail outside candidate rollback. Their dependent
+    /// milestones cannot become confirmed merely because time passes.
+    pub fn fail_obligation(&mut self, fault: WriteFault, reason: &str) -> Result<Vec<FactRef>> {
+        let plan = self.operations.get_mut(&fault.obligation.operation).ok_or("internal: failure without an operation")?;
+        let index = fault.obligation.index;
+        let obligation = plan.obligations.get_mut(index as usize).ok_or("internal: failure without an obligation")?;
+        if obligation.status != Status::Planned || obligation.owner != Responsibility::Controller {
+            return Err("internal: attempt to fail terminal or device-owned obligation".into());
+        }
+        obligation.failure = Some(fault);
+        obligation.supplied = None;
+        plan.obligations[index as usize].status = Status::Failed {
+            reason: reason.into(),
+        };
+        let mut affected = vec![];
+        loop {
+            let mut failed = vec![];
+            for plan in self.plans().filter(|p| p.cancellation.is_none()) {
+                for (&key, fact) in &plan.facts {
+                    if fact.status != Status::Planned {
+                        continue;
+                    }
+                    let prior_failed = plan.scheduled_close.as_ref().is_some_and(|close| {
+                        close.start == key
+                            && close.dependencies.iter().any(|dependency| {
+                                matches!(
+                                    self.operations[&dependency.operation]
+                                        .fact(dependency.fact)
+                                        .status,
+                                    Status::Failed { .. }
+                                )
+                            })
+                    });
+                    if prior_failed || Self::failed_dependency(plan, key).is_some() {
+                        failed.push(FactRef {
+                            operation: plan.id.clone(),
+                            fact: key,
+                        });
+                    }
+                }
+            }
+            if failed.is_empty() {
+                break;
+            }
+            for reference in &failed {
+                self.operations
+                    .get_mut(&reference.operation)
+                    .unwrap()
+                    .facts
+                    .get_mut(&reference.fact)
+                    .unwrap()
+                    .status = Status::Failed {
+                    reason: reason.into(),
+                };
+            }
+            affected.extend(failed);
+        }
+        Ok(affected)
+    }
+    pub fn cancel_pending(&mut self, at: SimTime, reason: &str) -> Vec<String> {
+        let mut cancelled = vec![];
+        for plan in self
+            .operations
+            .values_mut()
+            .filter(|p| p.cancellation.is_none())
+        {
+            plan.cancellation = Some((at, reason.into()));
+            for status in plan
+                .facts
+                .values_mut()
+                .map(|f| &mut f.status)
+                .chain(plan.obligations.iter_mut().map(|o| &mut o.status))
+            {
+                if *status == Status::Planned {
+                    *status = Status::Cancelled {
+                        at,
+                        reason: reason.into(),
+                    };
+                }
+            }
+            cancelled.push(plan.id.clone());
+        }
+        cancelled
+    }
+}

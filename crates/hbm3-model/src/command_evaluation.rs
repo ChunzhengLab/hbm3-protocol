@@ -1,0 +1,906 @@
+//! Shared command assessment used by read-only queries and real preparation.
+use super::*;
+use crate::{
+    contracts::{EvaluationStatus, FactRef, RuleRef, Scope, Status},
+    decision::{
+        BankPredicate, Blocker, CommandDecision, CommandEvaluation, DecisionStatus as S, Domain,
+        Evidence, StateCheck,
+    },
+    timing_bindings::Family,
+};
+#[path = "control_evaluation.rs"]
+mod control;
+
+pub(super) fn migrated(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Activate { .. }
+            | Command::Read { .. }
+            | Command::Write { .. }
+            | Command::Precharge { .. }
+            | Command::PrechargeAll { .. }
+            | Command::PowerDownEnter
+            | Command::PowerDownExit
+            | Command::RowNop
+            | Command::ColumnNop
+            | Command::ModeRegisterSet { .. }
+            | Command::RefreshBank { .. }
+            | Command::RefreshAll { .. }
+            | Command::SelfRefreshEnter
+            | Command::SelfRefreshExit
+            | Command::SelfRefreshHold
+    )
+}
+fn gate(
+    out: &mut CommandDecision,
+    status: S,
+    rule: &str,
+    source: &str,
+    earliest: Option<u64>,
+    detail: impl Into<String>,
+    causes: Vec<Cause>,
+) {
+    out.blockers.push(Blocker {
+        status,
+        scope: Scope::Channel,
+        rule: RuleRef::new(rule, source),
+        at: out.candidate_start,
+        conditional_earliest_start: earliest.map(SimTime),
+        evidence: Evidence::References(causes),
+        detail: detail.into(),
+    });
+}
+fn fact_cause(plan: &OperationPlan, key: FactKey) -> Cause {
+    Cause::Fact(FactRef {
+        operation: plan.id.clone(),
+        fact: key,
+    })
+}
+impl Simulator {
+    /// Content identity of the legality view. Draining observations does not
+    /// invalidate it; input, evidence, modes, frontier and failure policy do.
+    /// Payload memory is excluded: values do not determine command legality.
+    pub fn state_version(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"hbm3-command-view-2");
+        hash.update(
+            bincode::serialize(&(
+                &self.config,
+                &self.registers,
+                &self.lifecycle,
+                &self.banks,
+                &self.idle_since,
+                &self.queue,
+                self.sequence,
+                self.closed,
+                self.now,
+                &self.ids,
+                &self.batches,
+                &self.slots,
+            ))
+            .map_err(|e| e.to_string())?,
+        );
+        hash.update(
+            bincode::serialize(&(
+                &self.history,
+                &self.contracts,
+                self.stopped,
+                self.paused_after_report,
+                self.report_policy,
+                &self.auto_ids,
+                &self.refresh_rounds,
+                &self.refresh_accounting,
+                &self.mrs_windows,
+                self.self_refresh_entered,
+                self.self_refresh_exited,
+                self.power_down_entered,
+                self.power_down_exited,
+            ))
+            .map_err(|e| e.to_string())?,
+        );
+        Ok(format!("{:x}", hash.finalize()))
+    }
+    /// Reject a stale query view before registering any input. Accepted input
+    /// is still assessed at decode against the then-current common snapshot.
+    pub fn enqueue_if_version(&mut self, batch: InputBatch, version: &str) -> Result<()> {
+        if self.state_version()? != version {
+            return Err("stale command evaluation state version".into());
+        }
+        self.enqueue_batch(batch)
+    }
+    /// Composite single-candidate query for the migrated logical path. Future
+    /// queued commands are not silently executed. Missing evidence is explicit;
+    /// initialization actions remain outside this command query. Same-time
+    /// peer compatibility is checked at group commit.
+    pub fn evaluate(&self, at: SimTime, input: &CommandInput) -> Result<CommandEvaluation> {
+        if at.0 < self.now {
+            return Err("candidate precedes inspection frontier".into());
+        }
+        self.validate_command_address(&input.command, &Catalog::embedded()?)?;
+        let automatic = matches!(
+            input.command,
+            Command::ReadAuto { .. } | Command::WriteAuto { .. }
+        );
+        let mut normalized = input.clone();
+        normalized.command = match normalized.command {
+            Command::ReadAuto { bank, column } => Command::Read { bank, column },
+            Command::WriteAuto { bank, column } => Command::Write { bank, column },
+            other => other,
+        };
+        let unsupported = self
+            .validate_command_feature(&input.command)
+            .err()
+            .or_else(|| {
+                (!migrated(&normalized.command))
+                    .then(|| "command family has not migrated to composite evaluation".into())
+            });
+        let mut decision = if let Some(reason) = unsupported {
+            let mut out = CommandDecision::new(at.0);
+            out.coverage.unsupported_command = true;
+            out.coverage.logical_fixed_clock = false;
+            gate(
+                &mut out,
+                S::Unsupported,
+                "command coverage",
+                "SPEC sections 2,4.5",
+                None,
+                reason,
+                vec![],
+            );
+            out
+        } else {
+            self.assess_command(&self.issued_at(at.0, &normalized), automatic, true)?
+                .0
+        };
+        if self.stopped || self.paused_after_report.is_some() {
+            gate(
+                &mut decision,
+                S::NeedsAction,
+                "session frontier",
+                "SPEC section 10; host policy",
+                None,
+                "session is stopped or paused",
+                vec![],
+            );
+        }
+        if input.id.is_empty() || self.ids.contains(&input.id) {
+            gate(
+                &mut decision,
+                S::NeedsAction,
+                "command identity",
+                "SPEC sections 4.2,9; input contract",
+                None,
+                "empty or duplicate command ID",
+                vec![],
+            );
+        }
+        if self.closed.is_some_and(|t| at.0 <= t) || self.batches.contains(&at.0) {
+            gate(
+                &mut decision,
+                S::NeedsAction,
+                "input frontier",
+                "SPEC section 9; one batch per timestamp",
+                None,
+                "closed or already queued input timestamp",
+                vec![],
+            );
+        }
+        decision
+            .coverage
+            .evaluated_domains
+            .push(Domain::InputAdmission);
+        decision.finish();
+        Ok(CommandEvaluation {
+            state_version: self.state_version()?,
+            observed_at: SimTime(self.now),
+            candidate: input.clone(),
+            decision,
+        })
+    }
+
+    pub(super) fn assess_command(
+        &self,
+        issued: &Issued,
+        automatic: bool,
+        forecast: bool,
+    ) -> Result<(CommandDecision, PreparedCommand)> {
+        let mut out = CommandDecision::new(issued.start);
+        out.coverage.evaluated_domains.extend([
+            Domain::Initialization,
+            Domain::BankState,
+            Domain::CommandIntervals,
+            Domain::DataFactsAndResources,
+        ]);
+        self.assess_lifecycle(issued, &mut out);
+        self.assess_bus(issued, !forecast, &mut out)?;
+        self.assess_power(issued, &mut out)?;
+        out.timing = self.assess_intervals(
+            issued,
+            &self.history,
+            &[Family::Core, Family::Mrs, Family::Refresh],
+        )?;
+        let states = self.state_contract(issued)?;
+        let mut active_row = None;
+        for requirement in states.requirements {
+            let (state, projected, certain) =
+                self.project_bank(requirement.bank, requirement.at, forecast, &mut out)?;
+            if let BankState::Active { row } = state
+                && certain
+            {
+                active_row = Some(row);
+            }
+            let idle_after_reference = (!forecast && state == BankState::Idle)
+                .then(|| self.idle_since.get(&requirement.bank).copied())
+                .flatten()
+                .filter(|t| *t > requirement.at.0)
+                .map(SimTime);
+            let satisfied =
+                certain && requirement.predicate.accepts(&state) && idle_after_reference.is_none();
+            let check = StateCheck {
+                bank: requirement.bank,
+                at: requirement.at,
+                predicate: requirement.predicate,
+                observed: state.clone(),
+                projected,
+                certain,
+                idle_after_reference,
+                satisfied,
+                rule: requirement.source.clone(),
+            };
+            if certain && !satisfied {
+                let promised_idle = if requirement.predicate == BankPredicate::Idle {
+                    self.pending_idle(requirement.bank)?
+                } else {
+                    None
+                };
+                let until = match state {
+                    BankState::Precharging { until } | BankState::Refreshing { until } => {
+                        Some(until)
+                    }
+                    _ => idle_after_reference
+                        .map(|t| t.0)
+                        .or(promised_idle.map(|v| v.0)),
+                };
+                let status = if let Some((_, status)) = promised_idle
+                    && status != EvaluationStatus::Allowed
+                {
+                    if status == EvaluationStatus::NeedsAction {
+                        S::NeedsAction
+                    } else {
+                        S::Indeterminate
+                    }
+                } else if requirement.predicate != BankPredicate::Active && until.is_some() {
+                    S::BlockedUntil
+                } else {
+                    S::NeedsAction
+                };
+                out.blockers.push(Blocker {
+                    status,
+                    scope: Scope::Bank(requirement.bank),
+                    rule: requirement.source,
+                    at: requirement.at,
+                    conditional_earliest_start: until
+                        .map(|t| SimTime(t.saturating_sub(requirement.at.0 - issued.start))),
+                    evidence: Evidence::State(check.clone()),
+                    detail: format!("observed {state:?}; required {:?}", requirement.predicate),
+                });
+            }
+            out.states.push(check);
+        }
+        // A scheduled AP owns availability until its own completion; explicit
+        // PRE may coexist but cannot shorten that independent recovery.
+        if !matches!(
+            issued.command,
+            Command::Precharge { .. }
+                | Command::PrechargeAll { .. }
+                | Command::PowerDownEnter
+                | Command::PowerDownExit
+                | Command::SelfRefreshExit
+                | Command::SelfRefreshHold
+        ) {
+            for bank in self.affected_banks(&issued.command)? {
+                let reference = if matches!(issued.command, Command::Activate { .. }) {
+                    Self::add(issued.start, self.ck())?
+                } else {
+                    issued.start
+                };
+                for plan in self.contracts.plans().filter(|p| p.cancellation.is_none()) {
+                    if let Some(close) = &plan.scheduled_close
+                        && close.bank == bank
+                    {
+                        let done = plan.fact(close.completion);
+                        if done.status != Status::Confirmed && (!forecast || reference < done.at.0)
+                        {
+                            gate(
+                                &mut out,
+                                S::BlockedUntil,
+                                "auto precharge availability",
+                                "JESD238B.01 Table 33 notes 3,8",
+                                Some(done.at.0.saturating_sub(reference - issued.start)),
+                                "bank unavailable until auto precharge completes",
+                                vec![fact_cause(plan, close.completion)],
+                            );
+                            out.blockers.last_mut().unwrap().scope = Scope::Bank(bank);
+                        }
+                    }
+                }
+            }
+        }
+        let mut plan = if matches!(issued.command, Command::Read { .. } | Command::Write { .. }) {
+            active_row
+                .map(|row| self.compile_column(issued, row, automatic))
+                .transpose()?
+        } else {
+            None
+        };
+        let hold = matches!(issued.command, Command::PowerDownEnter)
+            && (self.power_down_entered.is_some() || self.self_refresh_entered.is_some());
+        let requirements = if hold {
+            vec![]
+        } else {
+            self.command_data_requirements(issued, plan.as_ref())?
+        };
+        out.data = self.contracts.evaluate(
+            &issued.id,
+            SimTime(issued.start),
+            SimTime(self.now),
+            &requirements,
+            plan.as_ref().map_or(&[], |p| &p.resources),
+            plan.as_ref(),
+        )?;
+        if let Some(close) = plan.as_mut().and_then(|p| p.scheduled_close.as_mut()) {
+            close.dependencies = out.data.checked_facts.clone();
+        }
+        if matches!(
+            issued.command,
+            Command::PowerDownEnter | Command::ModeRegisterSet { .. } | Command::SelfRefreshEnter
+        ) && !hold
+        {
+            let requirement = match issued.command {
+                Command::PowerDownEnter => "PDE requires data complete",
+                Command::ModeRegisterSet { .. } => {
+                    "MRS requires idle banks and completed data on both PCs"
+                }
+                _ => "SRE requires both PCs fully precharged and data complete",
+            };
+            for old in self.contracts.plans().filter(|p| {
+                p.cancellation.is_none()
+                    && (p.fact(FactKey::DataEnd).status != Status::Confirmed
+                        || p.fact(FactKey::DataEnd).at.0 > issued.start)
+            }) {
+                let reference = FactRef {
+                    operation: old.id.clone(),
+                    fact: FactKey::DataEnd,
+                };
+                let end = old.fact(FactKey::DataEnd);
+                let readiness = self
+                    .contracts
+                    .projection_status(&reference, SimTime(self.now))?;
+                if !forecast || end.at.0 > issued.start || readiness != EvaluationStatus::Allowed {
+                    let status = match readiness {
+                        EvaluationStatus::NeedsAction => S::NeedsAction,
+                        EvaluationStatus::Indeterminate => S::Indeterminate,
+                        _ => S::BlockedUntil,
+                    };
+                    gate(
+                        &mut out,
+                        status,
+                        requirement,
+                        "JESD238B.01 sections 6.3.3.4,6.3.4.1,6.3.4.2; Table 93",
+                        Some(end.at.0),
+                        requirement,
+                        vec![Cause::Fact(reference)],
+                    );
+                }
+            }
+        }
+        let mut proposed = PreparedCommand {
+            data: plan,
+            ..PreparedCommand::default()
+        };
+        self.assess_control(issued, &mut out, &mut proposed)?;
+        if forecast {
+            self.assess_pending(issued, &mut out, proposed.refresh_accounting.as_ref())?;
+        }
+        out.finish();
+        Ok((out, proposed))
+    }
+
+    fn project_bank(
+        &self,
+        bank: BankKey,
+        at: SimTime,
+        forecast: bool,
+        out: &mut CommandDecision,
+    ) -> Result<(BankState, bool, bool)> {
+        let mut state = self.bank(bank);
+        if !forecast {
+            return Ok((state, false, true));
+        }
+        let original = state.clone();
+        let mut certain = true;
+        let explicit_until = match state {
+            BankState::Precharging { until } => until,
+            _ => 0,
+        };
+        if matches!(state, BankState::Precharging { until } | BankState::Refreshing { until } if until <= at.0)
+        {
+            state = BankState::Idle;
+        }
+        for plan in self.contracts.plans().filter(|p| p.cancellation.is_none()) {
+            if let Some(close) = &plan.scheduled_close
+                && close.bank == bank
+                && plan.fact(close.completion).status != Status::Confirmed
+                && plan.fact(close.start).at <= at
+            {
+                let reference = FactRef {
+                    operation: plan.id.clone(),
+                    fact: close.completion,
+                };
+                let status = self
+                    .contracts
+                    .projection_status(&reference, SimTime(self.now))?;
+                if status != EvaluationStatus::Allowed {
+                    certain = false;
+                    gate(
+                        out,
+                        if status == EvaluationStatus::NeedsAction {
+                            S::NeedsAction
+                        } else {
+                            S::Indeterminate
+                        },
+                        "future bank state",
+                        "SPEC section 4.2; JESD238B.01 Table 33",
+                        None,
+                        "auto precharge depends on unconfirmed or failed evidence",
+                        vec![Cause::Fact(reference)],
+                    );
+                } else {
+                    let until = explicit_until.max(plan.fact(close.completion).at.0);
+                    state = if at.0 >= until {
+                        BankState::Idle
+                    } else {
+                        BankState::Precharging { until }
+                    };
+                }
+            }
+        }
+        Ok((state.clone(), state != original, certain))
+    }
+    fn pending_idle(&self, bank: BankKey) -> Result<Option<(u64, EvaluationStatus)>> {
+        let mut bound = None;
+        let mut status = EvaluationStatus::Allowed;
+        for plan in self.contracts.plans().filter(|p| p.cancellation.is_none()) {
+            if let Some(close) = &plan.scheduled_close
+                && close.bank == bank
+                && plan.fact(close.completion).status != Status::Confirmed
+            {
+                let until = plan.fact(close.completion).at.0;
+                bound = Some(bound.map_or(until, |b: u64| b.max(until)));
+                let readiness = self.contracts.projection_status(
+                    &FactRef {
+                        operation: plan.id.clone(),
+                        fact: close.completion,
+                    },
+                    SimTime(self.now),
+                )?;
+                if readiness == EvaluationStatus::NeedsAction
+                    || status != EvaluationStatus::NeedsAction
+                        && readiness != EvaluationStatus::Allowed
+                {
+                    status = readiness;
+                }
+            }
+        }
+        Ok(bound.map(|at| (at, status)))
+    }
+
+    pub(super) fn command_grid(&self, command: &Command) -> u64 {
+        if matches!(
+            command,
+            Command::Precharge { .. } | Command::PrechargeAll { .. } | Command::RowNop
+        ) {
+            self.ck() / 2
+        } else {
+            self.ck()
+        }
+    }
+    pub(super) fn assess_bus(
+        &self,
+        issued: &Issued,
+        own_slots: bool,
+        out: &mut CommandDecision,
+    ) -> Result<()> {
+        out.coverage.evaluated_domains.push(Domain::CommandBus);
+        let grid = self.command_grid(&issued.command);
+        if !issued.start.is_multiple_of(grid) {
+            gate(
+                out,
+                S::BlockedUntil,
+                "command edge",
+                "JESD238B.01 Tables 29,30,32",
+                Some(Self::add(issued.start, grid - issued.start % grid)?),
+                "command on invalid CK edge",
+                vec![],
+            );
+            return Ok(());
+        }
+        let (column, slots) = self.command_slots(&issued.command, issued.start)?;
+        if matches!(issued.command, Command::ModeRegisterSet { .. }) {
+            for &at in &slots {
+                if let Some(claim) = self.slots.get(&(false, at))
+                    && !claim.row_nop
+                {
+                    out.blockers.push(Blocker {
+                        status: S::BlockedUntil,
+                        scope: Scope::Channel,
+                        rule: RuleRef::new(
+                            "MRS requires RNOP on row bus",
+                            "JESD238B.01 section 6.3.3.4",
+                        ),
+                        at: SimTime(at),
+                        conditional_earliest_start: Some(SimTime(Self::add(
+                            issued.start,
+                            self.ck(),
+                        )?)),
+                        evidence: Evidence::CommandSlot {
+                            column: false,
+                            at: SimTime(at),
+                            owner: claim.owner.clone(),
+                        },
+                        detail: "MRS overlaps occupied row bus".into(),
+                    });
+                }
+            }
+        }
+        for at in slots {
+            if let Some(claim) = self.slots.get(&(column, at))
+                && !(own_slots && claim.owner == issued.id)
+            {
+                out.blockers.push(Blocker {
+                    status: S::BlockedUntil,
+                    scope: Scope::Channel,
+                    rule: RuleRef::new(
+                        "shared R/C command slot conflict",
+                        "JESD238B.01 Tables 29,30; Figure 18",
+                    ),
+                    at: SimTime(at),
+                    conditional_earliest_start: Some(SimTime(Self::add(issued.start, grid)?)),
+                    evidence: Evidence::CommandSlot {
+                        column,
+                        at: SimTime(at),
+                        owner: claim.owner.clone(),
+                    },
+                    detail: "command edge already reserved".into(),
+                });
+            }
+        }
+        if !column && !matches!(issued.command, Command::RowNop) {
+            for &start in &self.mrs_windows {
+                if issued.start >= start && issued.start < Self::add(start, self.ck())? {
+                    gate(
+                        out,
+                        S::BlockedUntil,
+                        "MRS row window",
+                        "JESD238B.01 section 6.3.3.4",
+                        Some(Self::add(start, self.ck())?),
+                        "MRS requires RNOP for full row command cycle",
+                        vec![],
+                    );
+                }
+            }
+        }
+        if !issued.start.is_multiple_of(self.ck()) {
+            for prior in &self.history {
+                let reference = if matches!(prior.command, Command::Activate { .. }) {
+                    Self::add(prior.start, self.ck())?
+                } else {
+                    prior.start
+                };
+                if Self::add(reference, self.ck() / 2)? != issued.start {
+                    continue;
+                }
+                let disallowed = match issued.command {
+                    Command::PrechargeAll { pc } => {
+                        matches!(
+                            prior.command,
+                            Command::Activate { .. }
+                                | Command::Precharge { .. }
+                                | Command::RefreshBank { .. }
+                                | Command::RefreshAll { .. }
+                        ) && (bank_of(&prior.command).is_some_and(|b| b.pc == pc)
+                            || matches!(prior.command, Command::RefreshAll { pc: p } if pc == p))
+                    }
+                    Command::Precharge { bank } => {
+                        bank_of(&prior.command) == Some(bank)
+                            || matches!(prior.command, Command::RefreshAll { pc } if pc == bank.pc)
+                    }
+                    _ => false,
+                };
+                if disallowed {
+                    gate(
+                        out,
+                        S::BlockedUntil,
+                        "Table 32 PRE edge",
+                        "JESD238B.01 Table 32",
+                        Some(Self::add(issued.start, self.ck() / 2)?),
+                        "Table 32 disallows same-bank PRE on following falling edge; PREab following row command requires other PC",
+                        vec![Cause::Command {
+                            operation: prior.id.clone(),
+                            start: SimTime(prior.start),
+                        }],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn assess_power(&self, issued: &Issued, out: &mut CommandDecision) -> Result<()> {
+        out.coverage.evaluated_domains.push(Domain::Power);
+        let command = &issued.command;
+        if self.power_down_entered.is_some()
+            && !matches!(
+                command,
+                Command::PowerDownEnter | Command::PowerDownExit | Command::ColumnNop
+            )
+        {
+            gate(
+                out,
+                S::NeedsAction,
+                "power-down state",
+                "JESD238B.01 section 6.3.4.1",
+                None,
+                "command not permitted during power-down; requires PDX",
+                vec![],
+            );
+        }
+        if let Some(exit) = self.power_down_exited
+            && !matches!(
+                command,
+                Command::RowNop | Command::ColumnNop | Command::PowerDownExit
+            )
+        {
+            let until = Self::add(
+                exit,
+                self.config
+                    .raw()
+                    .power_down
+                    .as_ref()
+                    .ok_or("PD config missing")?
+                    .exit_delay
+                    .value,
+            )?;
+            if issued.start < until {
+                gate(
+                    out,
+                    S::BlockedUntil,
+                    "tXP",
+                    "JESD238B.01 Figure 18 note 4; section 6.3.4.1",
+                    Some(until),
+                    "tXP not satisfied at command FIRST edge",
+                    vec![],
+                );
+            }
+        }
+        if self.self_refresh_entered.is_some()
+            && !matches!(
+                command,
+                Command::PowerDownEnter
+                    | Command::SelfRefreshExit
+                    | Command::SelfRefreshHold
+                    | Command::ColumnNop
+            )
+        {
+            gate(
+                out,
+                S::NeedsAction,
+                "self refresh state",
+                "JESD238B.01 section 6.3.4.2",
+                None,
+                "command not permitted during self refresh; requires SRX",
+                vec![],
+            );
+        }
+        if let Some(exit) = self.self_refresh_exited
+            && !matches!(command, Command::RowNop | Command::ColumnNop)
+        {
+            let c = self
+                .config
+                .raw()
+                .self_refresh
+                .as_ref()
+                .ok_or("self refresh config missing")?;
+            let until = Self::add(
+                exit,
+                if matches!(command, Command::ModeRegisterSet { .. }) {
+                    c.exit_mrs_delay.value
+                } else {
+                    c.exit_delay.value
+                },
+            )?;
+            if issued.start < until {
+                gate(
+                    out,
+                    S::BlockedUntil,
+                    "tXS/tXSMRS",
+                    "JESD238B.01 Figure 18 note 4; section 6.3.4.2",
+                    Some(until),
+                    "tXS/tXSMRS not satisfied at command FIRST edge",
+                    vec![],
+                );
+            }
+        }
+        if matches!(command, Command::PowerDownExit) {
+            if let Some(entry) = self.power_down_entered {
+                let until = Self::add(
+                    entry,
+                    self.config
+                        .raw()
+                        .power_down
+                        .as_ref()
+                        .ok_or("PD config missing")?
+                        .minimum_stay
+                        .value,
+                )?;
+                if issued.start < until {
+                    gate(
+                        out,
+                        S::BlockedUntil,
+                        "tPD",
+                        "JESD238B.01 section 6.3.4.1; Table 93",
+                        Some(until),
+                        "tPD minimum stay not met",
+                        vec![],
+                    );
+                }
+            } else if self.power_down_exited.is_none() {
+                gate(
+                    out,
+                    S::NeedsAction,
+                    "PDX entry",
+                    "JESD238B.01 section 6.3.4.1",
+                    None,
+                    "PDX without PDE",
+                    vec![],
+                );
+            }
+        }
+        if matches!(command, Command::PowerDownEnter)
+            && self.power_down_entered.is_none()
+            && self.self_refresh_entered.is_none()
+        {
+            for prior in &self.history {
+                let (reference, delay) = match prior.command {
+                    Command::Activate { .. } => (Self::add(prior.start, self.ck())?, self.ck()),
+                    Command::Precharge { .. } => (
+                        prior.start,
+                        if prior.start.is_multiple_of(self.ck()) {
+                            self.ck()
+                        } else {
+                            self.ck() + self.ck() / 2
+                        },
+                    ),
+                    Command::RefreshAll { .. } | Command::RefreshBank { .. } => {
+                        (prior.start, self.ck())
+                    }
+                    _ => continue,
+                };
+                let until = Self::add(reference, delay)?;
+                if issued.start < until {
+                    gate(
+                        out,
+                        S::BlockedUntil,
+                        "PDE entry timing",
+                        "JESD238B.01 Table 93 tACTPDE/tPRPDER/tPRPDEF/tREFPDE",
+                        Some(until),
+                        "row operation entry interval",
+                        vec![Cause::Command {
+                            operation: prior.id.clone(),
+                            start: SimTime(prior.start),
+                        }],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assess_pending(
+        &self,
+        issued: &Issued,
+        out: &mut CommandDecision,
+        refresh_after: Option<&crate::refresh::RefreshAccounting>,
+    ) -> Result<()> {
+        out.coverage.evaluated_domains.push(Domain::PendingCommands);
+        let grid = self.command_grid(&issued.command);
+        if !issued.start.is_multiple_of(grid) {
+            return Ok(());
+        }
+        let (column, slots) = self.command_slots(&issued.command, issued.start)?;
+        let end = *slots.last().ok_or("command without slots")?;
+        let targets = self.affected_banks(&issued.command)?;
+        for (&(time, _, _), event) in self.queue.range(..=(end, u8::MAX, u64::MAX)) {
+            let inputs: Vec<_> = match event {
+                Event::Batch(batch) => batch
+                    .commands
+                    .iter()
+                    .map(|i| (batch.at.0, i.id.as_str(), &i.command))
+                    .collect(),
+                Event::Decode(i) => vec![(i.start, i.id.as_str(), &i.command)],
+                Event::RefreshAudit => {
+                    let accounting = if time == end {
+                        refresh_after.or(self.refresh_accounting.as_ref())
+                    } else {
+                        self.refresh_accounting.as_ref()
+                    };
+                    if accounting.is_some_and(|a| a.check(time).is_err()) {
+                        gate(
+                            out,
+                            S::Indeterminate,
+                            "refresh obligation",
+                            "JESD238B.01 section 6.3.2.7; refresh accounting",
+                            None,
+                            "pending refresh audit precedes candidate",
+                            vec![],
+                        );
+                    }
+                    vec![]
+                }
+                _ => vec![],
+            };
+            for (start, id, command) in inputs {
+                let other_targets = self.affected_banks(command)?;
+                let global = |c: &Command| {
+                    matches!(
+                        c,
+                        Command::ModeRegisterSet { .. }
+                            | Command::Initialize { .. }
+                            | Command::PowerDownEnter
+                            | Command::PowerDownExit
+                            | Command::SelfRefreshEnter
+                            | Command::SelfRefreshExit
+                            | Command::SelfRefreshHold
+                    )
+                };
+                let other_slots = if matches!(command, Command::Initialize { .. }) {
+                    None
+                } else {
+                    self.command_slots(command, start).ok()
+                };
+                let shares_bus = other_slots
+                    .as_ref()
+                    .is_some_and(|(c, s)| *c == column && s.iter().any(|t| slots.contains(t)));
+                let related = shares_bus
+                    || (!matches!(command, Command::RowNop | Command::ColumnNop)
+                        && (global(command)
+                            || global(&issued.command)
+                            || targets.iter().any(|b| {
+                                other_targets.iter().any(|p| {
+                                    p == b
+                                        || (p.pc == b.pc
+                                            && other_slots
+                                                .as_ref()
+                                                .is_some_and(|(c, _)| *c == column))
+                                })
+                            })));
+                if related {
+                    gate(
+                        out,
+                        S::Indeterminate,
+                        "queued command dependency",
+                        "SPEC sections 4.2,4.4,4.5; unaccepted input is not a fact",
+                        None,
+                        "relevant queued command has not committed",
+                        vec![Cause::Command {
+                            operation: id.into(),
+                            start: SimTime(start),
+                        }],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}

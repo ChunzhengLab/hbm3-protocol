@@ -21,6 +21,8 @@ pub enum EventKind {
     SelfRefreshEnter,
     SelfRefreshExit,
     SelfRefreshHold,
+    CaAccess,
+    CaParityDisable,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {

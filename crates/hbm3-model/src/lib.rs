@@ -3,6 +3,7 @@ pub mod act;
 pub mod sim;
 pub mod types;
 pub type Result<T> = std::result::Result<T, String>;
+pub mod ca_parity;
 pub mod clock;
 mod column_plan;
 pub mod config;

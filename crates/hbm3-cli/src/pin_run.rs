@@ -42,23 +42,12 @@ impl Vcd {
         for pc in 0..2 {
             writeln!(file,"$var wire 32 d{pc} DQ{pc} [31:0] $end\n$var wire 1 t{pc} RDQS{pc}_t $end\n$var wire 1 c{pc} RDQS{pc}_c $end\n$var wire 4 b{pc} DBI{pc} [3:0] $end").map_err(|e|e.to_string())?;
         }
+        writeln!(file, "$var wire 1 a AERR $end").map_err(|e| e.to_string())?;
         writeln!(file, "$upscope $end\n$enddefinitions $end").map_err(|e| e.to_string())?;
         Ok(Self { file, last: None })
     }
     fn sample(&mut self, pc: u8, s: &ReadPinSnapshot) -> Result<(), String> {
-        if self.last.is_some_and(|t| s.at < t) {
-            return Err("VCD time regression".into());
-        }
-        if self.last != Some(s.at) {
-            writeln!(self.file, "#{}", s.at.0).map_err(|e| e.to_string())?;
-            self.last = Some(s.at);
-        }
-        let level = |v: Logic| match v {
-            Logic::Zero => '0',
-            Logic::One => '1',
-            Logic::X => 'x',
-            Logic::Z => 'z',
-        };
+        self.time(s.at)?;
         let bits: String = (0..32)
             .rev()
             .map(|i| level(s.pins[&format!("DQ{i}")].value))
@@ -75,6 +64,28 @@ impl Vcd {
         )
         .map_err(|e| e.to_string())
     }
+    fn time(&mut self, at: SimTime) -> Result<(), String> {
+        if self.last.is_some_and(|t| at < t) {
+            return Err("VCD time regression".into());
+        }
+        if self.last != Some(at) {
+            writeln!(self.file, "#{}", at.0).map_err(|e| e.to_string())?;
+            self.last = Some(at);
+        }
+        Ok(())
+    }
+    fn ca(&mut self, output: &hbm3_model::ca_parity::CaParityOutput) -> Result<(), String> {
+        self.time(output.at)?;
+        writeln!(self.file, "{}a", level(output.value)).map_err(|e| e.to_string())
+    }
+}
+fn level(v: Logic) -> char {
+    match v {
+        Logic::Zero => '0',
+        Logic::One => '1',
+        Logic::X => 'x',
+        Logic::Z => 'z',
+    }
 }
 pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), String> {
     let text = fs::read_to_string(scenario).map_err(|e| e.to_string())?;
@@ -82,6 +93,7 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
     let raw = fs::read_to_string(profile).map_err(|e| e.to_string())?;
     let c: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let refresh_checked = c.refresh_accounting.is_some();
+    let ca_checked = c.ca_parity.is_some();
     let mut model = ActPinSession::with_data_strobes(
         c.validate()?,
         SimDuration(header.setup_fs),
@@ -102,7 +114,7 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
     let mut out = io::BufWriter::new(io::stdout().lock());
     emit(
         &mut out,
-        serde_json::json!({"type":"header","schema":"hbm3-pin-trace-0.4","provenance":crate::provenance::metadata(&raw,&text),"violation_policy":"StrictStop","source_sha256":SOURCE_HASH,"synthetic":true,"input_mode":"pins","command_timing":"ACT_RNOP_PRE_REF_RD_WR_AP_CNOP_MRS_subset","data_timing":"nominal_zero_offset_with_wdqs_and_setup_hold","refresh_compliance":if refresh_checked {"fixed_epoch_bank_accounting"} else {"not_checked"},"initialization":"Preinitialized","setup_fs":header.setup_fs,"hold_fs":header.hold_fs,"window_source":header.window_source,"observation_order":"delivery_time_then_record_type; event.at is protocol time","until_fs":header.until_fs}),
+        serde_json::json!({"type":"header","schema":"hbm3-pin-trace-0.5","provenance":crate::provenance::metadata(&raw,&text),"violation_policy":"StrictStop","source_sha256":SOURCE_HASH,"synthetic":true,"input_mode":"pins","ca_parity_checked":ca_checked,"ca_parity_realization":if ca_checked { Some(hbm3_model::ca_parity::TRANSITION_REALIZATION) } else { None },"command_timing":"ACT_RNOP_PRE_REF_RD_WR_AP_CNOP_MRS_subset","data_timing":"nominal_zero_offset_with_wdqs_and_setup_hold","refresh_compliance":if refresh_checked {"fixed_epoch_bank_accounting"} else {"not_checked"},"initialization":"Preinitialized","setup_fs":header.setup_fs,"hold_fs":header.hold_fs,"window_source":header.window_source,"observation_order":"delivery_time_then_record_type; event.at is protocol time","until_fs":header.until_fs}),
     )?;
     let mut last = None;
     let outcome = (|| {
@@ -145,10 +157,37 @@ fn advance(
             serde_json::json!({"type":"observation","observed_at":at,"event":observation}),
         )?;
     }
-    for (pc, snapshot) in model.drain_read_pins() {
-        if let Some(vcd) = vcd {
-            vcd.sample(pc, &snapshot)?;
+    for report in model.drain_ca_reports() {
+        emit(
+            out,
+            serde_json::json!({"type":"ca_parity","observed_at":at,"report":report}),
+        )?;
+    }
+    let ca = model.drain_ca_outputs();
+    let reads = model.drain_read_pins();
+    if let Some(vcd) = vcd {
+        let mut timeline: Vec<_> = ca
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.at, true, i))
+            .chain(reads.iter().enumerate().map(|(i, (_, s))| (s.at, false, i)))
+            .collect();
+        timeline.sort();
+        for (_, is_ca, i) in timeline {
+            if is_ca {
+                vcd.ca(&ca[i])?;
+            } else {
+                vcd.sample(reads[i].0, &reads[i].1)?;
+            }
         }
+    }
+    for output in ca {
+        emit(
+            out,
+            serde_json::json!({"type":"ca_pins","observed_at":at,"output":output}),
+        )?;
+    }
+    for (pc, snapshot) in reads {
         emit(
             out,
             serde_json::json!({"type":"pins","observed_at":at,"pc":pc,"snapshot":snapshot}),

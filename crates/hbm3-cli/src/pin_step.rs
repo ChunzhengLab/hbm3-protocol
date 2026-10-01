@@ -82,7 +82,7 @@ fn status(model: &ActPinSession, driver: &DriverState, out: &mut impl Write) -> 
         json!({"type":"status","external_until":driver.last,
         "confirmed_until":model.confirmed_until(),"next_at":next(model,driver),
         "remaining_batches":driver.remaining.len(),"requested_until":driver.until,
-        "finished":driver.last==Some(driver.until),"stopped":model.stopped(),"core":model.inspect_core()}),
+        "finished":driver.last==Some(driver.until),"stopped":model.stopped(),"aerr":model.aerr(),"pending_ca_reports":model.pending_ca_reports(),"core":model.inspect_core()}),
     )
 }
 fn session(
@@ -94,7 +94,7 @@ fn session(
     emit(
         &mut out,
         json!({"type":"header","schema":"hbm3-pin-step-0.1","input_mode":"pins",
-        "provenance":provenance,"step_boundary":"next_external_drive_or_internal_completion_or_horizon",
+        "provenance":provenance,"ca_parity_realization":model.aerr().map(|_| hbm3_model::ca_parity::TRANSITION_REALIZATION),"step_boundary":"next_external_drive_or_internal_completion_or_horizon",
         "controls":["next","status","save <new-path>","quit"]}),
     )?;
     status(&model, &driver, &mut out)?;
@@ -123,6 +123,18 @@ fn session(
                     emit(
                         &mut out,
                         json!({"type":"pins","observed_at":at,"pc":pc,"snapshot":snapshot}),
+                    )?;
+                }
+                for report in model.drain_ca_reports() {
+                    emit(
+                        &mut out,
+                        json!({"type":"ca_parity","observed_at":at,"report":report}),
+                    )?;
+                }
+                for output in model.drain_ca_outputs() {
+                    emit(
+                        &mut out,
+                        json!({"type":"ca_pins","observed_at":at,"output":output}),
                     )?;
                 }
                 status(&model, &driver, &mut out)?;

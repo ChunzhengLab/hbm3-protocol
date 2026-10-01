@@ -40,6 +40,10 @@ impl ModeRegisters {
                 1
             } else {
                 0
+            } | if config.raw().ca_parity.is_some() {
+                0x40
+            } else {
+                0
             },
         );
         values[1] = Some(config.raw().write_latency.value as u8);
@@ -103,6 +107,10 @@ impl ModeRegisters {
                         0
                     } | if config.raw().features.iter().any(|f| f == "read_dbi") {
                         1
+                    } else {
+                        0
+                    } | if config.raw().ca_parity.is_some() {
+                        0x40
                     } else {
                         0
                     };

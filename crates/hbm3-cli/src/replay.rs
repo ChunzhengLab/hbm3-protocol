@@ -39,7 +39,7 @@ pub fn run(
         let header: Value = serde_json::from_str(&line)
             .map_err(|e| format!("invalid reference trace header: {e}"))?;
         let schema = if pins {
-            "hbm3-pin-trace-0.4"
+            "hbm3-pin-trace-0.5"
         } else {
             "hbm3-command-0.4"
         };

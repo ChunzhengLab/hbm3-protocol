@@ -148,6 +148,7 @@ pub struct Inspection {
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Issued {
+    ca_parity_enabled: bool,
     read_latency: u64,
     ap_wr: u64,
     ap_ras: u64,
@@ -300,6 +301,9 @@ pub struct Simulator {
     power_down_exited: Option<u64>,
 }
 impl Simulator {
+    pub(crate) fn config(&self) -> &ValidatedConfig {
+        &self.config
+    }
     pub fn new(config: ValidatedConfig) -> Self {
         let mut simulator = Self {
             registers: if config.raw().startup == crate::config::Startup::Reset {
@@ -937,6 +941,12 @@ impl Simulator {
             ap_wr: self.registers.cycles(3).unwrap_or(0),
             ap_ras: self.registers.cycles(4).unwrap_or(0),
             ap_rtp: self.registers.cycles(5).unwrap_or(0),
+            ca_parity_enabled: self
+                .registers
+                .read(0)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v & 0x40 != 0),
             id: id.clone(),
             start: act.start_rise.0,
             command: Command::Activate {
@@ -1023,6 +1033,12 @@ impl Simulator {
             ap_wr: self.registers.cycles(3).unwrap_or(0),
             ap_ras: self.registers.cycles(4).unwrap_or(0),
             ap_rtp: self.registers.cycles(5).unwrap_or(0),
+            ca_parity_enabled: self
+                .registers
+                .read(0)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v & 0x40 != 0),
         };
         self.schedule(column.decode_complete.0, 2, Event::Decode(issued))?;
         if is_mrs {
@@ -1544,6 +1560,12 @@ impl Simulator {
             ap_wr: self.registers.cycles(3).unwrap_or(0),
             ap_ras: self.registers.cycles(4).unwrap_or(0),
             ap_rtp: self.registers.cycles(5).unwrap_or(0),
+            ca_parity_enabled: self
+                .registers
+                .read(0)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v & 0x40 != 0),
         }
     }
     fn command_slots(&self, command: &Command, start: u64) -> Result<(bool, Vec<u64>)> {
@@ -1883,20 +1905,28 @@ impl Simulator {
                 let BankState::Active { row } = self.bank(bank) else {
                     return Err("READ/WRITE requires active bank".into());
                 };
-                Some(self.compile_column(
-                    &Issued {
-                        id: input.id.clone(),
-                        start: at.0,
-                        command,
-                        write_latency: self.registers.cycles(1)?,
-                        read_latency: self.registers.cycles(2)?,
-                        ap_wr: self.registers.cycles(3).unwrap_or(0),
-                        ap_ras: self.registers.cycles(4).unwrap_or(0),
-                        ap_rtp: self.registers.cycles(5).unwrap_or(0),
-                    },
-                    row,
-                    automatic,
-                )?)
+                Some(
+                    self.compile_column(
+                        &Issued {
+                            id: input.id.clone(),
+                            start: at.0,
+                            command,
+                            write_latency: self.registers.cycles(1)?,
+                            read_latency: self.registers.cycles(2)?,
+                            ap_wr: self.registers.cycles(3).unwrap_or(0),
+                            ap_ras: self.registers.cycles(4).unwrap_or(0),
+                            ap_rtp: self.registers.cycles(5).unwrap_or(0),
+                            ca_parity_enabled: self
+                                .registers
+                                .read(0)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|v| v & 0x40 != 0),
+                        },
+                        row,
+                        automatic,
+                    )?,
+                )
             }
             Command::Precharge { .. } | Command::PrechargeAll { .. } => {
                 for bank in self.affected_banks(&command)? {
@@ -1975,6 +2005,7 @@ impl Simulator {
                     ap_wr: issued.ap_wr,
                     ap_ras: issued.ap_ras,
                     ap_rtp: issued.ap_rtp,
+                    ca_parity_enabled: issued.ca_parity_enabled,
                     id: issued.id.clone(),
                     start: issued.start,
                     command: Command::Precharge { bank },
@@ -2100,6 +2131,47 @@ impl Simulator {
                 assessment.checks.extend(result.checks);
                 assessment.violations.extend(result.violations);
             }
+        }
+        if matches!(current.command, Command::ModeRegisterSet { address: 0, value } if value & 0x40 == 0)
+            && self.registers.read(0)?.is_some_and(|mr| mr & 0x40 != 0)
+            && let Some(rule) = crate::timing_bindings::ca_disable_rule(&self.config)
+        {
+            use crate::timing::{EventKind, Scope, TimingEvent};
+            let scope = Scope {
+                channel: 0,
+                pc: 0,
+                sid: 0,
+                bank: 0,
+            };
+            let references: Vec<_> = history
+                .iter()
+                .filter(|i| {
+                    i.ca_parity_enabled
+                        && !matches!(
+                            i.command,
+                            Command::ModeRegisterSet { .. }
+                                | Command::RowNop
+                                | Command::ColumnNop
+                                | Command::Initialize { .. }
+                                | Command::TestPort { .. }
+                        )
+                })
+                .map(|i| TimingEvent {
+                    id: i.id.clone(),
+                    at: SimTime(i.start),
+                    kind: EventKind::CaAccess,
+                    scope,
+                })
+                .collect();
+            let event = TimingEvent {
+                id: current.id.clone(),
+                at: SimTime(current.start),
+                kind: EventKind::CaParityDisable,
+                scope,
+            };
+            let result = crate::timing::evaluate(&[rule], &references, &event)?;
+            assessment.checks.extend(result.checks);
+            assessment.violations.extend(result.violations);
         }
         Ok(assessment)
     }

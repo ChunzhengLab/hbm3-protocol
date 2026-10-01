@@ -165,6 +165,12 @@ pub struct PowerDownConfig {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CaParityConfig {
+    /// Combined digital/analog tPARAC delay in fs (Table 93 note 25).
+    pub report_delay: Parameter,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub schema: String,
     pub standard: String,
@@ -188,6 +194,8 @@ pub struct Config {
     pub self_refresh: Option<SelfRefreshConfig>,
     #[serde(default)]
     pub power_down: Option<PowerDownConfig>,
+    #[serde(default)]
+    pub ca_parity: Option<CaParityConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -223,9 +231,25 @@ impl Config {
                     && f != "write_dbi"
                     && f != "read_dbi"
                     && f != "mbist"
+                    && f != "ca_parity"
             })
         {
             return Err("requested mode/startup/features not implemented".into());
+        }
+        if self.features.iter().any(|f| f == "ca_parity") != self.ca_parity.is_some() {
+            return Err("ca_parity requires explicit tPARAC configuration and feature flag".into());
+        }
+        if let Some(ca) = &self.ca_parity {
+            let p = &ca.report_delay;
+            // Zero is permitted here: section 6.4.1 Figure 57 illustrates it.
+            if p.unit != Unit::Fs
+                || p.evidence.document.trim().is_empty()
+                || p.evidence.locator.trim().is_empty()
+                || (self.kind == ProfileKind::Device && p.evidence.kind != EvidenceKind::Vendor)
+                || p.value.checked_add(self.ck_period_fs).is_none()
+            {
+                return Err("tPARAC requires fs delay, concrete source and vendor evidence for a device profile".into());
+            }
         }
         if self.features.iter().any(|f| f == "mbist") && self.mrs.is_none() {
             return Err(

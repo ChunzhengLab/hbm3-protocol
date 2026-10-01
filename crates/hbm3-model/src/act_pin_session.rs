@@ -13,6 +13,8 @@ use crate::{
 /// never inserted into an already closed protocol timestamp.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActPinSession {
+    ca_parity: Option<crate::ca_parity::CaParity>,
+    ca_reports: Vec<crate::ca_parity::CaParityReport>,
     output_buses: [crate::read_pins::ReadPinBus; 2],
     output_queue: std::collections::BTreeMap<SimTime, OutputWork>,
     output_snapshots: Vec<(u8, crate::read_pins::ReadPinSnapshot)>,
@@ -134,12 +136,16 @@ impl ActPinSession {
                     && f != "mrs"
                     && f != "write_dbi"
                     && f != "read_dbi"
+                    && f != "ca_parity"
             })
         {
             return Err(
-                "ACT pin session currently requires StrictStop preinitialized core; only auto_precharge/refresh/mrs/read_dbi/write_dbi optional features supported"
+                "ACT pin session currently requires StrictStop preinitialized core; only auto_precharge/refresh/mrs/read_dbi/write_dbi/ca_parity optional features supported"
                     .into(),
             );
+        }
+        if config.raw().ca_parity.is_some() && !columns {
+            return Err("CA parity requires both row and column pins".into());
         }
         if setup.0 == 0
             || hold.0 == 0
@@ -170,6 +176,15 @@ impl ActPinSession {
         } else {
             None
         };
+        if columns {
+            definitions.extend([
+                ("ARFU".into(), Direction::Input),
+                ("APAR".into(), Direction::Input),
+            ]);
+            if config.raw().ca_parity.is_some() {
+                lanes.extend(["ARFU".into(), "APAR".into()]);
+            }
+        }
         let sampler = ClockedSampler::new(
             PinBus::new(definitions)?,
             ClockedConfig {
@@ -194,7 +209,21 @@ impl ActPinSession {
             .chain((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)))
             .chain((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional))),
         )?;
+        let ca_parity = config
+            .raw()
+            .ca_parity
+            .as_ref()
+            .map(|c| {
+                crate::ca_parity::CaParity::new(
+                    config.raw().ck_period_fs,
+                    c.report_delay.clone(),
+                    true,
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            ca_parity,
+            ca_reports: vec![],
             output_buses: [
                 crate::read_pins::ReadPinBus::new()?,
                 crate::read_pins::ReadPinBus::new()?,
@@ -228,6 +257,22 @@ impl ActPinSession {
     }
     pub fn drain_read_pins(&mut self) -> Vec<(u8, crate::read_pins::ReadPinSnapshot)> {
         std::mem::take(&mut self.output_snapshots)
+    }
+    pub fn drain_ca_reports(&mut self) -> Vec<crate::ca_parity::CaParityReport> {
+        std::mem::take(&mut self.ca_reports)
+    }
+    pub fn drain_ca_outputs(&mut self) -> Vec<crate::ca_parity::CaParityOutput> {
+        self.ca_parity
+            .as_mut()
+            .map_or_else(Vec::new, |ca| ca.drain_outputs())
+    }
+    pub fn aerr(&self) -> Option<crate::pins::Logic> {
+        self.ca_parity.as_ref().map(|ca| ca.level())
+    }
+    pub fn pending_ca_reports(&self) -> Vec<&crate::ca_parity::CaParityReport> {
+        self.ca_parity
+            .as_ref()
+            .map_or_else(Vec::new, |ca| ca.pending_reports())
     }
     pub fn read_memory(&self, address: crate::memory::BurstAddress) -> [crate::memory::Beat; 8] {
         self.core.read_memory(address)
@@ -266,6 +311,12 @@ impl ActPinSession {
                     .filter_map(|r| r.next_sample_completion()),
             )
             .chain(self.core.next_physical_write_deadline())
+            .chain(
+                self.ca_parity
+                    .as_ref()
+                    .and_then(|ca| ca.next_output())
+                    .and_then(|at| at.checked_add(self.hold).ok()),
+            )
             .min()
     }
     pub fn drain_observations(&mut self) -> Vec<Observation> {
@@ -437,6 +488,15 @@ impl ActPinSession {
                 self.core.enqueue_sampled_writes(time, beats)?;
             }
             for mut frame in batch.frames {
+                if let Some(ca) = &mut self.ca_parity {
+                    if let Some(report) = ca.push(frame.clone())? {
+                        if let Some(until) = report.output_until {
+                            until.checked_add(self.hold)?;
+                        }
+                        self.ca_reports.push(report);
+                    }
+                    frame.lanes.truncate(18);
+                }
                 if let Some(column) = &mut self.column {
                     let mut column_frame = frame.clone();
                     column_frame.lanes = frame.lanes.split_off(10);
@@ -613,11 +673,40 @@ impl ActPinSession {
                 }
                 self.core.run_until(SimTime(confirmed))?;
                 self.confirmed_until = Some(SimTime(confirmed));
+                let observations = self.core.drain_observations();
+                if let Some(ca) = &mut self.ca_parity {
+                    for observation in &observations {
+                        if let Some(record) = &observation.command
+                            && let crate::device::Command::ModeRegisterSet { address: 0, value } =
+                                record.command
+                        {
+                            ca.mode_change(
+                                record.start,
+                                value & 0x40 != 0,
+                                self.core
+                                    .config()
+                                    .raw()
+                                    .mrs
+                                    .as_ref()
+                                    .ok_or("CAPAR MRS timings missing")?
+                                    .mode_delay
+                                    .value,
+                            )?;
+                        }
+                    }
+                    ca.advance_outputs(SimTime(confirmed));
+                }
                 for (pc, declaration) in physical_declarations {
                     self.core.declare_physical_write(pc, declaration)?;
                 }
+                let output_frontier = self
+                    .ca_parity
+                    .as_ref()
+                    .map_or(Some(SimTime(confirmed)), |ca| {
+                        ca.output_frontier(SimTime(confirmed))
+                    });
                 if self.read_config.is_some() {
-                    for observation in self.core.drain_observations() {
+                    for observation in observations {
                         if observation.kind == "ReadBeatProduced"
                             && self.read_pc.contains_key(&observation.id)
                         {
@@ -638,7 +727,9 @@ impl ActPinSession {
                     while self
                         .output_queue
                         .first_key_value()
-                        .is_some_and(|(time, _)| time.0 <= confirmed)
+                        .is_some_and(|(time, _)| {
+                            output_frontier.is_some_and(|frontier| *time <= frontier)
+                        })
                     {
                         let (time, mut work) = self.output_queue.pop_first().unwrap();
                         for (id, index, pc) in work.required_data {
@@ -674,6 +765,8 @@ impl ActPinSession {
                             self.output_snapshots.push((pc as u8, snapshot));
                         }
                     }
+                } else {
+                    self.pin_observations.extend(observations);
                 }
             }
             if !physical_faults.is_empty() {

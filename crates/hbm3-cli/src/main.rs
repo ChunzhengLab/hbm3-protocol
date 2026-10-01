@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
                 let batch:hbm3_model::device::InputBatch=serde_json::from_str(line).map_err(|e|format!("line {}: {e}",n+1))?;
                 model.enqueue_batch(batch)?;
             }
-            println!("{}",serde_json::json!({"type":"header","schema":"hbm3-command-0.4","provenance":provenance::metadata(&raw,&text),"input_mode":"command","requested_until_fs":until,"violation_policy":violation_policy,"transfer_failure_policy":transfer_failure_policy,"startup":startup,"synthetic":true,"data_timing":"ideal_logical_beats","refresh_compliance":if refresh_checked{"fixed_epoch_bank_accounting"}else{"not_checked"},"source_sha256":SOURCE_HASH}));
+            println!("{}",serde_json::json!({"type":"header","schema":"hbm3-command-0.4","provenance":provenance::metadata(&raw,&text),"input_mode":"command","ca_parity_checked":false,"requested_until_fs":until,"violation_policy":violation_policy,"transfer_failure_policy":transfer_failure_policy,"startup":startup,"synthetic":true,"data_timing":"ideal_logical_beats","refresh_compliance":if refresh_checked{"fixed_epoch_bank_accounting"}else{"not_checked"},"source_sha256":SOURCE_HASH}));
             let outcome=model.run_until(SimTime(until));
             for event in model.drain_observations(){println!("{}",serde_json::to_string(&event).map_err(|e|e.to_string())?);}
             println!("{}",serde_json::json!({"type":"end","success":outcome.is_ok(),"requested_until_fs":until,"completed_until_fs":if outcome.is_ok(){Some(until)}else{None},"error":outcome.as_ref().err()}));

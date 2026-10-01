@@ -140,7 +140,11 @@ fn disabled_write_dbi_ignores_unknown_and_switching_dbi_inputs() {
 fn unknown_dbi_affects_only_its_byte_and_preserves_sampling_cause() {
     let mut s = session(true);
     let mut batches = input([0, 0], false);
-    batches[0].drives.retain(|d| d.pin != "DBI2");
+    for drive in &mut batches[0].drives {
+        if drive.pin == "DBI2" {
+            drive.value = Logic::X;
+        }
+    }
     run(&mut s, batches).unwrap();
     for (beat, evidence) in s
         .read_memory(address(0))

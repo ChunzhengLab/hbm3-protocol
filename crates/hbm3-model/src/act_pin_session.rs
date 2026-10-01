@@ -128,14 +128,16 @@ impl ActPinSession {
         if config.raw().transfer_failure_policy != crate::config::TransferFailurePolicy::Stop
             || config.raw().violation_policy != ViolationPolicy::StrictStop
             || config.raw().startup != Startup::Preinitialized
-            || config
-                .raw()
-                .features
-                .iter()
-                .any(|f| f != "auto_precharge" && f != "refresh" && f != "mrs")
+            || config.raw().features.iter().any(|f| {
+                f != "auto_precharge"
+                    && f != "refresh"
+                    && f != "mrs"
+                    && f != "write_dbi"
+                    && f != "read_dbi"
+            })
         {
             return Err(
-                "ACT pin session currently requires StrictStop preinitialized core; only auto_precharge/refresh/mrs optional features supported"
+                "ACT pin session currently requires StrictStop preinitialized core; only auto_precharge/refresh/mrs/read_dbi/write_dbi optional features supported"
                     .into(),
             );
         }
@@ -329,8 +331,12 @@ impl ActPinSession {
             if self.read_config.is_some() {
                 let work = self.output_queue.entry(at).or_default();
                 for (pc, updates) in data.iter().enumerate() {
-                    work.controller[pc]
-                        .extend(updates.iter().filter(|d| d.pin.starts_with("DQ")).cloned());
+                    work.controller[pc].extend(
+                        updates
+                            .iter()
+                            .filter(|d| d.pin.starts_with("DQ") || d.pin.starts_with("DBI"))
+                            .cloned(),
+                    );
                 }
             }
             let mut physical_faults = vec![];
@@ -485,6 +491,13 @@ impl ActPinSession {
                             config.rl =
                                 u64::from(self.core.mode_register(2)?.ok_or("RL uninitialized")?);
                             let pc = usize::from(bank.pc);
+                            self.output_queue
+                                .entry(command.decode_complete)
+                                .or_default()
+                                .actions[pc]
+                                .push(crate::read_pins::ReadPinAction::ReadDbi(
+                                    self.core.mode_register(0)?.is_some_and(|mr0| mr0 & 1 != 0),
+                                ));
                             if self.write_receivers[pc].is_some() {
                                 return Err(
                                     "overlapping READ strobe train or data direction change".into(),

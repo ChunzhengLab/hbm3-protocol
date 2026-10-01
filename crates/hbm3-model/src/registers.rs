@@ -36,6 +36,10 @@ impl ModeRegisters {
                 2
             } else {
                 0
+            } | if config.raw().features.iter().any(|f| f == "read_dbi") {
+                1
+            } else {
+                0
             },
         );
         values[1] = Some(config.raw().write_latency.value as u8);
@@ -92,11 +96,16 @@ impl ModeRegisters {
         };
         match address {
             0 => {
-                let supported = 4 | if config.raw().features.iter().any(|f| f == "write_dbi") {
-                    2
-                } else {
-                    0
-                };
+                let supported =
+                    4 | if config.raw().features.iter().any(|f| f == "write_dbi") {
+                        2
+                    } else {
+                        0
+                    } | if config.raw().features.iter().any(|f| f == "read_dbi") {
+                        1
+                    } else {
+                        0
+                    };
                 if value & !supported != 0 {
                     return issue(
                         UnsupportedMode,

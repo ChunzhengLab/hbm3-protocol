@@ -40,7 +40,7 @@ impl Vcd {
         let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
         writeln!(file,"$comment HBM3 nominal resolved DQ/RDQS; times are confirmed protocol times $end\n$timescale 1fs $end\n$scope module hbm3 $end").map_err(|e|e.to_string())?;
         for pc in 0..2 {
-            writeln!(file,"$var wire 32 d{pc} DQ{pc} [31:0] $end\n$var wire 1 t{pc} RDQS{pc}_t $end\n$var wire 1 c{pc} RDQS{pc}_c $end").map_err(|e|e.to_string())?;
+            writeln!(file,"$var wire 32 d{pc} DQ{pc} [31:0] $end\n$var wire 1 t{pc} RDQS{pc}_t $end\n$var wire 1 c{pc} RDQS{pc}_c $end\n$var wire 4 b{pc} DBI{pc} [3:0] $end").map_err(|e|e.to_string())?;
         }
         writeln!(file, "$upscope $end\n$enddefinitions $end").map_err(|e| e.to_string())?;
         Ok(Self { file, last: None })
@@ -63,9 +63,13 @@ impl Vcd {
             .rev()
             .map(|i| level(s.pins[&format!("DQ{i}")].value))
             .collect();
+        let dbi: String = (0..4)
+            .rev()
+            .map(|i| level(s.pins[&format!("DBI{i}")].value))
+            .collect();
         writeln!(
             self.file,
-            "b{bits} d{pc}\n{}t{pc}\n{}c{pc}",
+            "b{bits} d{pc}\nb{dbi} b{pc}\n{}t{pc}\n{}c{pc}",
             level(s.pins["RDQS_t"].value),
             level(s.pins["RDQS_c"].value)
         )

@@ -221,6 +221,7 @@ impl Config {
                     && f != "self_refresh"
                     && f != "power_down"
                     && f != "write_dbi"
+                    && f != "read_dbi"
             })
         {
             return Err("requested mode/startup/features not implemented".into());

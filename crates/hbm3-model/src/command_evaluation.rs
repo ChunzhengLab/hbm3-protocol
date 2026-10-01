@@ -63,7 +63,8 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-7");
+        hash.update(b"hbm3-command-view-8");
+        hash.update(bincode::serialize(&self.test_port).map_err(|e| e.to_string())?);
         hash.update(
             bincode::serialize(&(
                 &self.config,
@@ -206,6 +207,23 @@ impl Simulator {
         forecast: bool,
     ) -> Result<(CommandDecision, PreparedCommand)> {
         let mut out = CommandDecision::new(issued.start);
+        if let Some(access) = &self.test_port.reset_required {
+            out.coverage.evaluated_domains.push(Domain::Initialization);
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "MBIST requires functional reset",
+                "JESD238B.01 section 13.6; Table 133",
+                None,
+                "interface state is undefined after MBIST; perform functional reset before mission-mode commands",
+                vec![Cause::Command {
+                    operation: access.operation.clone(),
+                    start: access.at,
+                }],
+            );
+            out.finish();
+            return Ok((out, PreparedCommand::default()));
+        }
         out.coverage.evaluated_domains.extend([
             Domain::Initialization,
             Domain::BankState,
@@ -899,6 +917,7 @@ impl Simulator {
                         c,
                         Command::ModeRegisterSet { .. }
                             | Command::Initialize { .. }
+                            | Command::TestPort { .. }
                             | Command::PowerDownEnter
                             | Command::PowerDownExit
                             | Command::SelfRefreshEnter
@@ -906,7 +925,10 @@ impl Simulator {
                             | Command::SelfRefreshHold
                     )
                 };
-                let other_slots = if matches!(command, Command::Initialize { .. }) {
+                let other_slots = if matches!(
+                    command,
+                    Command::Initialize { .. } | Command::TestPort { .. }
+                ) {
                     None
                 } else {
                     self.command_slots(command, start).ok()

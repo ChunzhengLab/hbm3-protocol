@@ -30,6 +30,10 @@ pub enum UnknownCause {
     },
     TransferFailure(WriteFault),
     Sampling(crate::sampling::SampleReport),
+    Mbist {
+        operation: String,
+        at: SimTime,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownBits {
@@ -45,6 +49,18 @@ pub struct DataEvidence {
     pub physical_failures: Vec<crate::write_strobe::PhysicalWriteFault>,
 }
 impl DataEvidence {
+    pub(crate) fn mbist(operation: &str, at: SimTime) -> Self {
+        Self {
+            unknown: vec![UnknownBits {
+                mask: u32::MAX,
+                cause: UnknownCause::Mbist {
+                    operation: operation.into(),
+                    at,
+                },
+            }],
+            ..Self::default()
+        }
+    }
     pub fn uninitialized() -> Self {
         Self {
             unknown: vec![UnknownBits {

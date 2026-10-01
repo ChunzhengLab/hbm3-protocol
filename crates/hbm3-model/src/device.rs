@@ -70,6 +70,9 @@ pub enum Command {
     Initialize {
         action: crate::lifecycle::InitAction,
     },
+    TestPort {
+        event: crate::ieee1500::PortEvent,
+    },
     SelfRefreshEnter,
     SelfRefreshExit,
     SelfRefreshHold,
@@ -141,6 +144,7 @@ pub struct Inspection {
     pub operations: Vec<OperationPlan>,
     pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
     pub physical_samples: Vec<crate::contracts::PhysicalWriteSampleView>,
+    pub test_port: crate::ieee1500::PortState,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Issued {
@@ -267,6 +271,7 @@ pub struct Simulator {
     config: ValidatedConfig,
     registers: crate::registers::ModeRegisters,
     lifecycle: crate::lifecycle::Lifecycle,
+    test_port: crate::ieee1500::PortState,
     banks: BTreeMap<BankKey, BankState>,
     idle_since: BTreeMap<BankKey, u64>,
     memory: SparseMemory,
@@ -306,6 +311,7 @@ impl Simulator {
                 config.raw().startup == crate::config::Startup::Preinitialized,
             ),
             config,
+            test_port: crate::ieee1500::PortState::default(),
             banks: BTreeMap::new(),
             idle_since: BTreeMap::new(),
             memory: SparseMemory::default(),
@@ -428,6 +434,7 @@ impl Simulator {
             operations: self.contracts.plans().cloned().collect(),
             physical_edges: self.contracts.physical_edges().cloned().collect(),
             physical_samples: self.contracts.physical_sample_views(),
+            test_port: self.test_port.clone(),
         }
     }
     /// Complete the next timestamp, keeping simultaneous decode atomic, unless
@@ -1300,6 +1307,48 @@ impl Simulator {
         if batch
             .commands
             .iter()
+            .any(|i| matches!(i.command, Command::TestPort { .. }))
+        {
+            if batch.commands.len() != 1 || !batch.writes.is_empty() {
+                return Err("normalized IEEE1500 event requires its own timestamp batch".into());
+            }
+            let input = &batch.commands[0];
+            let Command::TestPort { event } = &input.command else {
+                unreachable!()
+            };
+            let report = self.test_port.apply(SimTime(self.now), &input.id, event)?;
+            if report.destructive {
+                self.memory
+                    .invalidate_for_mbist(&input.id, SimTime(self.now));
+                for id in self.contracts.cancel_pending(
+                    SimTime(self.now),
+                    "MBIST: interface state and memory undefined; JESD238B.01 Table 133",
+                ) {
+                    self.observe(
+                        "OperationCancelled",
+                        &id,
+                        "MBIST invalidates unfinished mission-mode work; JESD238B.01 Table 133"
+                            .into(),
+                        None,
+                        None,
+                    );
+                }
+                self.queue
+                    .retain(|_, event| matches!(event, Event::Batch(_)));
+                self.refresh_accounting = None;
+            }
+            self.observe(
+                "TestPortEvent",
+                &input.id,
+                serde_json::to_string(&report).map_err(|e| e.to_string())?,
+                None,
+                None,
+            );
+            return Ok(());
+        }
+        if batch
+            .commands
+            .iter()
             .any(|i| matches!(i.command, Command::Initialize { .. }))
         {
             if batch.commands.len() != 1 || !batch.writes.is_empty() {
@@ -1349,6 +1398,7 @@ impl Simulator {
                 self.power_down_entered = None;
                 self.power_down_exited = None;
                 self.memory = SparseMemory::default(); // Explicit reset fault policy: contents become unknown.
+                self.test_port.functional_reset(SimTime(self.now));
                 self.queue.retain(|_, e| matches!(e, Event::Batch(_)));
             }
             if matches!(action, crate::lifecycle::InitAction::Complete) {
@@ -1975,6 +2025,7 @@ impl Simulator {
             | Command::SelfRefreshExit
             | Command::SelfRefreshHold
             | Command::Initialize { .. }
+            | Command::TestPort { .. }
             | Command::ModeRegisterSet { .. }
             | Command::RefreshAll { .. }
             | Command::RefreshBank { .. }
@@ -2175,6 +2226,10 @@ impl Simulator {
                 ("refresh feature not enabled", c.refresh.is_some())
             }
             Command::ModeRegisterSet { .. } => ("MRS feature not enabled", c.mrs.is_some()),
+            Command::TestPort { .. } => (
+                "MBIST/IEEE1500 feature not enabled",
+                c.features.iter().any(|f| f == "mbist"),
+            ),
             Command::SelfRefreshEnter | Command::SelfRefreshExit | Command::SelfRefreshHold => {
                 ("self refresh not enabled", c.self_refresh.is_some())
             }

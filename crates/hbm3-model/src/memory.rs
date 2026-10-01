@@ -19,6 +19,7 @@ pub struct Beat {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct SparseMemory {
     bursts: BTreeMap<BurstAddress, [StoredBeat; 8]>,
+    default_evidence: Option<DataEvidence>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredBeat {
@@ -71,7 +72,11 @@ impl SparseMemory {
             self.bursts
                 .get(&addr)
                 .map(|burst| burst[i].evidence.clone())
-                .unwrap_or_else(DataEvidence::uninitialized)
+                .unwrap_or_else(|| {
+                    self.default_evidence
+                        .clone()
+                        .unwrap_or_else(DataEvidence::uninitialized)
+                })
         })
     }
     /// A full logical beat overwrite is the data recovery boundary. It replaces
@@ -93,7 +98,15 @@ impl SparseMemory {
         if unknown_mask != !beat.known_mask {
             return Err("data evidence does not cover exactly the unknown value bits".into());
         }
-        self.bursts.entry(addr).or_default()[index as usize] = StoredBeat {
+        let default_evidence = &self.default_evidence;
+        self.bursts.entry(addr).or_insert_with(|| {
+            std::array::from_fn(|_| StoredBeat {
+                beat: Beat::default(),
+                evidence: default_evidence
+                    .clone()
+                    .unwrap_or_else(DataEvidence::uninitialized),
+            })
+        })[index as usize] = StoredBeat {
             beat: Beat {
                 value: beat.value & beat.known_mask,
                 known_mask: beat.known_mask,
@@ -104,5 +117,9 @@ impl SparseMemory {
     }
     pub fn allocated_bursts(&self) -> usize {
         self.bursts.len()
+    }
+    pub(crate) fn invalidate_for_mbist(&mut self, operation: &str, at: crate::types::SimTime) {
+        self.bursts.clear();
+        self.default_evidence = Some(DataEvidence::mbist(operation, at));
     }
 }

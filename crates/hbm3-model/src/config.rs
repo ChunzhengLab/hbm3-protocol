@@ -222,9 +222,16 @@ impl Config {
                     && f != "power_down"
                     && f != "write_dbi"
                     && f != "read_dbi"
+                    && f != "mbist"
             })
         {
             return Err("requested mode/startup/features not implemented".into());
+        }
+        if self.features.iter().any(|f| f == "mbist") && self.mrs.is_none() {
+            return Err(
+                "MBIST support requires the MRS initialization path for functional reset recovery"
+                    .into(),
+            );
         }
         for (name, param) in [("RL", &self.read_latency), ("WL", &self.write_latency)] {
             validate_parameter(param, self.kind)?;

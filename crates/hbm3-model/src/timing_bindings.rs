@@ -36,8 +36,10 @@ pub(crate) fn events(
         Command::SelfRefreshExit => K::SelfRefreshExit,
         Command::SelfRefreshHold => K::SelfRefreshHold,
         Command::RowNop | Command::ColumnNop => return Ok(vec![]),
-        Command::Initialize { .. } => {
-            return Err("initialization is outside command interval evaluation".into());
+        Command::Initialize { .. } | Command::TestPort { .. } => {
+            return Err(
+                "initialization/test-port control is outside command interval evaluation".into(),
+            );
         }
     };
     let at = SimTime(if kind == K::Activate {

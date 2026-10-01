@@ -10,6 +10,7 @@ pub mod contracts;
 pub mod data_trust;
 pub mod decision;
 pub mod device;
+pub mod ieee1500;
 pub mod lifecycle;
 pub mod memory;
 pub mod pins;

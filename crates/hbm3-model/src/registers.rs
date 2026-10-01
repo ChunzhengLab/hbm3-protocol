@@ -31,7 +31,13 @@ impl ModeRegisters {
     }
     pub fn preinitialized(config: &ValidatedConfig) -> Self {
         let mut values = [None; 16];
-        values[0] = Some(4);
+        values[0] = Some(
+            4 | if config.raw().features.iter().any(|f| f == "write_dbi") {
+                2
+            } else {
+                0
+            },
+        );
         values[1] = Some(config.raw().write_latency.value as u8);
         values[2] = Some(config.raw().read_latency.value as u8);
         if let Some(ap) = &config.raw().auto_precharge {
@@ -86,7 +92,12 @@ impl ModeRegisters {
         };
         match address {
             0 => {
-                if value & !4 != 0 {
+                let supported = 4 | if config.raw().features.iter().any(|f| f == "write_dbi") {
+                    2
+                } else {
+                    0
+                };
+                if value & !supported != 0 {
                     return issue(
                         UnsupportedMode,
                         "MR0 requested unsupported parity/DBI/test mode or RFU",

@@ -220,6 +220,7 @@ impl Config {
                     && f != "mrs"
                     && f != "self_refresh"
                     && f != "power_down"
+                    && f != "write_dbi"
             })
         {
             return Err("requested mode/startup/features not implemented".into());

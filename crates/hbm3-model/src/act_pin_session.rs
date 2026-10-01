@@ -189,7 +189,8 @@ impl ActPinSession {
                 ("WDQS_c".into(), Direction::Input),
             ]
             .into_iter()
-            .chain((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional))),
+            .chain((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)))
+            .chain((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional))),
         )?;
         Ok(Self {
             output_buses: [
@@ -295,7 +296,13 @@ impl ActPinSession {
                     .strip_prefix("DQ")
                     .and_then(|n| n.parse::<usize>().ok())
                     .filter(|i| *i < 64)
-                    .map(|i| (i / 32, format!("DQ{}", i % 32))),
+                    .map(|i| (i / 32, format!("DQ{}", i % 32)))
+                    .or_else(|| {
+                        name.strip_prefix("DBI")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .filter(|i| *i < 8)
+                            .map(|i| (i / 4, format!("DBI{}", i % 4)))
+                    }),
             };
             if let Some((pc, pin)) = mapped {
                 if self.write_config.is_none() {
@@ -531,15 +538,18 @@ impl ActPinSession {
                             if let Some(receiver) = &mut self.write_receivers[pc] {
                                 receiver.append(id.clone(), command.start_rise)?;
                             } else {
-                                let mut receiver = crate::write_strobe::WriteStrobeReceiver::new(
-                                    id.clone(),
-                                    command.start_rise,
-                                    config.clone(),
-                                )?;
+                                let mut receiver =
+                                    crate::write_strobe::WriteStrobeReceiver::new_with_dbi(
+                                        id.clone(),
+                                        command.start_rise,
+                                        config.clone(),
+                                        self.core.mode_register(0)?.is_some_and(|mr0| mr0 & 2 != 0),
+                                    )?;
                                 let mut initial = Vec::new();
                                 for pin in ["WDQS_t".to_string(), "WDQS_c".to_string()]
                                     .into_iter()
                                     .chain((0..32).map(|i| format!("DQ{i}")))
+                                    .chain((0..4).map(|i| format!("DBI{i}")))
                                 {
                                     for (driver, value) in
                                         &self.data_buses[pc].inspect(&pin)?.drivers

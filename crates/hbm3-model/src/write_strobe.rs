@@ -72,6 +72,7 @@ pub struct WriteStrobeBatch {
 pub struct WriteStrobeReceiver {
     sampler: ClockedSampler,
     config: WriteStrobeConfig,
+    wdbi: bool,
     first_edge: SimTime,
     expected: std::collections::BTreeMap<SimTime, Edge>,
     data_slots: std::collections::BTreeMap<SimTime, (String, u8)>,
@@ -87,6 +88,14 @@ pub struct WriteStrobeReceiver {
 }
 impl WriteStrobeReceiver {
     pub fn new(transfer: String, command_at: SimTime, config: WriteStrobeConfig) -> Result<Self> {
+        Self::new_with_dbi(transfer, command_at, config, false)
+    }
+    pub fn new_with_dbi(
+        transfer: String,
+        command_at: SimTime,
+        config: WriteStrobeConfig,
+        wdbi: bool,
+    ) -> Result<Self> {
         if transfer.trim().is_empty()
             || config.ck.0 == 0
             || !config.ck.0.is_multiple_of(4)
@@ -127,12 +136,17 @@ impl WriteStrobeReceiver {
             ("WDQS_c".into(), Direction::Input),
         ];
         definitions.extend((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)));
+        definitions.extend((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional)));
+        let mut lanes: Vec<_> = (0..32).map(|i| format!("DQ{i}")).collect();
+        if wdbi {
+            lanes.extend((0..4).map(|i| format!("DBI{i}")));
+        }
         let sampler = ClockedSampler::new(
             PinBus::new(definitions)?,
             ClockedConfig {
                 positive: "WDQS_t".into(),
                 negative: "WDQS_c".into(),
-                lanes: (0..32).map(|i| format!("DQ{i}")).collect(),
+                lanes,
                 setup: config.setup,
                 hold: config.hold,
                 rule: "WRITE-tDIVW".into(),
@@ -177,6 +191,7 @@ impl WriteStrobeReceiver {
             declarations: vec![declaration],
             confirmed_edges: vec![],
             sampler,
+            wdbi,
             config,
             first_edge: SimTime(first),
             expected,
@@ -200,7 +215,8 @@ impl WriteStrobeReceiver {
         if self.stopped || self.completed || self.ids.contains(&transfer) {
             return Err("closed train or duplicate WRITE transfer".into());
         }
-        let candidate = Self::new(transfer.clone(), command_at, self.config.clone())?;
+        let candidate =
+            Self::new_with_dbi(transfer.clone(), command_at, self.config.clone(), self.wdbi)?;
         if self.frontier.is_some_and(|at| candidate.first_edge <= at)
             || candidate.first_edge.0.abs_diff(self.first_edge.0) % self.config.ck.0 != 0
         {
@@ -329,11 +345,27 @@ impl WriteStrobeReceiver {
         for frame in batch.frames {
             if let Some((transfer, index)) = self.data_slots.remove(&frame.at) {
                 let mut beat = Beat::default();
-                for (lane, report) in frame.lanes.iter().enumerate() {
+                for (lane, report) in frame.lanes.iter().take(32).enumerate() {
                     if let Some(value) = report.value.filter(|_| report.faults.is_empty()) {
                         beat.known_mask |= 1 << lane;
                         if value {
                             beat.value |= 1 << lane;
+                        }
+                    }
+                }
+                // JESD238B.01 6.2.1: DBI HIGH inverts its byte; ECC is
+                // independent. Unknown/faulty DBI makes only that byte unknown.
+                if self.wdbi {
+                    for byte in 0..4 {
+                        let mask = 0xffu32 << (byte * 8);
+                        let report = &frame.lanes[32 + byte];
+                        match report.value.filter(|_| report.faults.is_empty()) {
+                            Some(true) => beat.value ^= mask & beat.known_mask,
+                            Some(false) => {}
+                            None => {
+                                beat.known_mask &= !mask;
+                                beat.value &= !mask;
+                            }
                         }
                     }
                 }

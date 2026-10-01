@@ -77,19 +77,33 @@ impl DataEvidence {
         unknown_mask: u32,
         reports: &[crate::sampling::SampleReport],
     ) -> crate::Result<Self> {
-        if reports.len() != 32 {
-            return Err("sampling evidence must contain all 32 DQ lane reports".into());
+        if reports.len() != 32 && reports.len() != 36 {
+            return Err(
+                "sampling evidence requires 32 DQ reports and, when enabled, four DBI reports"
+                    .into(),
+            );
         }
+        let uncertain = |report: &crate::sampling::SampleReport| {
+            report.value.is_none() || !report.faults.is_empty()
+        };
         let mut unknown = vec![];
-        for (lane, report) in reports.iter().enumerate() {
+        for (lane, report) in reports.iter().take(32).enumerate() {
             let mask = 1u32 << lane;
-            let uncertain = report.value.is_none() || !report.faults.is_empty();
-            if uncertain != (unknown_mask & mask != 0) {
+            let dbi_unknown = reports.get(32 + lane / 8).is_some_and(uncertain);
+            if (uncertain(report) || dbi_unknown) != (unknown_mask & mask != 0) {
                 return Err("sampling evidence disagrees with input known mask".into());
             }
-            if uncertain {
+            if uncertain(report) {
                 unknown.push(UnknownBits {
                     mask,
+                    cause: UnknownCause::Sampling(report.clone()),
+                });
+            }
+        }
+        for (byte, report) in reports.iter().skip(32).enumerate() {
+            if uncertain(report) {
+                unknown.push(UnknownBits {
+                    mask: 0xffu32 << (byte * 8),
                     cause: UnknownCause::Sampling(report.clone()),
                 });
             }

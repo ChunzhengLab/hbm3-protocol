@@ -109,7 +109,7 @@ fn instruction_shift_decode_and_channel_selection_use_thirteen_bits() {
             }
         );
     }
-    for wir in [0x1006, 0x1c06, 0x0005, 0x0040] {
+    for wir in [0x1006, 0x1c06, 0x0001, 0x0040] {
         let mut port = PortState::default();
         let mut events = instruction_events(wir);
         let update = events.pop().unwrap();

@@ -1303,6 +1303,31 @@ impl Simulator {
             }
         }
     }
+    fn reset_mission_state(&mut self, reason: &str) {
+        self.registers = crate::registers::ModeRegisters::reset();
+        self.banks.clear();
+        self.idle_since.clear();
+        self.history.clear();
+        self.slots.clear();
+        for id in self.contracts.cancel_pending(SimTime(self.now), reason) {
+            self.observe(
+                "OperationCancelled",
+                &id,
+                "device reset cancels pending data/recovery/AP; confirmed history retained".into(),
+                None,
+                None,
+            );
+        }
+        self.mrs_windows.clear();
+        self.refresh_rounds = Default::default();
+        self.refresh_accounting = None;
+        self.self_refresh_entered = None;
+        self.self_refresh_exited = None;
+        self.power_down_entered = None;
+        self.power_down_exited = None;
+        self.memory = SparseMemory::default(); // Explicit reset fault policy: contents become unknown.
+        self.queue.retain(|_, e| matches!(e, Event::Batch(_)));
+    }
     fn accept_input(&mut self, batch: InputBatch) -> ExecutionResult<()> {
         if batch
             .commands
@@ -1316,7 +1341,24 @@ impl Simulator {
             let Command::TestPort { event } = &input.command else {
                 unreachable!()
             };
-            let report = self.test_port.apply(SimTime(self.now), &input.id, event)?;
+            let mut port = self.test_port.clone();
+            let mut lifecycle = self.lifecycle.clone();
+            let mut report = port.apply(SimTime(self.now), &input.id, event)?;
+            let mut reset_started = false;
+            if let Some(asserted) = report.functional_reset {
+                reset_started = lifecycle.test_reset(self.now, asserted)?;
+                if asserted {
+                    port.reset_required = None;
+                }
+            }
+            self.test_port = port;
+            self.lifecycle = lifecycle;
+            if reset_started {
+                self.reset_mission_state(
+                    "HBM_RESET; JESD238B.01 section 13.5.3; SPEC section 10 reset policy",
+                );
+            }
+            report.state = self.test_port.clone();
             if report.destructive {
                 self.memory
                     .invalidate_for_mbist(&input.id, SimTime(self.now));
@@ -1361,45 +1403,20 @@ impl Simulator {
             if self.config.raw().mrs.is_none() {
                 return Err("initialization requires MRS timings".into());
             }
-            self.lifecycle.apply(
+            self.lifecycle.apply_with_test_reset(
                 self.now,
                 action,
                 self.ck(),
                 self.config.raw().mrs.as_ref().unwrap().mode_delay.value,
+                self.test_port.hbm_reset,
             )?;
             if matches!(
                 action,
                 crate::lifecycle::InitAction::PowerStable { .. }
                     | crate::lifecycle::InitAction::FunctionalReset { .. }
             ) {
-                self.registers = crate::registers::ModeRegisters::reset();
-                self.banks.clear();
-                self.idle_since.clear();
-                self.history.clear();
-                self.slots.clear();
-                for id in self.contracts.cancel_pending(
-                    SimTime(self.now),
-                    "device reset; SPEC section 10 reset fault policy",
-                ) {
-                    self.observe(
-                        "OperationCancelled",
-                        &id,
-                        "device reset cancels pending data/recovery/AP; confirmed history retained"
-                            .into(),
-                        None,
-                        None,
-                    );
-                }
-                self.mrs_windows.clear();
-                self.refresh_rounds = Default::default();
-                self.refresh_accounting = None;
-                self.self_refresh_entered = None;
-                self.self_refresh_exited = None;
-                self.power_down_entered = None;
-                self.power_down_exited = None;
-                self.memory = SparseMemory::default(); // Explicit reset fault policy: contents become unknown.
+                self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
                 self.test_port.functional_reset(SimTime(self.now));
-                self.queue.retain(|_, e| matches!(e, Event::Batch(_)));
             }
             if matches!(action, crate::lifecycle::InitAction::Complete) {
                 self.start_refresh_accounting(self.now)?;

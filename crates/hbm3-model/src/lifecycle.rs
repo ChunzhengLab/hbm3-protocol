@@ -41,6 +41,8 @@ pub struct Lifecycle {
     last_mrs: Option<u64>,
     last_time: u64,
     cattrip: bool,
+    reset_n_at: Option<u64>,
+    test_reset_at: Option<u64>,
 }
 impl Lifecycle {
     pub fn new(preinitialized: bool) -> Self {
@@ -61,6 +63,8 @@ impl Lifecycle {
             last_mrs: None,
             last_time: 0,
             cattrip: false,
+            reset_n_at: None,
+            test_reset_at: None,
         }
     }
     pub fn state(&self) -> InitState {
@@ -83,6 +87,16 @@ impl Lifecycle {
         Ok(())
     }
     pub fn apply(&mut self, at: u64, action: &InitAction, ck: u64, mode_delay: u64) -> Result<()> {
+        self.apply_with_test_reset(at, action, ck, mode_delay, false)
+    }
+    pub(crate) fn apply_with_test_reset(
+        &mut self,
+        at: u64,
+        action: &InitAction,
+        ck: u64,
+        mode_delay: u64,
+        test_reset: bool,
+    ) -> Result<()> {
         if at < self.last_time {
             return Err("nonmonotonic lifecycle event".into());
         }
@@ -99,16 +113,16 @@ impl Lifecycle {
                 next.reset_at = at;
                 next.reset_min = 200_000_000_000;
                 next.cattrip = false;
+                next.reset_n_at.get_or_insert(at);
             }
             InitAction::FunctionalReset { wrst_low } => {
                 if self.state == InitState::Unpowered || !wrst_low {
                     return Err("functional reset requires stable power and IEEE port reset".into());
                 }
-                next = Self::new(false);
-                next.state = InitState::ResetHeld;
-                next.reset_at = at;
-                next.reset_min = 1_000_000_000;
-                next.cattrip = self.cattrip;
+                next.begin_functional_reset(at)?;
+                next.reset_n_at.get_or_insert(at);
+                // This control action also asserts WRST_n and clears its WDR.
+                next.test_reset_at = None;
             }
             InitAction::ClockStatic => {
                 if self.state != InitState::ResetHeld {
@@ -120,15 +134,13 @@ impl Lifecycle {
                 if self.state != InitState::ResetHeld {
                     return Err("RESET_n not asserted".into());
                 }
-                Self::elapsed(at, self.reset_at, self.reset_min, "tINIT1/tPW_RESET")?;
-                Self::elapsed(
-                    at,
-                    self.static_at.ok_or("CK static interval missing")?,
-                    10_000_000,
-                    "tINIT2",
-                )?;
-                next.released = Some(at);
-                next.state = InitState::PrechargedPowerDown;
+                if let Some(asserted) = self.reset_n_at {
+                    Self::elapsed(at, asserted, self.reset_min, "tINIT1/tPW_RESET")?;
+                }
+                next.reset_n_at = None;
+                if !test_reset {
+                    next.release_combined_reset(at)?;
+                }
             }
             InitAction::DrivePdeCnop => {
                 if self.state != InitState::PrechargedPowerDown || self.clock_at.is_some() {
@@ -183,6 +195,64 @@ impl Lifecycle {
         next.last_time = at;
         *self = next;
         Ok(())
+    }
+    fn begin_functional_reset(&mut self, at: u64) -> Result<()> {
+        if at < self.last_time || self.state == InitState::Unpowered {
+            return Err("functional reset requires stable power and monotonic time".into());
+        }
+        if self.state != InitState::ResetHeld {
+            let cattrip = self.cattrip;
+            let external = self.reset_n_at;
+            *self = Self::new(false);
+            self.state = InitState::ResetHeld;
+            self.reset_at = at;
+            self.reset_min = 1_000_000_000;
+            self.cattrip = cattrip;
+            self.reset_n_at = external;
+        }
+        self.last_time = at;
+        Ok(())
+    }
+    fn release_combined_reset(&mut self, at: u64) -> Result<()> {
+        Self::elapsed(at, self.reset_at, self.reset_min, "tINIT1/tPW_RESET/tRES")?;
+        Self::elapsed(
+            at,
+            self.static_at.ok_or("CK static interval missing")?,
+            10_000_000,
+            "tINIT2",
+        )?;
+        self.released = Some(at);
+        self.state = InitState::PrechargedPowerDown;
+        Ok(())
+    }
+    /// Called only on a known WDR update-stage transition. OR with RESET_n;
+    /// clearing either source alone cannot release the other (Table 112).
+    pub(crate) fn test_reset(&mut self, at: u64, asserted: bool) -> Result<bool> {
+        if at < self.last_time {
+            return Err("nonmonotonic lifecycle event".into());
+        }
+        let mut next = self.clone();
+        let newly_asserted = asserted && self.state != InitState::ResetHeld;
+        if asserted {
+            next.begin_functional_reset(at)?;
+            next.test_reset_at = Some(at);
+        } else {
+            // Section 13.5.3 requires the WDR bit itself to hold for tRES,
+            // even when external RESET_n keeps the combined reset asserted.
+            Self::elapsed(
+                at,
+                self.test_reset_at.ok_or("HBM_RESET assertion missing")?,
+                1_000_000_000,
+                "tRES",
+            )?;
+            next.test_reset_at = None;
+            if self.reset_n_at.is_none() {
+                next.release_combined_reset(at)?;
+            }
+        }
+        next.last_time = at;
+        *self = next;
+        Ok(newly_asserted)
     }
     pub fn allow_command(&self, start: u64, mrs: bool, nop: bool) -> Result<()> {
         if self.command_readiness(start, mrs, nop) == CommandReadiness::Ready {

@@ -1,6 +1,6 @@
 //! Normalized IEEE1500 control events, JESD238B.01 sections 13.2–13.6.
 //! This models the instruction/register shell, not port AC timing or a vendor
-//! MBIST engine. Only BYPASS and MBIST are currently implemented.
+//! MBIST engine. BYPASS, HBM_RESET and MBIST are currently implemented.
 use crate::{Result, pins::Logic, types::SimTime};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,7 @@ pub enum PortEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Instruction {
     Bypass,
+    HbmReset,
     Mbist { channel_select: u8 },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +45,8 @@ pub struct DestructiveAccess {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortState {
     pub reset_asserted: bool,
+    /// Table 111's update stage; stays asserted across instruction changes.
+    pub hbm_reset: bool,
     pub instruction: Instruction,
     pub wir_value: u16,
     pub wir_known_mask: u16,
@@ -54,11 +57,13 @@ pub struct PortState {
     pub reset_required: Option<DestructiveAccess>,
     select_wir: bool,
     bypass: Logic,
+    reset_shift: Logic,
 }
 impl Default for PortState {
     fn default() -> Self {
         Self {
             reset_asserted: false,
+            hbm_reset: false,
             instruction: Instruction::Bypass,
             wir_value: 0,
             wir_known_mask: 0x1fff,
@@ -67,6 +72,7 @@ impl Default for PortState {
             reset_required: None,
             select_wir: false,
             bypass: Logic::X,
+            reset_shift: Logic::Zero,
         }
     }
 }
@@ -75,6 +81,7 @@ pub struct PortReport {
     pub event: PortEvent,
     pub state: PortState,
     pub destructive: bool,
+    pub functional_reset: Option<bool>,
     pub source: String,
     pub ac_timing_checked: bool,
 }
@@ -102,8 +109,8 @@ impl PortState {
         self.select_wir = select;
         Ok(())
     }
-    /// Atomic control event. Unknown/reserved/unimplemented instructions are
-    /// rejected before altering the active instruction or mission-mode state.
+    /// Atomic control event. Indeterminate or unimplemented defined instructions
+    /// are rejected before altering the active instruction. RFU selects BYPASS.
     pub fn apply(&mut self, at: SimTime, id: &str, event: &PortEvent) -> Result<PortReport> {
         let mut next = self.clone();
         let mut destructive = false;
@@ -148,6 +155,14 @@ impl PortState {
                                 Logic::X
                             };
                         }
+                        Instruction::HbmReset if shift => {
+                            next.serial_out = next.reset_shift;
+                            next.reset_shift = if input.known().is_some() {
+                                input
+                            } else {
+                                Logic::X
+                            };
+                        }
                         Instruction::Mbist { channel_select }
                             if channel_select == 0 || channel_select == 0x1f =>
                         {
@@ -178,6 +193,7 @@ impl PortState {
                     }
                     next.instruction = match opcode {
                         0 => Instruction::Bypass,
+                        5 => Instruction::HbmReset,
                         // Table 108 note 1: unsupported standard encodings
                         // select BYPASS. Vendor-defined codes remain unknown.
                         3 | 4 | 0x0c | 0x1c..=0x3f => Instruction::Bypass,
@@ -211,6 +227,10 @@ impl PortState {
                             at,
                         });
                     }
+                } else if update && next.instruction == Instruction::HbmReset {
+                    next.hbm_reset = next.reset_shift.known().ok_or(
+                        "HBM_RESET update is indeterminate: WDR bit unknown; JESD238B.01 Table 111",
+                    )?;
                 } else if update
                     && matches!(
                         next.instruction,
@@ -225,13 +245,15 @@ impl PortState {
                 }
             }
         }
+        let functional_reset = (self.hbm_reset != next.hbm_reset).then_some(next.hbm_reset);
         *self = next;
         Ok(PortReport {
             event: event.clone(),
             state: self.clone(),
             destructive,
+            functional_reset,
             source:
-                "JESD238B.01 sections 13.2.3,13.3.4,13.4,13.5.4; Tables 108,113,133; Figure 100"
+                "JESD238B.01 sections 13.2.3,13.3.4,13.4,13.5.3,13.5.4; Tables 108,111,112,113,133; Figure 100"
                     .into(),
             ac_timing_checked: false,
         })

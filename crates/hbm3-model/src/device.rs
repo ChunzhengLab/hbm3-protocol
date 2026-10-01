@@ -305,6 +305,13 @@ impl Simulator {
         &self.config
     }
     pub fn new(config: ValidatedConfig) -> Self {
+        let catalog = Catalog::embedded().expect("validated embedded catalog");
+        let geometry = catalog
+            .profile(&config.raw().density_code)
+            .expect("validated density");
+        let supported_sids = (0..(1 << geometry.sid_bits))
+            .filter(|sid| !geometry.invalid_sid_values.contains(sid))
+            .fold(0, |mask, sid| mask | (1 << sid));
         let mut simulator = Self {
             registers: if config.raw().startup == crate::config::Startup::Reset {
                 crate::registers::ModeRegisters::reset()
@@ -315,7 +322,7 @@ impl Simulator {
                 config.raw().startup == crate::config::Startup::Preinitialized,
             ),
             config,
-            test_port: crate::ieee1500::PortState::default(),
+            test_port: crate::ieee1500::PortState::with_supported_sids(supported_sids),
             banks: BTreeMap::new(),
             idle_since: BTreeMap::new(),
             memory: SparseMemory::default(),

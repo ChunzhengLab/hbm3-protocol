@@ -1,6 +1,6 @@
 //! Shared logical facts for the fixed-clock data path. No command decoding or
 //! JEDEC timing formulas live here; producers declare bounds and consumers ask
-//! for capabilities. Physical strobe trains remain owned by the pin adapter.
+//! for capabilities. Pin producers declare shared physical edge obligations here.
 use crate::{
     Result,
     config::TransferFailurePolicy,
@@ -295,11 +295,91 @@ impl Evaluation {
     }
 }
 
+/// One physical edge can satisfy several compatible train members. Its status
+/// is stored once, independently of the logical beat confirmation frontier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhysicalEdgeObligation {
+    pub pc: u8,
+    pub at: SimTime,
+    pub edge: crate::pins::Edge,
+    pub operations: Vec<String>,
+    pub owner: Responsibility,
+    pub status: Status,
+    pub confirmed_at: Option<SimTime>,
+    pub evidence: RuleRef,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Ledger {
     operations: BTreeMap<String, OperationPlan>,
+    physical_edges: BTreeMap<(u8, SimTime), PhysicalEdgeObligation>,
 }
 impl Ledger {
+    pub fn physical_edges(&self) -> impl Iterator<Item = &PhysicalEdgeObligation> {
+        self.physical_edges.values()
+    }
+    pub fn declare_physical_edges(
+        &mut self,
+        pc: u8,
+        declaration: crate::write_strobe::WriteEdgeDeclaration,
+    ) -> Result<()> {
+        let plan = self.get(&declaration.operation)?;
+        if !plan.is_write() || plan.address.pc != pc || plan.cancellation.is_some() {
+            return Err("internal: physical declaration has no active WRITE target".into());
+        }
+        if declaration.edges.len() != 16 || declaration.edges.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err("internal: malformed physical WRITE declaration".into());
+        }
+        for (at, edge) in &declaration.edges {
+            if let Some(old) = self.physical_edges.get(&(pc, *at))
+                && (old.edge != *edge
+                    || old.status != Status::Planned
+                    || old.operations.contains(&declaration.operation))
+            {
+                return Err("internal: incompatible or closed physical edge declaration".into());
+            }
+        }
+        for (at, edge) in declaration.edges {
+            let entry =
+                self.physical_edges
+                    .entry((pc, at))
+                    .or_insert_with(|| PhysicalEdgeObligation {
+                        pc,
+                        at,
+                        edge,
+                        operations: vec![],
+                        owner: Responsibility::Controller,
+                        status: Status::Planned,
+                        confirmed_at: None,
+                        evidence: RuleRef::new("WRITE-WDQS-train", &declaration.source),
+                    });
+            entry.operations.push(declaration.operation.clone());
+            entry.operations.sort();
+        }
+        Ok(())
+    }
+    pub fn confirm_physical_edge(
+        &mut self,
+        pc: u8,
+        at: SimTime,
+        edge: crate::pins::Edge,
+    ) -> Result<()> {
+        let obligation = self
+            .physical_edges
+            .get_mut(&(pc, at))
+            .ok_or("internal: undeclared physical WRITE edge")?;
+        if obligation.status != Status::Planned || obligation.edge != edge {
+            return Err("internal: invalid physical WRITE confirmation".into());
+        }
+        obligation.status = Status::Confirmed;
+        obligation.confirmed_at = Some(at);
+        Ok(())
+    }
+    fn physical_pending(&self, id: &str) -> bool {
+        self.physical_edges
+            .values()
+            .any(|o| o.status == Status::Planned && o.operations.iter().any(|member| member == id))
+    }
     pub fn plans(&self) -> impl Iterator<Item = &OperationPlan> {
         self.operations.values()
     }
@@ -335,7 +415,7 @@ impl Ledger {
         if fact.status == Status::Confirmed {
             return Ok(EvaluationStatus::Allowed);
         }
-        if Self::pending_input(plan, reference.fact) || fact.at <= now {
+        if self.pending_input(plan, reference.fact) || fact.at <= now {
             return Ok(EvaluationStatus::Indeterminate);
         }
         if matches!(
@@ -390,7 +470,7 @@ impl Ledger {
                     }
                     let (status, detail) = if let Some(reason) = Self::failed_dependency(old, key) {
                         (EvaluationStatus::NeedsAction, reason)
-                    } else if !request.forecast && Self::pending_input(old, key) {
+                    } else if !request.forecast && self.pending_input(old, key) {
                         (
                             EvaluationStatus::Indeterminate,
                             "controller evidence is still pending".to_string(),
@@ -501,12 +581,16 @@ impl Ledger {
         }
         None
     }
-    fn pending_input(plan: &OperationPlan, key: FactKey) -> bool {
+    fn pending_input(&self, plan: &OperationPlan, key: FactKey) -> bool {
+        if !matches!(key, FactKey::DataStart | FactKey::DataEnd) && self.physical_pending(&plan.id)
+        {
+            return true;
+        }
         plan.fact(key)
             .dependencies
             .iter()
             .any(|dependency| match dependency {
-                Dependency::Fact(key) => Self::pending_input(plan, *key),
+                Dependency::Fact(key) => self.pending_input(plan, *key),
                 Dependency::Obligation(index) => {
                     let obligation = &plan.obligations[*index as usize];
                     obligation.owner == Responsibility::Controller
@@ -767,6 +851,9 @@ impl Ledger {
         Ok(obligation.supplied.take())
     }
     pub fn confirm(&mut self, id: &str, key: FactKey, at: SimTime) -> Result<()> {
+        if !matches!(key, FactKey::DataStart | FactKey::DataEnd) && self.physical_pending(id) {
+            return Err("internal: milestone has unconfirmed physical WRITE obligation".into());
+        }
         if let Some(close) = self.get(id)?.scheduled_close.as_ref()
             && close.start == key
         {
@@ -893,6 +980,18 @@ impl Ledger {
         );
         let mut obligations = vec![];
         let mut facts = vec![];
+        for edge in self.physical_edges.values_mut() {
+            if edge.status == Status::Planned
+                && edge
+                    .operations
+                    .iter()
+                    .any(|id| fault.operations.contains(id))
+            {
+                edge.status = Status::Failed {
+                    reason: reason.clone(),
+                };
+            }
+        }
         for id in &fault.operations {
             let plan = self.operations.get_mut(id).unwrap();
             plan.physical_failures.push(fault.clone());
@@ -958,6 +1057,14 @@ impl Ledger {
     }
     pub fn cancel_pending(&mut self, at: SimTime, reason: &str) -> Vec<String> {
         let mut cancelled = vec![];
+        for edge in self.physical_edges.values_mut() {
+            if edge.status == Status::Planned {
+                edge.status = Status::Cancelled {
+                    at,
+                    reason: reason.into(),
+                };
+            }
+        }
         for plan in self
             .operations
             .values_mut()
@@ -980,5 +1087,139 @@ impl Ledger {
             cancelled.push(plan.id.clone());
         }
         cancelled
+    }
+}
+
+#[cfg(test)]
+mod physical_tests {
+    use super::*;
+    use crate::device::{Command, CommandInput, InputBatch, Simulator};
+
+    fn accepted_write() -> (Ledger, crate::write_strobe::WriteEdgeDeclaration) {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        let mut core = Simulator::new(config.validate().unwrap());
+        let bank = BankKey {
+            pc: 0,
+            sid: 0,
+            bank: 0,
+        };
+        for (at, id, command) in [
+            (1_000_000, "act", Command::Activate { bank, row: 7 }),
+            (13_000_000, "write", Command::Write { bank, column: 3 }),
+        ] {
+            core.enqueue_batch(InputBatch {
+                at: SimTime(at),
+                commands: vec![CommandInput {
+                    id: id.into(),
+                    command,
+                }],
+                writes: vec![],
+            })
+            .unwrap();
+        }
+        core.run_until(SimTime(16_000_000)).unwrap();
+        let mut ledger = Ledger::default();
+        ledger.commit(core.inspect().operations.remove(0)).unwrap();
+        let mut receiver = crate::write_strobe::WriteStrobeReceiver::new(
+            "write".into(),
+            SimTime(13_000_000),
+            crate::write_strobe::WriteStrobeConfig {
+                ck: crate::types::SimDuration(1_000_000),
+                wl: 4,
+                dqss_fs: 0,
+                setup: crate::types::SimDuration(10_000),
+                hold: crate::types::SimDuration(10_000),
+                source: "synthetic train contract".into(),
+            },
+        )
+        .unwrap();
+        (ledger, receiver.take_declarations().remove(0))
+    }
+
+    #[test]
+    fn elapsed_time_and_complete_data_cannot_discharge_missing_postamble() {
+        let (mut ledger, declaration) = accepted_write();
+        ledger
+            .declare_physical_edges(0, declaration.clone())
+            .unwrap();
+        // Isolate the independent physical obligation from already fulfilled
+        // logical data dependencies; neither elapsed time nor logical data
+        // provides the final physical edge evidence.
+        let plan = ledger.operations.get_mut("write").unwrap();
+        for o in &mut plan.obligations {
+            o.status = Status::Confirmed;
+        }
+        for f in plan.facts.values_mut() {
+            f.status = Status::Confirmed;
+        }
+        let bound = plan.fact(FactKey::RowCloseReady).at;
+        plan.facts.get_mut(&FactKey::RowCloseReady).unwrap().status = Status::Planned;
+        for (at, edge) in declaration.edges.iter().take(15) {
+            ledger.confirm_physical_edge(0, *at, *edge).unwrap();
+        }
+        assert_eq!(
+            ledger
+                .projection_status(
+                    &FactRef {
+                        operation: "write".into(),
+                        fact: FactKey::RowCloseReady
+                    },
+                    SimTime(0)
+                )
+                .unwrap(),
+            EvaluationStatus::Indeterminate
+        );
+        assert_eq!(
+            ledger
+                .projection_status(
+                    &FactRef {
+                        operation: "write".into(),
+                        fact: FactKey::RowCloseReady
+                    },
+                    SimTime(bound.0 + 1_000_000)
+                )
+                .unwrap(),
+            EvaluationStatus::Indeterminate
+        );
+        assert!(
+            ledger
+                .confirm("write", FactKey::RowCloseReady, bound)
+                .is_err()
+        );
+        let (at, edge) = declaration.edges[15];
+        ledger.confirm_physical_edge(0, at, edge).unwrap();
+        ledger
+            .confirm("write", FactKey::RowCloseReady, bound)
+            .unwrap();
+        assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
+    }
+
+    #[test]
+    fn reset_cancels_physical_tail_without_rewriting_confirmed_prefix() {
+        let (mut ledger, declaration) = accepted_write();
+        ledger
+            .declare_physical_edges(0, declaration.clone())
+            .unwrap();
+        let (at, edge) = declaration.edges[0];
+        ledger.confirm_physical_edge(0, at, edge).unwrap();
+        let reset = SimTime(at.0 + 1);
+        ledger.cancel_pending(reset, "reset");
+        assert_eq!(
+            ledger
+                .physical_edges()
+                .filter(|o| o.status == Status::Confirmed)
+                .count(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .physical_edges()
+                .filter(|o| matches!(o.status, Status::Cancelled { at, .. } if at == reset))
+                .count(),
+            15
+        );
+        let (at, edge) = declaration.edges[1];
+        assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
     }
 }

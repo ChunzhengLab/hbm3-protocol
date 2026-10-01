@@ -139,6 +139,7 @@ pub struct Inspection {
     pub power_down: bool,
     pub last_violation: Option<Observation>,
     pub operations: Vec<OperationPlan>,
+    pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Issued {
@@ -424,6 +425,7 @@ impl Simulator {
             power_down: self.power_down_entered.is_some(),
             last_violation: self.last_violation.clone(),
             operations: self.contracts.plans().cloned().collect(),
+            physical_edges: self.contracts.physical_edges().cloned().collect(),
         }
     }
     /// Complete the next timestamp, keeping simultaneous decode atomic, unless
@@ -553,6 +555,21 @@ impl Simulator {
     /// The physical adapter owns WDQS timing. The core consumes its typed
     /// failure against accepted plans, without recomputing a strobe formula or
     /// pretending to roll its logical confirmation frontier back or forward.
+    pub(crate) fn declare_physical_write(
+        &mut self,
+        pc: u8,
+        declaration: crate::write_strobe::WriteEdgeDeclaration,
+    ) -> Result<()> {
+        self.contracts.declare_physical_edges(pc, declaration)
+    }
+    pub(crate) fn confirm_physical_write_edge(
+        &mut self,
+        pc: u8,
+        at: SimTime,
+        edge: crate::pins::Edge,
+    ) -> Result<()> {
+        self.contracts.confirm_physical_edge(pc, at, edge)
+    }
     pub(crate) fn fail_physical_write(
         &mut self,
         fault: crate::write_strobe::PhysicalWriteFault,

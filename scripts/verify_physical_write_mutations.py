@@ -12,8 +12,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "artifacts/physical-write-faults/mutations"
 OUTPUT.mkdir(parents=True, exist_ok=True)
-COMMAND = ["cargo", "+stable", "test", "--offline", "-p", "hbm3-model", "--test", "pin_write", "--test", "write_strobe", "--test", "pin_snapshot", "--test", "transfer_failures", "--test", "write_contracts"]
+COMMAND = ["cargo", "+stable", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "pin_write", "--test", "write_strobe", "--test", "pin_snapshot", "--test", "transfer_failures", "--test", "write_contracts"]
 MUTATIONS = [
+    ("physical_confirmation_not_delivered_to_ledger", "act_pin_session.rs", "self.core\n                            .confirm_physical_write_edge(pc as u8, time, edge)?;", "let _ = (pc, time, edge);"),
+    ("pending_postamble_ignored_by_projection", "contracts.rs", "&& self.physical_pending(&plan.id)", "&& false"),
+    ("milestone_confirmed_before_postamble", "contracts.rs", "&& self.physical_pending(id)", "&& false"),
+    ("reset_erases_physical_history", "contracts.rs", "for edge in self.physical_edges.values_mut() {\n            if edge.status == Status::Planned {", "for edge in self.physical_edges.values_mut() {\n            if true {"),
     ("physical_failure_not_delivered_to_core", "act_pin_session.rs", "self.core.fail_physical_write(fault)?;", "let _ = fault;"),
     ("completed_train_member_polluted", "write_strobe.rs", ".filter(|(_, (_, end))| *end >= reference)", ".filter(|_| true)"),
     ("physical_fault_erases_confirmed_data", "contracts.rs", "for o in &mut plan.obligations {\n                if o.status == Status::Planned {", "for o in &mut plan.obligations {\n                if true {"),
@@ -49,6 +53,6 @@ for name, filename, before, after in MUTATIONS:
     finally:
         path.write_bytes(original)
 restored = run("restored") == 0
-(OUTPUT / "results.json").write_text(json.dumps({"scope": "fixed CK/PL=0 synthetic physical WRITE failure, partial data confidence, train scope and confirmation frontiers", "mutations": results, "restored_baseline_passed": restored}, indent=2)+"\n")
+(OUTPUT / "results.json").write_text(json.dumps({"scope": "fixed CK/PL=0 synthetic physical WRITE lifecycle and failure, pending obligations, shared edges, reset, data confidence and confirmation frontiers", "mutations": results, "restored_baseline_passed": restored}, indent=2)+"\n")
 if not restored or not all(item["killed_by_test"] for item in results):
     raise SystemExit(1)

@@ -55,13 +55,16 @@ fn restore_at_every_drive_and_completion_preserves_partial_commands_and_strobes(
     for batch in batches() {
         while let Some(at) = a.next_completion().filter(|at| *at < batch.at) {
             advance_pair(&mut a, &mut b, at, &[]);
+            assert!(!a.stopped(), "legal snapshot trajectory stopped at {at:?}");
             checkpoints += 1;
         }
         advance_pair(&mut a, &mut b, batch.at, &batch.drives);
+        assert!(!a.stopped(), "legal snapshot input unexpectedly stopped");
         checkpoints += 1;
     }
     while let Some(at) = a.next_completion().filter(|at| at.0 <= 41_010_000) {
         advance_pair(&mut a, &mut b, at, &[]);
+        assert!(!a.stopped(), "legal snapshot completion stopped at {at:?}");
         checkpoints += 1;
     }
     assert!(!a.stopped());

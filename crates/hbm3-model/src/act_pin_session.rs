@@ -326,6 +326,7 @@ impl ActPinSession {
                 }
             }
             let mut physical_faults = vec![];
+            let mut physical_declarations = vec![];
             let mut writes = std::collections::BTreeMap::<
                 SimTime,
                 Vec<crate::write_strobe::ReceivedWriteBeat>,
@@ -388,6 +389,10 @@ impl ActPinSession {
                             }
                         }
                     };
+                    for (time, edge) in receiver.take_confirmed_edges() {
+                        self.core
+                            .confirm_physical_write_edge(pc as u8, time, edge)?;
+                    }
                     for beat in output.beats {
                         if beat.lane_reports.iter().any(|l| !l.faults.is_empty()) {
                             self.pin_observations.push(Observation {
@@ -544,6 +549,14 @@ impl ActPinSession {
                                 receiver.advance(at, &initial)?;
                                 self.write_receivers[pc] = Some(receiver);
                             }
+                            if let Some(receiver) = &mut self.write_receivers[pc] {
+                                physical_declarations.extend(
+                                    receiver
+                                        .take_declarations()
+                                        .into_iter()
+                                        .map(|d| (bank.pc, d)),
+                                );
+                            }
                         }
                         self.core.enqueue_sampled_column(id, command)?;
                     }
@@ -572,6 +585,9 @@ impl ActPinSession {
                 }
                 self.core.run_until(SimTime(confirmed))?;
                 self.confirmed_until = Some(SimTime(confirmed));
+                for (pc, declaration) in physical_declarations {
+                    self.core.declare_physical_write(pc, declaration)?;
+                }
                 if self.read_config.is_some() {
                     for observation in self.core.drain_observations() {
                         if observation.kind == "ReadBeatProduced"

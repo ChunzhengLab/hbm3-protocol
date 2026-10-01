@@ -48,6 +48,13 @@ pub struct ReceivedWriteBeat {
     pub input: WriteInput,
     pub lane_reports: Vec<SampleReport>,
 }
+/// Produced from the receiver's exact schedule, never recomputed by consumers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WriteEdgeDeclaration {
+    pub operation: String,
+    pub edges: Vec<(SimTime, Edge)>,
+    pub source: String,
+}
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeBatch {
     pub beats: Vec<ReceivedWriteBeat>,
@@ -67,6 +74,8 @@ pub struct WriteStrobeReceiver {
     contracts: std::collections::BTreeMap<String, (SimTime, SimTime)>,
     last_fault: Option<PhysicalWriteFault>,
     confirmed_before_fault: Vec<ReceivedWriteBeat>,
+    declarations: Vec<WriteEdgeDeclaration>,
+    confirmed_edges: Vec<(SimTime, Edge)>,
 }
 impl WriteStrobeReceiver {
     pub fn new(transfer: String, command_at: SimTime, config: WriteStrobeConfig) -> Result<Self> {
@@ -122,7 +131,7 @@ impl WriteStrobeReceiver {
                 source: config.source.clone(),
             },
         )?;
-        let expected = (0..16)
+        let expected: std::collections::BTreeMap<SimTime, Edge> = (0..16)
             .map(|i| {
                 (
                     SimTime(first + i * (config.ck.0 / 4)),
@@ -142,7 +151,14 @@ impl WriteStrobeReceiver {
                 )
             })
             .collect();
+        let declaration = WriteEdgeDeclaration {
+            operation: transfer.clone(),
+            edges: expected.iter().map(|(at, edge)| (*at, *edge)).collect(),
+            source: config.source.clone(),
+        };
         Ok(Self {
+            declarations: vec![declaration],
+            confirmed_edges: vec![],
             sampler,
             config,
             first_edge: SimTime(first),
@@ -187,6 +203,7 @@ impl WriteStrobeReceiver {
         {
             return Err("conflicting WRITE strobe polarity".into());
         }
+        self.declarations.extend(candidate.declarations);
         self.expected.extend(candidate.expected);
         self.data_slots.extend(candidate.data_slots);
         self.contracts.extend(candidate.contracts);
@@ -194,6 +211,12 @@ impl WriteStrobeReceiver {
         Ok(())
     }
 
+    pub(crate) fn take_declarations(&mut self) -> Vec<WriteEdgeDeclaration> {
+        std::mem::take(&mut self.declarations)
+    }
+    pub(crate) fn take_confirmed_edges(&mut self) -> Vec<(SimTime, Edge)> {
+        std::mem::take(&mut self.confirmed_edges)
+    }
     pub(crate) fn take_confirmed_before_fault(&mut self) -> Vec<ReceivedWriteBeat> {
         std::mem::take(&mut self.confirmed_before_fault)
     }
@@ -315,6 +338,7 @@ impl WriteStrobeReceiver {
                         ));
                     }
                     self.expected.remove(&expected);
+                    self.confirmed_edges.push((expected, edge));
                 }
             } else if batch.edge.is_some() {
                 return Err(self.physical_failure(

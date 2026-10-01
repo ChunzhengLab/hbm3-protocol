@@ -922,3 +922,93 @@ fn late_wdqs_discovery_keeps_physical_deadline_distinct_from_logical_audit() {
             .any(|d| matches!(d.consequence, DeviceConsequence::PhysicalWriteFailed { .. }))
     );
 }
+
+#[test]
+fn physical_edge_ledger_tracks_pending_confirmed_and_shared_train_edges() {
+    use hbm3_model::contracts::Status;
+    for seamless in [false, true] {
+        let mut s = session();
+        let mut saw_pending = false;
+        let mut saw_shared = false;
+        for (at, drives) in events_mode(false, false, seamless) {
+            s.advance(SimTime(at), &drives).unwrap();
+            let state = s.inspect_core();
+            for edge in &state.physical_edges {
+                assert!(
+                    edge.operations
+                        .iter()
+                        .all(|id| state.operations.iter().any(|p| &p.id == id))
+                );
+                match edge.status {
+                    Status::Planned => {
+                        saw_pending = true;
+                        assert!(edge.confirmed_at.is_none());
+                        assert!(edge.at.0 > at);
+                    }
+                    Status::Confirmed => {
+                        assert_eq!(edge.confirmed_at, Some(edge.at));
+                        assert!(edge.at.0 <= at);
+                    }
+                    _ => panic!("legal train has a non-success state"),
+                }
+                saw_shared |= edge.operations.len() > 1;
+            }
+        }
+        let state = s.inspect_core();
+        assert!(saw_pending);
+        assert_eq!(saw_shared, seamless);
+        // Independent PCs each own 16 edges. Adjacent BL8 members share
+        // eight pre/postamble edges; the physical train has only 24 edges.
+        assert_eq!(state.physical_edges.len(), if seamless { 24 } else { 32 });
+        assert!(
+            state
+                .physical_edges
+                .iter()
+                .all(|e| e.status == Status::Confirmed)
+        );
+        let bytes = s.snapshot_bytes("physical-edge-ledger").unwrap();
+        let restored = ActPinSession::from_snapshot_bytes(&bytes, "physical-edge-ledger").unwrap();
+        assert_eq!(state.physical_edges, restored.inspect_core().physical_edges);
+    }
+}
+
+#[test]
+fn physical_edge_failure_preserves_confirmed_edges_and_exposes_unfulfilled_tail() {
+    use hbm3_model::contracts::Status;
+    let mut s = session();
+    let mut input = events(false, false);
+    // PC0 final postamble edge is required at 19.75 ns.
+    input
+        .get_mut(&(19 * CK + 3 * CK / 4))
+        .unwrap()
+        .retain(|d| !d.pin.starts_with("WDQS0_"));
+    let mut failed = false;
+    for (at, drives) in input {
+        if s.advance(SimTime(at), &drives).is_err() {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed);
+    let edges = s.inspect_core().physical_edges;
+    assert_eq!(
+        edges
+            .iter()
+            .filter(|e| e.pc == 0 && e.status == Status::Confirmed)
+            .count(),
+        15
+    );
+    assert_eq!(
+        edges
+            .iter()
+            .filter(|e| e.pc == 0 && matches!(e.status, Status::Failed { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        edges
+            .iter()
+            .filter(|e| e.pc == 1)
+            .all(|e| !matches!(e.status, Status::Failed { .. }))
+    );
+}

@@ -81,7 +81,7 @@ mutations = [
     ("cross_sid_ccdr_binding_omitted", "timing_bindings.rs", "if c.raw().timings.contains_key(&Timing::CcdReadSid) {", "if false {"),
     ("timing_evaluator_returns_only_first_blocker", "timing.rs", "out.violations.push(violation);", "out.violations.push(violation);\n            break;"),
     ("disabled_command_features_silently_pass", "device.rs", "if enabled {", "if true {"),
-    ("unreceived_beats_project_as_confirmed", "contracts.rs", "Self::pending_input(plan, reference.fact) || fact.at <= now", "fact.at <= now"),
+    ("unreceived_beats_project_as_confirmed", "contracts.rs", "self.pending_input(plan, reference.fact) || fact.at <= now", "fact.at <= now"),
     ("state_uses_first_act_edge", "device.rs", "BankPredicate::Idle,\n                Self::add(issued.start, self.ck())?,", "BankPredicate::Idle,\n                issued.start,"),
     ("future_ap_effect_not_projected", "command_evaluation.rs", "if !forecast {\n            return Ok((state, false, true));", "if true {\n            return Ok((state, false, true));"),
     ("unrelated_queued_commands_block_all_work", "command_evaluation.rs", "if related {", "if true {"),

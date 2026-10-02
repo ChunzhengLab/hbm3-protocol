@@ -289,6 +289,7 @@ fn bypass_delays_one_bit_and_mbist_register_reports_vendor_unknown() {
 
 #[test]
 fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset() {
+    const UPDATE: u64 = 104 * CK + 7 * CK / 8;
     let mut s = Simulator::new(config().validate().unwrap());
     let events = instruction_events(6);
     for (i, event) in events[..events.len() - 1].iter().enumerate() {
@@ -338,9 +339,11 @@ fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset
         })
         .unwrap();
     }
+    // Strictly before beat 4's deadline at 105 CK: a same-time wrapper update
+    // would follow the missing-beat audit (SPEC section 6 same-time policy).
     issue(
         &mut s,
-        105 * CK,
+        UPDATE,
         "mbist",
         Command::TestPort {
             event: events.last().unwrap().clone(),
@@ -359,7 +362,7 @@ fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset
         );
         assert!(core.read_memory_evidence(address()).iter().all(
             |e| matches!(&e.unknown[0].cause, UnknownCause::Mbist { operation, at }
-                if operation == "mbist" && *at == SimTime(105 * CK))
+                if operation == "mbist" && *at == SimTime(UPDATE))
         ));
         let plan = &core.inspect().operations[0];
         assert!(plan.cancellation.is_some());

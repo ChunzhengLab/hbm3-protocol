@@ -40,6 +40,25 @@ pub enum BankState {
     Precharging { until: u64 },
     Refreshing { until: u64 },
 }
+/// Same-time event order (SPEC section 6): an asynchronous RESET_n or supply
+/// assertion precedes every device effect of its timestamp; completions
+/// (0), mission inputs (1), decode (2), obligation audits and outputs (3) and
+/// refresh/DERR audits (4) follow; wrapper-sourced operations come last, a
+/// WRST_n level change (asynchronous port reset, section 13.3.4) before the
+/// same-time WRCK operations.
+pub(crate) const PHASE_ASYNC_RESET: i8 = -1;
+pub(crate) const PHASE_WRAPPER_RESET: i8 = 5;
+pub(crate) const PHASE_WRAPPER: i8 = 6;
+fn wrapper_phase(event: &crate::ieee1500::PortEvent) -> i8 {
+    if matches!(
+        event,
+        crate::ieee1500::PortEvent::Reset | crate::ieee1500::PortEvent::ReleaseReset
+    ) {
+        PHASE_WRAPPER_RESET
+    } else {
+        PHASE_WRAPPER
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Activate {
@@ -1608,9 +1627,32 @@ impl Simulator {
             self.validate_command_address(&input.command, &catalog)?;
         }
         batch.commands.sort_by(|a, b| a.id.cmp(&b.id));
+        // SPEC section 6 same-time policy, identical for normalized and
+        // sampled inputs: an asynchronous reset or supply assertion precedes
+        // every same-time device effect; a wrapper event follows them all.
+        let phase = match batch.commands.as_slice() {
+            [
+                CommandInput {
+                    command:
+                        Command::Initialize {
+                            action:
+                                crate::lifecycle::InitAction::PowerStable { .. }
+                                | crate::lifecycle::InitAction::FunctionalReset { .. },
+                        },
+                    ..
+                },
+            ] => PHASE_ASYNC_RESET,
+            [
+                CommandInput {
+                    command: Command::TestPort { event },
+                    ..
+                },
+            ] => wrapper_phase(event),
+            _ => 1,
+        };
         self.schedule_with_inputs(
             batch.at.0,
-            1,
+            phase,
             if pins {
                 Event::PinBatch(batch.clone())
             } else {
@@ -1878,8 +1920,10 @@ impl Simulator {
         self.ids.insert(id);
         Ok(())
     }
-    /// Confirmed WSP sampling, independent of R/C command slots. Region 3
-    /// follows mission input and decode in this deterministic digital model.
+    /// Confirmed WSP sampling, independent of R/C command slots. SPEC section 6
+    /// same-time policy: WSP-sourced operations follow every same-time mission
+    /// effect (inputs, decode, milestones, outputs and audits), never ties with
+    /// them by queue sequence.
     pub(crate) fn enqueue_sampled_port(
         &mut self,
         at: SimTime,
@@ -1898,7 +1942,11 @@ impl Simulator {
             command: Command::TestPort { event },
         };
         self.validate_command_feature(&input.command)?;
-        self.schedule(at.0, 3, Event::SampledPort { at, input })?;
+        let phase = match &input.command {
+            Command::TestPort { event } => wrapper_phase(event),
+            _ => PHASE_WRAPPER,
+        };
+        self.schedule(at.0, phase, Event::SampledPort { at, input })?;
         self.ids.insert(id);
         Ok(())
     }
@@ -1922,7 +1970,7 @@ impl Simulator {
         };
         self.schedule(
             at.0,
-            if asynchronous { -1 } else { 1 },
+            if asynchronous { PHASE_ASYNC_RESET } else { 1 },
             Event::SampledInitialization { at, input },
         )?;
         self.ids.insert(id);
@@ -2060,6 +2108,42 @@ impl Simulator {
             // Failed candidates roll back their own proposed effects. Input
             // evidence for already accepted operations has a separate commit
             // boundary, so an unrelated new command cannot erase a valid beat.
+            // Evidence for work the device already cancelled (reset or a
+            // destructive wrapper access) is ignored, as the pin receivers
+            // ignore the rest of an old train (SPEC section 6 same-time
+            // policy; section 4.3 lets inputs be undefined during reset).
+            if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_mut_slice() {
+                let cancelled = |id: &str| {
+                    self.contracts
+                        .get(id)
+                        .is_ok_and(|plan| plan.cancellation.is_some())
+                };
+                let mut ignored = vec![];
+                batch.writes.retain(|w| {
+                    let keep = !cancelled(&w.transfer);
+                    if !keep {
+                        ignored.push((w.transfer.clone(), w.index));
+                    }
+                    keep
+                });
+                batch.parities.retain(|p| {
+                    let keep = !cancelled(&p.transfer);
+                    if !keep {
+                        ignored.push((p.transfer.clone(), p.index.saturating_add(8)));
+                    }
+                    keep
+                });
+                for (transfer, index) in ignored {
+                    self.now = time;
+                    self.observe(
+                        "InputIgnoredAfterCancellation",
+                        &transfer,
+                        "evidence for a cancelled operation; no obligation remains".into(),
+                        None,
+                        Some(index),
+                    );
+                }
+            }
             let causes = events.iter().flat_map(Event::causes).collect();
             let input_result = match events.as_slice() {
                 [Event::Batch(batch) | Event::PinBatch(batch)] => self.contracts.receive_batch(

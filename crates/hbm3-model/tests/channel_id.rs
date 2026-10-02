@@ -256,6 +256,7 @@ fn channel_id_reversal_unavailable_selection_and_indeterminate_update_are_safe()
 }
 #[test]
 fn channel_id_cancels_pending_write_preserves_receipt_history_and_marks_data_unknown() {
+    const UPDATE: u64 = 104 * CK + 7 * CK / 8;
     let mut s = Simulator::new(config().validate().unwrap());
     let mut at = 0;
     // Delay instruction update until a WRITE is partly received.
@@ -302,9 +303,11 @@ fn channel_id_cancels_pending_write_preserves_receipt_history_and_marks_data_unk
         })
         .unwrap();
     }
+    // Strictly before beat 4's deadline at 105 CK: a same-time wrapper update
+    // would follow the missing-beat audit (SPEC section 6 same-time policy).
     issue(
         &mut s,
-        105 * CK,
+        UPDATE,
         "channel-id",
         Command::TestPort {
             event: PortEvent::Falling {
@@ -323,7 +326,7 @@ fn channel_id_cancels_pending_write_preserves_receipt_history_and_marks_data_unk
         column: 3,
     };
     assert!(s.read_memory(address).iter().all(|b| b.known_mask == 0));
-    assert!(s.read_memory_evidence(address).iter().all(|e|matches!(&e.unknown[0].cause,UnknownCause::Ieee1500 {instruction,operation,at} if instruction=="CHANNEL_ID" && operation=="channel-id" && *at==SimTime(105*CK))));
+    assert!(s.read_memory_evidence(address).iter().all(|e|matches!(&e.unknown[0].cause,UnknownCause::Ieee1500 {instruction,operation,at} if instruction=="CHANNEL_ID" && operation=="channel-id" && *at==SimTime(UPDATE))));
     let inspection = s.inspect();
     let plan = &inspection.operations[0];
     assert!(plan.cancellation.is_some());

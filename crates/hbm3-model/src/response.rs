@@ -164,9 +164,13 @@ pub(crate) struct Failure {
     pub confirmed_data: Option<Box<(crate::memory::Beat, crate::data_trust::DataEvidence)>>,
     pub timing: Vec<crate::timing::Violation>,
     pub decision: Option<Box<crate::decision::CommandDecision>>,
-    /// Structured evidence of a rejection that has no command decision, such
-    /// as a same-time peer conflict: its rules, resolvable facts, and facts
-    /// proposed by peers that were never committed.
+    pub conflict: Option<Box<ConflictEvidence>>,
+}
+/// Structured evidence of a rejection that has no command decision, such as a
+/// same-time peer conflict: its rules, resolvable facts, and facts proposed by
+/// peers that were never committed.
+#[derive(Debug)]
+pub(crate) struct ConflictEvidence {
     pub rules: Vec<RuleRef>,
     pub facts: Vec<FactRef>,
     pub proposed: Vec<FactRef>,
@@ -180,9 +184,11 @@ impl Failure {
         proposed: Vec<FactRef>,
     ) -> Self {
         Self {
-            rules,
-            facts,
-            proposed,
+            conflict: Some(Box::new(ConflictEvidence {
+                rules,
+                facts,
+                proposed,
+            })),
             ..Self::candidate(message)
         }
     }
@@ -195,9 +201,7 @@ impl Failure {
             message: decision.message(),
             timing: decision.timing.violations.clone(),
             decision: Some(Box::new(decision)),
-            rules: vec![],
-            facts: vec![],
-            proposed: vec![],
+            conflict: None,
         }
     }
 
@@ -210,9 +214,7 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
-            rules: vec![],
-            facts: vec![],
-            proposed: vec![],
+            conflict: None,
         }
     }
     pub fn input(message: impl Into<String>) -> Self {
@@ -224,9 +226,7 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
-            rules: vec![],
-            facts: vec![],
-            proposed: vec![],
+            conflict: None,
         }
     }
     pub fn missing_input(message: impl Into<String>) -> Self {
@@ -238,9 +238,7 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
-            rules: vec![],
-            facts: vec![],
-            proposed: vec![],
+            conflict: None,
         }
     }
     pub fn invalid_write(message: impl Into<String>, fault: crate::data_trust::WriteFault) -> Self {
@@ -275,9 +273,7 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
-            rules: vec![],
-            facts: vec![],
-            proposed: vec![],
+            conflict: None,
         }
     }
     pub fn refresh(violations: Vec<crate::refresh::AccountingViolation>) -> Self {
@@ -318,9 +314,7 @@ impl Failure {
                 .join("; "),
             timing: violations,
             decision: None,
-            rules: vec![],
-            facts: vec![],
-            proposed: vec![],
+            conflict: None,
         }
     }
 }

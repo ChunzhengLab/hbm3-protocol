@@ -410,10 +410,10 @@ fn reference(s: &Scenario) -> Verdict {
                 break;
             }
             // Same-time peers are judged against the same prior state.
-            if let Ok((bound, _)) = tracker.rule(c) {
-                if c.at >= bound {
-                    continue;
-                }
+            if let Ok((bound, _)) = tracker.rule(c)
+                && c.at >= bound
+            {
+                continue;
             }
             names.push(c.name);
             continue;
@@ -574,13 +574,15 @@ struct Run {
     restore: bool,
     lazy: bool,
 }
+/// (pc, bank, row, column) of a written burst.
+type MemoryKey = (u8, u8, u32, u8);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Outcome {
     failure: Option<(u64, String, Vec<u32>)>,
     committed: Vec<(u64, u32)>,
     reads: Vec<(u32, u8, u32, u32)>,
     banks: Vec<((u8, u8), BankState)>,
-    memory: Vec<((u8, u8, u32, u8), Vec<(u32, u32)>)>,
+    memory: Vec<(MemoryKey, Vec<(u32, u32)>)>,
     /// A8: every diagnostic is complete with resolvable fact causes or names a
     /// typed limit, and every rejection here is complete.
     explained: bool,
@@ -928,7 +930,7 @@ fn check(s: &Scenario, seed: u64) -> Result<(), String> {
     // Also cut at decode times, where same-time groups meet.
     cuts.extend(
         s.iter()
-            .filter(|c| (u64::from(c.name) * 0x9E37_79B9 ^ seed) % 4 == 0)
+            .filter(|c| ((u64::from(c.name) * 0x9E37_79B9) ^ seed).is_multiple_of(4))
             .map(|c| c.at * CK + CK / 2),
     );
     let (partitioned, partitioned_bytes) = execute(

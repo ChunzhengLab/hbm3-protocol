@@ -1484,22 +1484,26 @@ impl Simulator {
                     && v.facts.iter().all(&resolves)
             })
         });
-        for rule in &failure.rules {
-            if !rules.contains(rule) {
-                rules.push(rule.clone());
+        let structured_complete = failure.conflict.as_deref().is_some_and(|conflict| {
+            !conflict.rules.is_empty()
+                && conflict.rules.iter().all(|r| !r.source.is_empty())
+                && !conflict.facts.is_empty()
+                && conflict.facts.iter().all(&resolves)
+        });
+        if let Some(conflict) = failure.conflict.as_deref() {
+            for rule in &conflict.rules {
+                if !rules.contains(rule) {
+                    rules.push(rule.clone());
+                }
             }
-        }
-        for reference in &failure.facts {
-            let cause = Cause::Fact(reference.clone());
-            if !causes.contains(&cause) {
-                causes.push(cause);
+            for reference in &conflict.facts {
+                let cause = Cause::Fact(reference.clone());
+                if !causes.contains(&cause) {
+                    causes.push(cause);
+                }
             }
+            causes.extend(conflict.proposed.iter().cloned().map(Cause::ProposedFact));
         }
-        causes.extend(failure.proposed.iter().cloned().map(Cause::ProposedFact));
-        let structured_complete = !failure.rules.is_empty()
-            && failure.rules.iter().all(|r| !r.source.is_empty())
-            && !failure.facts.is_empty()
-            && failure.facts.iter().all(&resolves);
         evidence_complete |= timing_complete || decision_complete || structured_complete;
         let evidence_limit = (!evidence_complete).then_some(match failure.kind {
             FailureKind::Internal => EvidenceLimit::Internal,

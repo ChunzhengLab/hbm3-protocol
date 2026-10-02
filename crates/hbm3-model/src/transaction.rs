@@ -157,7 +157,8 @@ mod tests {
         });
         let conflict = check_peers(&[a, b]).unwrap_err();
         assert!(conflict.message.contains("state prerequisite conflict"));
-        assert_eq!(conflict.facts, vec![receipt("a"), receipt("b")]);
-        assert_eq!(conflict.rules.len(), 2);
+        let evidence = conflict.conflict.unwrap();
+        assert_eq!(evidence.facts, vec![receipt("a"), receipt("b")]);
+        assert_eq!(evidence.rules.len(), 2);
     }
 }

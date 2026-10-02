@@ -1333,10 +1333,10 @@ fn reset_before_a_deleted_wdqs_edge_leaves_no_ghost_fault() {
                     }
                     other => panic!("pc{pc} edge {edge}: {other:?} at {}", e.at.0),
                 }
-                if let Some(old) = before.iter().find(|b| b.pc == e.pc && b.at == e.at) {
-                    if old.status == Status::Confirmed {
-                        assert_eq!(e.status, Status::Confirmed);
-                    }
+                if let Some(old) = before.iter().find(|b| b.pc == e.pc && b.at == e.at)
+                    && old.status == Status::Confirmed
+                {
+                    assert_eq!(e.status, Status::Confirmed);
                 }
             }
             assert!(state.diagnostics.iter().all(|d| !matches!(

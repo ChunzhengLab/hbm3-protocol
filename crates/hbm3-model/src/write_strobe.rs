@@ -19,8 +19,20 @@ pub enum StrobeFaultKind {
     ExtraEdge,
     InvalidDifferential,
 }
+/// Which data direction owed the WDQS train. READ trains are controller input
+/// obligations too: the device derives RDQS and read data from them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum StrobeDirection {
+    #[default]
+    Write,
+    Read,
+}
+/// A typed physical WDQS fault for either direction. `wl_cycles` carries the
+/// bound latency of the owning train: WL for WRITE, RL for READ.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhysicalWriteFault {
+    #[serde(default)]
+    pub direction: StrobeDirection,
     pub kind: StrobeFaultKind,
     pub operations: Vec<String>,
     pub expected_at: Option<SimTime>,
@@ -34,6 +46,19 @@ pub struct PhysicalWriteFault {
 }
 impl PhysicalWriteFault {
     pub(crate) fn message(&self) -> String {
+        if self.direction == StrobeDirection::Read {
+            return match self.kind {
+                StrobeFaultKind::MissingEdge => format!(
+                    "missing READ WDQS edge at {} fs",
+                    self.expected_at.unwrap_or(self.detected_at).0
+                ),
+                StrobeFaultKind::UnexpectedPhase => "unexpected READ WDQS phase/polarity".into(),
+                StrobeFaultKind::ExtraEdge => "extra READ WDQS edge after train".into(),
+                StrobeFaultKind::InvalidDifferential => {
+                    "invalid READ WDQS differential state".into()
+                }
+            };
+        }
         match self.kind {
             StrobeFaultKind::MissingEdge => format!(
                 "missing WDQS edge at {} fs",
@@ -380,6 +405,7 @@ impl WriteStrobeReceiver {
                 .collect();
         }
         self.last_fault = Some(PhysicalWriteFault {
+            direction: StrobeDirection::Write,
             kind,
             operations,
             expected_at: expected.map(|(t, _)| t),

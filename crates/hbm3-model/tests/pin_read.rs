@@ -25,6 +25,14 @@ fn run_options(
     contention: bool,
     auto: bool,
 ) -> (ActPinSession, Option<(u64, String)>) {
+    run_columns(with_wdqs, contention, auto, &[])
+}
+fn run_columns(
+    with_wdqs: bool,
+    contention: bool,
+    auto: bool,
+    columns: &[(u64, [bool; 8])],
+) -> (ActPinSession, Option<(u64, String)>) {
     let mut c: Config = serde_json::from_str(if auto {
         include_str!("../../../profiles/synthetic-ap.json")
     } else {
@@ -81,7 +89,10 @@ fn run_options(
         let c = match half {
             24 => [true, false, true, auto, true, false, false, true],
             25 => [false, false, true, true, true, true, true, true],
-            _ => [true; 8],
+            _ => columns
+                .iter()
+                .find(|(h, _)| *h == half)
+                .map_or([true; 8], |(_, bits)| *bits),
         };
         let drives = events.entry(at - 20_000).or_default();
         drives.extend(
@@ -217,4 +228,67 @@ fn read_ap_keeps_read_output_and_allows_refresh_after_ras_and_rp() {
     assert!(observations.iter().any(|o| o.kind == "AutoPrechargeStarted"
         && o.at == SimTime(22 * CK)
         && o.detail.contains("until_fs=32000000")));
+}
+
+// §6.3.3.2: READ WDQS edges are controller input obligations in the common
+// ledger. A missing edge is a typed common fault that stops execution, fails
+// the READ's undelivered outputs and never rewrites the stored array.
+#[test]
+fn missing_read_wdqs_is_a_typed_common_fault_without_touching_the_array() {
+    let (s, error) = run(false);
+    assert!(error.unwrap().1.contains("missing READ WDQS"));
+    let core = s.inspect_core();
+    let failed: Vec<_> = core
+        .physical_edges
+        .iter()
+        .filter(|e| e.pc == 1 && matches!(e.status, hbm3_model::contracts::Status::Failed { .. }))
+        .collect();
+    assert_eq!(failed.len(), 20);
+    assert!(failed[0].at == SimTime(16 * CK));
+    let diagnostic = core
+        .diagnostics
+        .iter()
+        .rev()
+        .find(|d| {
+            d.causes.iter().any(|c| {
+                matches!(c, hbm3_model::response::Cause::PhysicalWrite(f)
+                    if f.direction == hbm3_model::write_strobe::StrobeDirection::Read
+                        && f.kind == hbm3_model::write_strobe::StrobeFaultKind::MissingEdge
+                        && f.expected_at == Some(SimTime(16 * CK)))
+            })
+        })
+        .expect("typed READ WDQS fault in the common response");
+    assert!(diagnostic.rules.iter().any(|r| r.rule == "READ.WDQS"));
+    // The READ's own output obligations fail; no stored data is invalidated.
+    match &diagnostic.consequence {
+        hbm3_model::response::DeviceConsequence::PhysicalWriteFailed {
+            failed_obligations,
+            invalidated_data,
+            ..
+        } => {
+            assert!(!failed_obligations.is_empty());
+            assert!(invalidated_data.is_empty());
+        }
+        other => panic!("unexpected consequence {other:?}"),
+    }
+}
+// A WRITE on the same PC may not start while the READ still owes WDQS edges or
+// drives its outputs; the decision reads the common READ activity fact.
+#[test]
+fn write_during_read_activity_is_rejected_from_common_facts() {
+    let (_, error) = run_columns(
+        true,
+        false,
+        false,
+        &[
+            (40, [true, false, false, false, true, false, false, true]),
+            (41, [false, false, true, true, true, true, true, true]),
+        ],
+    );
+    let (at, error) = error.unwrap();
+    assert!(
+        error.contains("WRITE overlaps READ strobe train"),
+        "{error}"
+    );
+    assert!(at < 21 * CK);
 }

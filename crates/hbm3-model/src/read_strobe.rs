@@ -37,6 +37,28 @@ pub struct ReadStrobeBatch {
     pub events: Vec<ReadOutputEvent>,
     pub completed: bool,
 }
+/// A READ train's controller WDQS obligations and the device output window
+/// that depends on them, declared to the common ledger at decode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadEdgeDeclaration {
+    pub pc: u8,
+    pub operation: String,
+    pub edges: Vec<(SimTime, Edge)>,
+    pub outputs_until: SimTime,
+    pub ck: SimDuration,
+    pub rl: u64,
+    pub dqss_fs: i64,
+    pub source: String,
+}
+/// Managed sampling result: outputs triggered by observed edges plus the raw
+/// edge evidence the common ledger adjudicates.
+#[derive(Debug, Clone)]
+pub struct ManagedReadBatch {
+    pub events: Vec<ReadOutputEvent>,
+    pub completed: bool,
+    pub edge: Option<Edge>,
+    pub invalid: bool,
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Span {
     odd: SimTime,
@@ -65,6 +87,7 @@ pub struct ReadStrobeReceiver {
     frontier: Option<SimTime>,
     completed: bool,
     stopped: bool,
+    declarations: Vec<ReadEdgeDeclaration>,
 }
 impl ReadStrobeReceiver {
     pub fn new(command_at: SimTime, config: ReadStrobeConfig) -> Result<Self> {
@@ -190,6 +213,25 @@ impl ReadStrobeReceiver {
                 }
             }
         }
+        let declarations = transfer
+            .clone()
+            .map(|operation| ReadEdgeDeclaration {
+                pc: 0,
+                operation,
+                edges: expected.iter().map(|(at, edge)| (*at, *edge)).collect(),
+                outputs_until: triggers
+                    .values()
+                    .flatten()
+                    .map(|p| p.event.at)
+                    .max()
+                    .unwrap_or(SimTime(first)),
+                ck: config.ck,
+                rl: config.rl,
+                dqss_fs: config.dqss_fs,
+                source: "READ WDQS train and nominal RDQS/data output window".into(),
+            })
+            .into_iter()
+            .collect();
         Ok(Self {
             bus: PinBus::new([
                 ("WDQS_t".into(), Direction::Input),
@@ -213,7 +255,16 @@ impl ReadStrobeReceiver {
             frontier: None,
             completed: false,
             stopped: false,
+            declarations,
         })
+    }
+    /// Declarations not yet handed to the common ledger, scoped to `pc`.
+    pub fn take_declarations(&mut self, pc: u8) -> Vec<ReadEdgeDeclaration> {
+        let mut out = std::mem::take(&mut self.declarations);
+        for declaration in &mut out {
+            declaration.pc = pc;
+        }
+        out
     }
     pub fn append(&mut self, transfer: String, command_at: SimTime) -> Result<()> {
         if self.stopped || self.completed || self.ids.contains(&transfer) {
@@ -252,6 +303,7 @@ impl ReadStrobeReceiver {
             return Err("overlapping READ parity windows".into());
         }
         let index = self.spans.len();
+        self.declarations.extend(candidate.declarations);
         self.expected.extend(candidate.expected);
         self.data.extend(candidate.data);
         self.parity_data.extend(candidate.parity_data);
@@ -276,6 +328,94 @@ impl ReadStrobeReceiver {
             .chain(self.outputs.first_key_value().map(|((at, _), _)| *at))
             .min()
     }
+    fn trigger(&mut self, at: SimTime) {
+        for plan in self.triggers.remove(&at).unwrap_or_default() {
+            let priority = match plan.event.output {
+                ReadOutput::Rdqs(_) => 0,
+                ReadOutput::PreconditionOdd => 1,
+                ReadOutput::PreconditionEven => 2,
+                ReadOutput::Data(_) => 3,
+                ReadOutput::Release => 4,
+                ReadOutput::ParityPrecondition => 5,
+                ReadOutput::Parity(_) => 6,
+                ReadOutput::ParityRelease => 7,
+            };
+            self.outputs
+                .entry((plan.event.at, priority))
+                .or_insert(plan);
+        }
+    }
+    fn drain_outputs(&mut self, at: SimTime) -> Vec<ReadOutputEvent> {
+        let mut events = Vec::new();
+        while self
+            .outputs
+            .first_key_value()
+            .is_some_and(|((t, _), _)| *t <= at)
+        {
+            let (_, plan) = self.outputs.pop_first().unwrap();
+            let t = plan.event.at;
+            let span = &self.spans[plan.burst];
+            let suppressed = match plan.event.output {
+                ReadOutput::PreconditionOdd | ReadOutput::PreconditionEven => {
+                    self.spans.iter().enumerate().any(|(i, s)| {
+                        i != plan.burst && s.odd < span.odd && s.odd <= t && t < s.release
+                    })
+                }
+                ReadOutput::Release => self
+                    .spans
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| i != plan.burst && s.odd <= t && t < s.release),
+                ReadOutput::ParityPrecondition => self.spans.iter().enumerate().any(|(i, s)| {
+                    i != plan.burst
+                        && s.parity.is_some_and(|(begin, end)| {
+                            begin < span.parity.unwrap().0 && begin <= t && t < end
+                        })
+                }),
+                ReadOutput::ParityRelease => self.spans.iter().enumerate().any(|(i, s)| {
+                    i != plan.burst && s.parity.is_some_and(|(begin, end)| begin <= t && t < end)
+                }),
+                _ => false,
+            };
+            if !suppressed {
+                events.push(plan.event);
+            }
+        }
+        events
+    }
+    /// Sample WDQS without judging the train: the common ledger owns missing,
+    /// phase, extra and invalid-edge decisions. Only an observed edge at an
+    /// owed time with the owed polarity triggers dependent device outputs.
+    pub(crate) fn sample_managed(
+        &mut self,
+        at: SimTime,
+        drives: &[PinDrive],
+    ) -> Result<ManagedReadBatch> {
+        if self.stopped {
+            return Err("READ strobe receiver stopped".into());
+        }
+        let snapshot = self.bus.resolve(at, drives)?;
+        self.frontier = Some(at);
+        let clock = self
+            .receiver
+            .sample(&snapshot["WDQS_t"], &snapshot["WDQS_c"]);
+        if let Some(edge) = clock.edge.filter(|_| !clock.invalid)
+            && self.expected.get(&at) == Some(&edge)
+        {
+            self.expected.remove(&at);
+            self.trigger(at);
+        }
+        let events = self.drain_outputs(at);
+        let finished = self.expected.is_empty() && self.outputs.is_empty();
+        let completed = finished && !self.completed;
+        self.completed |= finished;
+        Ok(ManagedReadBatch {
+            events,
+            completed,
+            edge: clock.edge,
+            invalid: clock.invalid,
+        })
+    }
     pub fn advance(&mut self, at: SimTime, drives: &[PinDrive]) -> Result<ReadStrobeBatch> {
         if self.stopped {
             return Err("READ strobe receiver stopped".into());
@@ -298,63 +438,12 @@ impl ReadStrobeReceiver {
                         return Err("unexpected READ WDQS phase/polarity".into());
                     }
                     self.expected.remove(&expected);
-                    for plan in self.triggers.remove(&at).unwrap_or_default() {
-                        let priority = match plan.event.output {
-                            ReadOutput::Rdqs(_) => 0,
-                            ReadOutput::PreconditionOdd => 1,
-                            ReadOutput::PreconditionEven => 2,
-                            ReadOutput::Data(_) => 3,
-                            ReadOutput::Release => 4,
-                            ReadOutput::ParityPrecondition => 5,
-                            ReadOutput::Parity(_) => 6,
-                            ReadOutput::ParityRelease => 7,
-                        };
-                        self.outputs
-                            .entry((plan.event.at, priority))
-                            .or_insert(plan);
-                    }
+                    self.trigger(at);
                 }
             } else if clock.edge.is_some() {
                 return Err("extra READ WDQS edge after train".into());
             }
-            let mut events = Vec::new();
-            while self
-                .outputs
-                .first_key_value()
-                .is_some_and(|((t, _), _)| *t <= at)
-            {
-                let (_, plan) = self.outputs.pop_first().unwrap();
-                let t = plan.event.at;
-                let span = &self.spans[plan.burst];
-                let suppressed = match plan.event.output {
-                    ReadOutput::PreconditionOdd | ReadOutput::PreconditionEven => {
-                        self.spans.iter().enumerate().any(|(i, s)| {
-                            i != plan.burst && s.odd < span.odd && s.odd <= t && t < s.release
-                        })
-                    }
-                    ReadOutput::Release => self
-                        .spans
-                        .iter()
-                        .enumerate()
-                        .any(|(i, s)| i != plan.burst && s.odd <= t && t < s.release),
-                    ReadOutput::ParityPrecondition => {
-                        self.spans.iter().enumerate().any(|(i, s)| {
-                            i != plan.burst
-                                && s.parity.is_some_and(|(begin, end)| {
-                                    begin < span.parity.unwrap().0 && begin <= t && t < end
-                                })
-                        })
-                    }
-                    ReadOutput::ParityRelease => self.spans.iter().enumerate().any(|(i, s)| {
-                        i != plan.burst
-                            && s.parity.is_some_and(|(begin, end)| begin <= t && t < end)
-                    }),
-                    _ => false,
-                };
-                if !suppressed {
-                    events.push(plan.event);
-                }
-            }
+            let events = self.drain_outputs(at);
             let finished = self.expected.is_empty() && self.outputs.is_empty();
             let completed = finished && !self.completed;
             self.completed |= finished;

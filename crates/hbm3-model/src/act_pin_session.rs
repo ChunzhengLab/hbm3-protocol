@@ -42,7 +42,6 @@ pub struct ActPinSession {
     buffered_inputs: std::collections::BTreeMap<SimTime, BufferedPinInput>,
     mission_until: Option<SimTime>,
     mission_invalidated: Option<SimTime>,
-    pending_wsp_read_faults: Vec<(SimTime, String)>,
     pending_wsp_faults: Vec<crate::write_strobe::PhysicalWriteFault>,
     hold: SimDuration,
     next_id: u64,
@@ -69,10 +68,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE07\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE08\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE07\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE08\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -294,7 +293,6 @@ impl ActPinSession {
             buffered_inputs: Default::default(),
             mission_until: None,
             mission_invalidated: None,
-            pending_wsp_read_faults: vec![],
             pending_wsp_faults: vec![],
             power: None,
             output_wake: None,
@@ -656,18 +654,6 @@ impl ActPinSession {
             }
         }
         self.pending_wsp_faults = pending;
-        let mut pending = vec![];
-        for (time, error) in std::mem::take(&mut self.pending_wsp_read_faults) {
-            if at < time.checked_add(self.hold)? {
-                pending.push((time, error));
-                continue;
-            }
-            if self.mission_invalidated.is_some_and(|reset| reset < time) {
-                continue;
-            }
-            message.get_or_insert(error);
-        }
-        self.pending_wsp_read_faults = pending;
         message.map_or(Ok(()), Err)
     }
     pub fn alignment(&self) -> Option<&crate::wdqs_alignment::AlignmentView> {
@@ -766,11 +752,6 @@ impl ActPinSession {
                 self.pending_wsp_faults
                     .iter()
                     .filter_map(|f| f.detected_at.checked_add(self.hold).ok()),
-            )
-            .chain(
-                self.pending_wsp_read_faults
-                    .iter()
-                    .filter_map(|(at, _)| at.checked_add(self.hold).ok()),
             )
             .chain(
                 self.duty
@@ -1114,6 +1095,7 @@ impl ActPinSession {
             }
             let mut physical_faults = vec![];
             let mut physical_declarations = vec![];
+            let mut physical_read_declarations = vec![];
             let mut writes = std::collections::BTreeMap::<
                 SimTime,
                 Vec<crate::write_strobe::ReceivedWriteBeat>,
@@ -1129,15 +1111,20 @@ impl ActPinSession {
                         .filter(|d| d.pin.starts_with("WDQS_"))
                         .cloned()
                         .collect();
-                    let output = match receiver.advance(at, &wdqs) {
-                        Ok(output) => output,
-                        Err(error) if self.wsp.is_some() => {
-                            self.pending_wsp_read_faults.push((at, error));
-                            self.read_receivers[pc] = None;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
+                    let mut output = receiver.sample_managed(at, &wdqs)?;
+                    if let Some(fault) = self.core.assess_physical_write_edge(
+                        pc as u8,
+                        at,
+                        output.edge,
+                        output.invalid,
+                    )? {
+                        let message = fault.message();
+                        physical_faults.push((fault, message, pc));
+                        output.completed = false;
+                        output.events.clear();
+                    } else if let Some(edge) = output.edge {
+                        self.core.confirm_physical_write_edge(pc as u8, at, edge)?;
+                    }
                     for event in output.events {
                         let output_id = event.transfer.as_ref().unwrap_or(id);
                         use crate::{read_pins::ReadPinAction, read_strobe::ReadOutput};
@@ -1420,9 +1407,10 @@ impl ActPinSession {
                             command.command,
                             crate::device::Command::ModeRegisterSet { .. }
                         ) {
-                            if self.read_receivers.iter().any(Option::is_some)
-                                || (0..2).any(|pc| self.core.physical_write_pending(pc))
-                            {
+                            if (0..2).any(|pc| {
+                                self.core.physical_read_pending(pc, at)
+                                    || self.core.physical_write_pending(pc)
+                            }) {
                                 return Err(
                                     "MRS requires completed strobe trains on both PCs".into()
                                 );
@@ -1529,8 +1517,12 @@ impl ActPinSession {
                                         });
                                     }
                                 }
-                                receiver.advance(at, &initial)?;
+                                receiver.sample_managed(at, &initial)?;
                                 self.read_receivers[pc] = Some((id.clone(), receiver));
+                            }
+                            if let Some((_, receiver)) = &mut self.read_receivers[pc] {
+                                physical_read_declarations
+                                    .extend(receiver.take_declarations(pc as u8));
                             }
                             self.read_pc.insert(id.clone(), pc);
                         }
@@ -1552,7 +1544,7 @@ impl ActPinSession {
                                     .actions[pc]
                                     .push(crate::read_pins::ReadPinAction::ResetHistory);
                             }
-                            if self.read_receivers[pc].is_some() {
+                            if self.core.physical_read_pending(pc as u8, at) {
                                 return Err("WRITE overlaps READ strobe train".into());
                             }
                             if let Some(receiver) = &mut self.write_receivers[pc] {
@@ -1651,7 +1643,14 @@ impl ActPinSession {
 
             if self.wsp.is_some() && !physical_faults.is_empty() {
                 for (fault, _, pc) in physical_faults.drain(..) {
-                    self.write_receivers[pc] = None;
+                    match fault.direction {
+                        crate::write_strobe::StrobeDirection::Write => {
+                            self.write_receivers[pc] = None
+                        }
+                        crate::write_strobe::StrobeDirection::Read => {
+                            self.read_receivers[pc] = None
+                        }
+                    }
                     self.pending_wsp_faults.push(fault);
                 }
                 // Revisit after preceding input windows close, before deciding
@@ -1667,7 +1666,6 @@ impl ActPinSession {
                     .pending_wsp_faults
                     .iter()
                     .map(crate::contracts::Ledger::physical_fault_boundary)
-                    .chain(self.pending_wsp_read_faults.iter().map(|(at, _)| *at))
                 {
                     if confirmed >= boundary.0 {
                         confirmed = confirmed.min(boundary.0.saturating_sub(1));
@@ -1906,6 +1904,9 @@ impl ActPinSession {
                 if self.mission_invalidated.is_none() {
                     for (pc, declaration) in physical_declarations {
                         self.core.declare_physical_write(pc, declaration)?;
+                    }
+                    for declaration in physical_read_declarations {
+                        self.core.declare_physical_read(declaration)?;
                     }
                 }
                 let output_frontier = self

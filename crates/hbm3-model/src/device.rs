@@ -595,10 +595,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-06\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-07\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-06\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-07\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -954,6 +954,16 @@ impl Simulator {
     pub(crate) fn physical_write_pending(&self, pc: u8) -> bool {
         self.contracts.physical_write_pending(pc)
     }
+    /// Whether a READ on a PC still owes WDQS edges or drives device outputs.
+    pub(crate) fn physical_read_pending(&self, pc: u8, at: SimTime) -> bool {
+        self.contracts.physical_read_pending(pc, at)
+    }
+    pub(crate) fn declare_physical_read(
+        &mut self,
+        declaration: crate::read_strobe::ReadEdgeDeclaration,
+    ) -> Result<()> {
+        self.contracts.declare_physical_read_edges(declaration)
+    }
     /// Adjudicate a physical WRITE fault against common facts. Returns false
     /// when the fault is superseded by an earlier cancellation and therefore
     /// has no effect; otherwise the fault is applied and execution stops.
@@ -982,12 +992,18 @@ impl Simulator {
         let mut causes = vec![Cause::PhysicalWrite(fault.clone())];
         let mut invalidated_data = vec![];
         let mut failed_obligations = vec![];
+        let read = fault.direction == crate::write_strobe::StrobeDirection::Read;
         for id in &fault.operations {
             let plan = self.contracts.get(id)?.clone();
             causes.push(Cause::Command {
                 operation: id.clone(),
                 start: plan.start,
             });
+            // A READ fault never rewrites stored data: the array is intact and
+            // only the device outputs that depend on the missing input fail.
+            if read {
+                continue;
+            }
             let address = plan.address;
             let values = self.transfer_memory(id)?.read(address);
             let evidence = self.transfer_memory(id)?.read_evidence(address);
@@ -1012,7 +1028,7 @@ impl Simulator {
             let address = self.contracts.get(&failure.obligation.operation)?.address;
             causes.push(Cause::Obligation(failure.obligation.clone()));
             failed_obligations.push(failure.obligation.clone());
-            if failure.obligation.index >= 8 {
+            if read || failure.obligation.index >= 8 {
                 continue;
             }
             let region = DataRegion {
@@ -1032,12 +1048,21 @@ impl Simulator {
         self.record_diagnostic(Diagnostic {
             schema: DIAGNOSTIC_SCHEMA.into(), id: 0, at: fault.detected_at,
             kind: DiagnosticKind::ExternalObligationFailed, causes,
-            rules: vec![crate::contracts::RuleRef::new("WRITE.WDQS", &fault.source),
-                crate::contracts::RuleRef::new("model.write.abort-physical-train", "SPEC section 10: stop at physical WRITE fault; preserve confirmed effects, fail unfinished scoped work; no physical continuation contract")],
+            rules: if read {
+                vec![crate::contracts::RuleRef::new("READ.WDQS", &fault.source),
+                    crate::contracts::RuleRef::new("model.read.abort-physical-train", "SPEC section 10: stop at physical READ WDQS fault; array and delivered outputs retained, undelivered dependent outputs failed; no physical continuation contract")]
+            } else {
+                vec![crate::contracts::RuleRef::new("WRITE.WDQS", &fault.source),
+                    crate::contracts::RuleRef::new("model.write.abort-physical-train", "SPEC section 10: stop at physical WRITE fault; preserve confirmed effects, fail unfinished scoped work; no physical continuation contract")]
+            },
             evidence_complete: true,
             consequence: DeviceConsequence::PhysicalWriteFailed { fault: fault.clone(), failed_obligations, dependent_facts, invalidated_data },
             host_action: HostAction::Stop,
-            message: format!("physical WRITE {:?} at {} fs; accepted train effects retained and unfinished work failed", fault.kind, fault.detected_at.0),
+            message: if read {
+                format!("physical READ WDQS {:?} at {} fs; array retained, undelivered outputs failed", fault.kind, fault.detected_at.0)
+            } else {
+                format!("physical WRITE {:?} at {} fs; accepted train effects retained and unfinished work failed", fault.kind, fault.detected_at.0)
+            },
             timing: vec![], decision: None,
         })?;
         self.observations.last_mut().unwrap().at = fault.detected_at;

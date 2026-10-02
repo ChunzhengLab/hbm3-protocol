@@ -383,7 +383,17 @@ fn physical_parity_all_pl_dbi_and_pc_paths_read_back_and_report_without_rejectin
             );
             assert_eq!(pins_at(&snapshots, 1, high)["DERR"].value, Logic::Zero);
             let state = s.inspect_core();
-            assert_eq!(state.physical_edges.len(), 2 * (16 + 4 * pl) as usize);
+            let count = |rule: &str| {
+                state
+                    .physical_edges
+                    .iter()
+                    .filter(|e| e.evidence.rule == rule)
+                    .count()
+            };
+            // WRITE trains: 16+4PL edges per PC; READ trains (now common
+            // controller obligations too): 20+4PL edges per PC.
+            assert_eq!(count("WRITE-WDQS-train"), 2 * (16 + 4 * pl) as usize);
+            assert_eq!(count("READ-WDQS-train"), 2 * (20 + 4 * pl) as usize);
             assert!(
                 state
                     .physical_edges
@@ -446,7 +456,11 @@ fn seamless_parity_bursts_share_strobes_and_keep_associated_dbi_history() {
             1
         );
         assert_eq!(
-            s.inspect_core().physical_edges.len(),
+            s.inspect_core()
+                .physical_edges
+                .iter()
+                .filter(|e| e.evidence.rule == "WRITE-WDQS-train")
+                .count(),
             (24 + 4 * pl) as usize
         );
         assert!(

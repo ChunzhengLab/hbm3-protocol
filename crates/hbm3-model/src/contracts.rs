@@ -495,6 +495,9 @@ pub(crate) struct Ledger {
     physical_edges: BTreeMap<(u8, SimTime), PhysicalEdgeObligation>,
     physical_samples: BTreeMap<(String, u8), PhysicalWriteSample>,
     physical_timing: BTreeMap<String, crate::write_strobe::WriteStrobeConfig>,
+    /// READ trains: controller WDQS input obligations plus the device output
+    /// window that depends on them (§6.3.3.2, Figures 31/33).
+    physical_read: BTreeMap<String, crate::read_strobe::ReadEdgeDeclaration>,
     background: BTreeMap<String, BackgroundFact>,
     self_refresh_fact: Option<String>,
     ecc_test_fact: Option<String>,
@@ -654,28 +657,49 @@ impl Ledger {
                 .map(|(id, _)| id.clone())
                 .collect();
         }
-        let timing = self
-            .physical_timing
-            .get(
-                operations
-                    .first()
-                    .ok_or("internal: physical edge fault has no declared operation")?,
-            )
-            .ok_or("internal: physical WRITE timing declaration missing")?;
+        let first = operations
+            .first()
+            .ok_or("internal: physical edge fault has no declared operation")?;
+        let (direction, ck_fs, wl_cycles, dqss_fs, source) =
+            if let Some(timing) = self.physical_timing.get(first) {
+                (
+                    crate::write_strobe::StrobeDirection::Write,
+                    timing.ck.0,
+                    timing.wl,
+                    timing.dqss_fs,
+                    format!(
+                        "JESD238B.01 section 6.3.3.3; Figures 40-42; {}",
+                        timing.source
+                    ),
+                )
+            } else {
+                let read = self
+                    .physical_read
+                    .get(first)
+                    .ok_or("internal: physical strobe timing declaration missing")?;
+                (
+                    crate::write_strobe::StrobeDirection::Read,
+                    read.ck.0,
+                    read.rl,
+                    read.dqss_fs,
+                    format!(
+                        "JESD238B.01 section 6.3.3.2; Figures 31/33; {}",
+                        read.source
+                    ),
+                )
+            };
         Ok(Some(PhysicalWriteFault {
+            direction,
             kind,
             operations,
             expected_at: expected.map(|e| e.0),
             expected_edge: expected.map(|e| e.1),
             actual_edge: actual,
             detected_at: at,
-            ck_fs: timing.ck.0,
-            wl_cycles: timing.wl,
-            dqss_fs: timing.dqss_fs,
-            source: format!(
-                "JESD238B.01 section 6.3.3.3; Figures 40-42; {}",
-                timing.source
-            ),
+            ck_fs,
+            wl_cycles,
+            dqss_fs,
+            source,
         }))
     }
     fn sample_view(&self, window: &PhysicalWriteSample) -> PhysicalWriteSampleView {
@@ -725,14 +749,88 @@ impl Ledger {
     /// by the controller, or a declared sample window whose beat obligation is
     /// unresolved. Pin receivers buffer evidence; they do not decide this.
     pub fn physical_write_pending(&self, pc: u8) -> bool {
-        self.physical_edges
-            .values()
-            .any(|e| e.pc == pc && e.status == Status::Planned)
-            || self.physical_samples.values().any(|w| {
-                w.pc == pc
-                    && self.operations[&w.operation].obligations[w.index as usize].status
-                        == Status::Planned
-            })
+        self.physical_edges.values().any(|e| {
+            e.pc == pc
+                && e.status == Status::Planned
+                && e.operations
+                    .iter()
+                    .any(|id| self.physical_timing.contains_key(id))
+        }) || self.physical_samples.values().any(|w| {
+            w.pc == pc
+                && self.operations[&w.operation].obligations[w.index as usize].status
+                    == Status::Planned
+        })
+    }
+    /// Authoritative READ activity for one PC at `at`: a WDQS edge the
+    /// controller still owes, or a declared device output window (RDQS, data,
+    /// parity and their release) that has not ended for a live READ.
+    pub fn physical_read_pending(&self, pc: u8, at: SimTime) -> bool {
+        self.physical_edges.values().any(|e| {
+            e.pc == pc
+                && e.status == Status::Planned
+                && e.operations
+                    .iter()
+                    .any(|id| self.physical_read.contains_key(id))
+        }) || self.physical_read.values().any(|d| {
+            d.pc == pc
+                && at < d.outputs_until
+                && self
+                    .operations
+                    .get(&d.operation)
+                    .is_some_and(|p| p.cancellation.is_none() && p.physical_failures.is_empty())
+        })
+    }
+    pub fn declare_physical_read_edges(
+        &mut self,
+        declaration: crate::read_strobe::ReadEdgeDeclaration,
+    ) -> Result<()> {
+        let plan = self.get(&declaration.operation)?;
+        let pc = declaration.pc;
+        if plan.is_write() || plan.address.pc != pc || plan.cancellation.is_some() {
+            return Err("internal: physical READ declaration has no active READ target".into());
+        }
+        if self.physical_read.contains_key(&declaration.operation)
+            || declaration.edges.is_empty()
+            || declaration.edges.windows(2).any(|w| w[0].0 >= w[1].0)
+            || declaration
+                .edges
+                .last()
+                .is_some_and(|(at, _)| *at > declaration.outputs_until)
+        {
+            return Err("internal: malformed physical READ declaration".into());
+        }
+        for (at, edge) in &declaration.edges {
+            if let Some(existing) = self.physical_edges.get(&(pc, *at))
+                && (existing.edge != *edge
+                    || existing.status != Status::Planned
+                    || existing
+                        .operations
+                        .iter()
+                        .any(|id| !self.physical_read.contains_key(id)))
+            {
+                return Err("internal: READ WDQS edge conflicts with an owed train".into());
+            }
+        }
+        for (at, edge) in &declaration.edges {
+            let entry =
+                self.physical_edges
+                    .entry((pc, *at))
+                    .or_insert_with(|| PhysicalEdgeObligation {
+                        pc,
+                        at: *at,
+                        edge: *edge,
+                        operations: vec![],
+                        owner: Responsibility::Controller,
+                        status: Status::Planned,
+                        confirmed_at: None,
+                        evidence: RuleRef::new("READ-WDQS-train", &declaration.source),
+                    });
+            entry.operations.push(declaration.operation.clone());
+            entry.operations.sort();
+        }
+        self.physical_read
+            .insert(declaration.operation.clone(), declaration);
+        Ok(())
     }
     /// The boundary at which a physical WRITE fault took effect: the owed
     /// edge for a missing edge, otherwise the observed discovery time.
@@ -1808,14 +1906,24 @@ impl Ledger {
         }
         for id in &fault.operations {
             let plan = self.get(id)?;
-            if !plan.is_write() || plan.cancellation.is_some() {
-                return Err("internal: physical fault refers to an inactive WRITE".into());
+            let declared = if plan.is_write() {
+                self.physical_timing.contains_key(id)
+            } else {
+                self.physical_read.contains_key(id)
+            };
+            if !declared || plan.cancellation.is_some() {
+                return Err("internal: physical fault refers to an inactive strobe train".into());
             }
         }
         self.active.extend(fault.operations.iter().cloned());
         let reason = format!(
-            "physical WRITE {:?} detected at {} fs",
-            fault.kind, fault.detected_at.0
+            "physical {} {:?} detected at {} fs",
+            match fault.direction {
+                crate::write_strobe::StrobeDirection::Write => "WRITE",
+                crate::write_strobe::StrobeDirection::Read => "READ",
+            },
+            fault.kind,
+            fault.detected_at.0
         );
         let mut obligations = vec![];
         let mut facts = vec![];
@@ -2499,6 +2607,74 @@ mod physical_tests {
         assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
     }
     #[test]
+    fn read_trains_own_controller_edges_and_device_output_window() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        let mut core = Simulator::new(config.validate().unwrap());
+        let bank = BankKey {
+            pc: 0,
+            sid: 0,
+            bank: 0,
+        };
+        for (at, id, command) in [
+            (1_000_000, "act", Command::Activate { bank, row: 7 }),
+            (13_000_000, "read", Command::Read { bank, column: 3 }),
+        ] {
+            core.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
+                at: SimTime(at),
+                commands: vec![CommandInput {
+                    id: id.into(),
+                    command,
+                }],
+                writes: vec![],
+            })
+            .unwrap();
+        }
+        core.run_until(SimTime(14_000_000)).unwrap();
+        let mut ledger = Ledger::default();
+        let read = core
+            .inspect()
+            .operations
+            .into_iter()
+            .find(|p| p.id == "read")
+            .unwrap();
+        ledger.commit(read).unwrap();
+        let declaration = crate::read_strobe::ReadEdgeDeclaration {
+            pc: 0,
+            operation: "read".into(),
+            edges: vec![
+                (SimTime(20_000_000), crate::pins::Edge::Rising),
+                (SimTime(20_250_000), crate::pins::Edge::Falling),
+            ],
+            outputs_until: SimTime(25_000_000),
+            ck: crate::types::SimDuration(1_000_000),
+            rl: 6,
+            dqss_fs: 0,
+            source: "unit".into(),
+        };
+        ledger
+            .declare_physical_read_edges(declaration.clone())
+            .unwrap();
+        assert!(ledger.declare_physical_read_edges(declaration).is_err());
+        // READ activity is scoped per PC and is not WRITE activity.
+        assert!(ledger.physical_read_pending(0, SimTime(14_000_000)));
+        assert!(!ledger.physical_read_pending(1, SimTime(14_000_000)));
+        assert!(!ledger.physical_write_pending(0));
+        // Once the owed edges are observed, the device output window still
+        // holds the PC until its declared end.
+        for (at, edge) in [
+            (SimTime(20_000_000), crate::pins::Edge::Rising),
+            (SimTime(20_250_000), crate::pins::Edge::Falling),
+        ] {
+            ledger.confirm_physical_edge(0, at, edge).unwrap();
+        }
+        assert!(ledger.physical_read_pending(0, SimTime(24_999_999)));
+        assert!(!ledger.physical_read_pending(0, SimTime(25_000_000)));
+    }
+    #[test]
     fn common_facts_own_write_activity_and_deferred_fault_adjudication() {
         let (mut ledger, declaration) = accepted_write();
         assert!(!ledger.physical_write_pending(0));
@@ -2510,6 +2686,7 @@ mod physical_tests {
         assert!(!ledger.physical_write_pending(1));
         let (owed, edge) = declaration.edges[1];
         let fault = |kind, detected: SimTime| crate::write_strobe::PhysicalWriteFault {
+            direction: crate::write_strobe::StrobeDirection::Write,
             kind,
             operations: vec!["write".into()],
             expected_at: Some(owed),

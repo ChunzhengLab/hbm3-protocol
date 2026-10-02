@@ -484,6 +484,35 @@ pub(crate) enum StateSubject {
     Raa(BankKey),
     EccPair(u8),
 }
+/// Compact causal summary of a retired operation (stage-5 retention).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredOperation {
+    pub id: String,
+    pub start: SimTime,
+    pub outcome: String,
+    pub physical_failures: usize,
+}
+/// Measurable retained state: live collection sizes plus bounded summaries of
+/// what has been retired. Live sizes must not grow with scenario length for a
+/// steady workload; the retired counters do.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionView {
+    pub history: usize,
+    pub operations: usize,
+    pub active: usize,
+    pub control_facts: usize,
+    pub physical_edges: usize,
+    pub physical_samples: usize,
+    pub physical_reads: usize,
+    pub retired_operations: u64,
+    pub retired_control_facts: u64,
+    pub retired_physical_edges: u64,
+    pub recent_retired: Vec<RetiredOperation>,
+    pub input_ids: usize,
+    pub batches: usize,
+    pub slots: usize,
+}
+const RECENT_RETIRED: usize = 32;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Ledger {
     control: BTreeMap<(String, FactKey), ControlFact>,
@@ -507,6 +536,10 @@ pub(crate) struct Ledger {
     last_ecs_scan: Option<String>,
     last_cancelled_ecs_scan: Option<String>,
     next_ecs_scan: u64,
+    retired_operations: u64,
+    retired_control_facts: u64,
+    retired_physical_edges: u64,
+    recent_retired: std::collections::VecDeque<RetiredOperation>,
 }
 impl Ledger {
     pub(crate) fn state_source(&self, subject: StateSubject) -> FactRef {
@@ -551,6 +584,127 @@ impl Ledger {
             .get(&(reference.operation.clone(), reference.fact))
     }
 
+    pub fn retention_view(&self, history: usize) -> RetentionView {
+        RetentionView {
+            history,
+            operations: self.operations.len(),
+            active: self.active.len(),
+            control_facts: self.control.len(),
+            physical_edges: self.physical_edges.len(),
+            physical_samples: self.physical_samples.len(),
+            physical_reads: self.physical_read.len(),
+            retired_operations: self.retired_operations,
+            retired_control_facts: self.retired_control_facts,
+            retired_physical_edges: self.retired_physical_edges,
+            recent_retired: self.recent_retired.iter().cloned().collect(),
+            input_ids: 0,
+            batches: 0,
+            slots: 0,
+        }
+    }
+    /// Remove terminal history that no decision can consult any more: a plan
+    /// that is not active (pending, failed-in-progress or a dominant root),
+    /// whose facts and obligations all precede `cut`, together with its
+    /// physical declarations; and control facts that are neither recent,
+    /// future requests, current state sources, owned by a live plan or
+    /// background fact, nor a transitive dependency of a kept fact.
+    pub fn compact(&mut self, cut: SimTime) {
+        let roots: BTreeSet<&String> = self.dominant.values().map(|(_, id)| id).collect();
+        let retired: Vec<String> = self
+            .operations
+            .values()
+            .filter(|p| {
+                !self.active.contains(&p.id)
+                    && !roots.contains(&p.id)
+                    && p.start < cut
+                    && p.facts.values().all(|f| f.at < cut)
+                    && p.obligations.iter().all(|o| o.at < cut)
+                    && !self.background.contains_key(&p.id)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        for id in &retired {
+            let plan = self.operations.remove(id).expect("listed plan");
+            let outcome = if plan.cancellation.is_some() {
+                "cancelled"
+            } else if !plan.physical_failures.is_empty()
+                || plan
+                    .obligations
+                    .iter()
+                    .any(|o| matches!(o.status, Status::Failed { .. }))
+                || plan
+                    .facts
+                    .values()
+                    .any(|f| matches!(f.status, Status::Failed { .. }))
+            {
+                "failed"
+            } else {
+                "confirmed"
+            };
+            self.retired_operations += 1;
+            // Ordered by (start, id) and truncated to the most recent ones, so
+            // the summary is independent of when compaction happened to run.
+            let summary = RetiredOperation {
+                id: id.clone(),
+                start: plan.start,
+                outcome: outcome.into(),
+                physical_failures: plan.physical_failures.len(),
+            };
+            let position = self
+                .recent_retired
+                .iter()
+                .position(|r| (r.start, &r.id) > (summary.start, &summary.id))
+                .unwrap_or(self.recent_retired.len());
+            self.recent_retired.insert(position, summary);
+            while self.recent_retired.len() > RECENT_RETIRED {
+                self.recent_retired.pop_front();
+            }
+            self.physical_timing.remove(id);
+            self.physical_read.remove(id);
+            self.physical_samples.retain(|(op, _), _| op != id);
+        }
+        let before = self.physical_edges.len();
+        let operations = &self.operations;
+        self.physical_edges.retain(|_, edge| {
+            edge.status == Status::Planned
+                || edge.operations.iter().any(|id| operations.contains_key(id))
+        });
+        self.retired_physical_edges += (before - self.physical_edges.len()) as u64;
+        // Control facts: keep a dependency-closed set rooted at what can still
+        // be consulted; everything else becomes part of the retired counters.
+        let mut keep: BTreeSet<(String, FactKey)> = BTreeSet::new();
+        for reference in self.state_sources.values() {
+            keep.insert((reference.operation.clone(), reference.fact));
+        }
+        for (key, fact) in &self.control {
+            let future_request = matches!(
+                fact.event,
+                ControlEvent::Input { requested_at, .. } if requested_at >= cut
+            );
+            if fact.at >= cut
+                || future_request
+                || self.operations.contains_key(&key.0)
+                || self.background.contains_key(&key.0)
+                || self.ecs_effects.contains_key(&key.0)
+            {
+                keep.insert(key.clone());
+            }
+        }
+        let mut frontier: Vec<(String, FactKey)> = keep.iter().cloned().collect();
+        while let Some(key) = frontier.pop() {
+            if let Some(fact) = self.control.get(&key) {
+                for dependency in &fact.dependencies {
+                    let next = (dependency.operation.clone(), dependency.fact);
+                    if keep.insert(next.clone()) {
+                        frontier.push(next);
+                    }
+                }
+            }
+        }
+        let before = self.control.len();
+        self.control.retain(|key, _| keep.contains(key));
+        self.retired_control_facts += (before - self.control.len()) as u64;
+    }
     /// Retire only proven completion, not elapsed deadlines. One completed
     /// producer remains for every capability/scope/edge bound so future AP
     /// still records its causal references. Pending and failed work stays live.
@@ -2605,6 +2759,91 @@ mod physical_tests {
         );
         let (at, edge) = declaration.edges[1];
         assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
+    }
+    #[test]
+    fn compaction_keeps_dependency_closure_future_requests_and_live_plans() {
+        let (mut ledger, _) = accepted_write();
+        let fact = |op: &str, key, at: u64, event, dependencies| ControlFact {
+            reference: FactRef {
+                operation: op.into(),
+                fact: key,
+            },
+            at: SimTime(at),
+            scope: Scope::Channel,
+            event,
+            input: ControlInputSource::Normalized,
+            constraints: vec![],
+            evidence: RuleRef::new("unit", "unit"),
+            dependencies,
+        };
+        let input = |requested: u64| ControlEvent::Input {
+            requested_at: SimTime(requested),
+            command: crate::device::Command::RowNop,
+        };
+        let executed = ControlEvent::CommandExecution {
+            start: SimTime(1),
+            command: crate::device::Command::RowNop,
+        };
+        let anchor = FactRef {
+            operation: "anchor".into(),
+            fact: FactKey::CommandExecution,
+        };
+        for f in [
+            // Old and unreferenced: retired.
+            fact("stale", FactKey::InputObserved, 1, input(1), vec![]),
+            // Old but a dependency of a recent fact: kept.
+            fact(
+                "anchor",
+                FactKey::CommandExecution,
+                1,
+                executed.clone(),
+                vec![],
+            ),
+            fact(
+                "recent",
+                FactKey::CommandExecution,
+                900,
+                executed,
+                vec![anchor],
+            ),
+            // Received long ago for a request still in the future: kept.
+            fact("future", FactKey::InputObserved, 1, input(5_000), vec![]),
+            // The receipt of a live (still active) plan: kept.
+            fact("write", FactKey::InputObserved, 1, input(1), vec![]),
+        ] {
+            ledger.commit_control(f).unwrap();
+        }
+        ledger.compact(SimTime(500));
+        let kept: BTreeSet<String> = ledger
+            .control_facts()
+            .map(|f| f.reference.operation.clone())
+            .collect();
+        assert_eq!(
+            kept,
+            BTreeSet::from([
+                "anchor".into(),
+                "recent".into(),
+                "future".into(),
+                "write".into()
+            ])
+        );
+        let view = ledger.retention_view(0);
+        assert_eq!(view.retired_control_facts, 1);
+        // The pending WRITE plan itself is never retired.
+        assert!(ledger.get("write").is_ok());
+        assert_eq!(view.retired_operations, 0);
+        // Not even when it lies far behind the cut: pending (and failed) work
+        // stays live however old it is; only terminal history is retired.
+        ledger.compact(SimTime(u64::MAX / 4));
+        assert!(ledger.get("write").is_ok());
+        assert!(
+            ledger.physical_samples.is_empty()
+                || ledger
+                    .physical_samples
+                    .values()
+                    .all(|w| w.operation == "write")
+        );
+        assert_eq!(ledger.retention_view(0).retired_operations, 0);
     }
     #[test]
     fn read_trains_own_controller_edges_and_device_output_window() {

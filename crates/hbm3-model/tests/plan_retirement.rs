@@ -1,5 +1,7 @@
 //! Confirmed capability bounds supersede older completed bounds; pending input
 //! and future effects do not become confirmed merely by advancing a frontier.
+//! Stage-5 retention: superseded terminal plans beyond the rule horizon leave
+//! the live ledger as bounded summaries; the binding (dominant) bound stays.
 use hbm3_model::{
     config::Config,
     contracts::{EvaluationStatus, FactKey},
@@ -84,7 +86,21 @@ fn long_write_stream_keeps_latest_bound_and_preserves_causal_history() {
     let mut s = stream(64);
     let last = 2540 * CK;
     s.run_until(SimTime(last + 20 * CK)).unwrap();
-    assert_eq!(s.inspect().operations.len(), 64);
+    // Live plans are bounded by the rule horizon, not by stream length; every
+    // superseded plan is accounted for in the retired summary.
+    let retention = s.retention();
+    assert!(retention.operations < 16, "{retention:?}");
+    assert_eq!(
+        retention.operations as u64 + retention.retired_operations,
+        64
+    );
+    assert!(s.inspect().operations.iter().any(|p| p.id == "w063"));
+    assert!(
+        retention
+            .recent_retired
+            .iter()
+            .all(|r| r.outcome == "confirmed")
+    );
     let query = input(
         "rda",
         Command::ReadAuto {
@@ -96,7 +112,8 @@ fn long_write_stream_keeps_latest_bound_and_preserves_causal_history() {
         .evaluate_data_constraints(SimTime(last + 40 * CK), &query)
         .unwrap();
     assert_eq!(future.status, EvaluationStatus::Allowed);
-    assert_eq!(future.archived_plan_count, 63);
+    // Only live superseded plans are still scanned; the binding bound is w063.
+    assert_eq!(future.archived_plan_count, retention.operations - 1);
     assert!(!future.checked_facts.is_empty());
     assert!(future.checked_facts.iter().all(|r| r.operation == "w063"));
     // Public candidate queries retain their existing current-frontier guard.
@@ -164,7 +181,10 @@ fn partitioned_execution_and_snapshot_preserve_retired_history_and_future_effect
             },
         );
         core.run_until(SimTime(670 * CK)).unwrap();
-        assert!(core.inspect().operations.iter().any(|p| p.id == "w000"));
+        // w000 is long superseded: retired into the summary, not consulted.
+        assert!(!core.inspect().operations.iter().any(|p| p.id == "w000"));
+        assert!(core.retention().retired_operations >= 1);
+        assert!(core.inspect().operations.iter().any(|p| p.id == "w015"));
         assert!(
             core.drain_observations()
                 .iter()
@@ -175,4 +195,61 @@ fn partitioned_execution_and_snapshot_preserve_retired_history_and_future_effect
         split.snapshot_bytes("retirement").unwrap(),
         restored.snapshot_bytes("retirement").unwrap()
     );
+}
+// Stage 5: for a steady workload the live retained state (command history,
+// plans, control facts, physical declarations) is bounded by the timing-rule
+// horizon; a ten times longer stream only grows the retired counters.
+#[test]
+fn live_retained_state_is_bounded_by_the_rule_horizon_not_stream_length() {
+    let measure = |count: usize| {
+        let mut s = stream(count);
+        let end = (20 + 40 * count as u64 + 20) * CK;
+        let mut at = 0;
+        while at < end {
+            at = (at + 100 * CK).min(end);
+            s.run_until(SimTime(at)).unwrap();
+            // Observations are host-owned output; a host drains them.
+            s.drain_observations();
+        }
+        let beats = s.read_memory(hbm3_model::memory::BurstAddress {
+            channel: 0,
+            pc: 0,
+            sid: 0,
+            bank: 0,
+            row: 7,
+            column: 0,
+        });
+        (
+            s.retention(),
+            beats.iter().map(|b| b.value).collect::<Vec<u32>>(),
+        )
+    };
+    let (short, short_data) = measure(40);
+    let (long, long_data) = measure(400);
+    assert_eq!(long.retired_operations, short.retired_operations + 360);
+    for (name, a, b) in [
+        ("history", short.history, long.history),
+        ("operations", short.operations, long.operations),
+        ("active", short.active, long.active),
+        ("control_facts", short.control_facts, long.control_facts),
+        ("physical_edges", short.physical_edges, long.physical_edges),
+        (
+            "physical_samples",
+            short.physical_samples,
+            long.physical_samples,
+        ),
+        ("batches", short.batches, long.batches),
+        ("slots", short.slots, long.slots),
+    ] {
+        assert_eq!(
+            a, b,
+            "{name} grows with stream length: {short:?} vs {long:?}"
+        );
+    }
+    assert_eq!(long.recent_retired.len(), 32);
+    // The deliberate linear residual: run-wide unique command IDs.
+    assert_eq!(long.input_ids, short.input_ids + 360);
+    // Retention never touches stored data: the last WRITE is still readable.
+    assert_eq!(short_data, (39 * 100..39 * 100 + 8).collect::<Vec<u32>>());
+    assert_eq!(long_data, (399 * 100..399 * 100 + 8).collect::<Vec<u32>>());
 }

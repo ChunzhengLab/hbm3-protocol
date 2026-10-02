@@ -595,10 +595,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-08\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-09\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-08\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-09\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -949,6 +949,78 @@ impl Simulator {
         edge: crate::pins::Edge,
     ) -> Result<()> {
         self.contracts.confirm_physical_edge(pc, at, edge)
+    }
+    /// Stage-5 retention horizon. Every timing rule binds over a bounded span
+    /// (MinimumInterval/RollingCount, CA-parity disable window); a command's own
+    /// events trail its start by at most its latency, AP and recovery cycles
+    /// (RL ≤ 90 nCK, WL ≤ 19, PL ≤ 4, BL/4, RAS ≤ 63), bounded here by 256 nCK.
+    fn retention_horizon(&self) -> Result<u64> {
+        use crate::timing::Operator;
+        let mut span = 0u64;
+        for family in [
+            crate::timing_bindings::Family::Core,
+            crate::timing_bindings::Family::Mrs,
+            crate::timing_bindings::Family::Refresh,
+        ] {
+            let Ok(rules) = crate::timing_bindings::rules(&self.config, family) else {
+                continue;
+            };
+            for rule in rules
+                .iter()
+                .chain(crate::timing_bindings::ca_disable_rule(&self.config).iter())
+            {
+                span = span.max(match &rule.operator {
+                    Operator::MinimumInterval { minimum, .. } => minimum.0,
+                    Operator::RollingCount { window, .. } => window.0,
+                });
+            }
+        }
+        self.ck()
+            .checked_mul(256)
+            .and_then(|margin| span.checked_add(margin))
+            .ok_or_else(|| "retention horizon overflow".into())
+    }
+    /// Keep only state that a later decision can consult: commands inside the
+    /// horizon plus the latest ACT of each bank (it anchors the open row for
+    /// AP/RAS and recovery regardless of age), and ledger entries that are
+    /// active, dominant, current state sources, recent, or their dependencies.
+    /// Retired entries leave bounded causal summaries in the ledger.
+    fn retain_bounded(&mut self) -> Result<()> {
+        let horizon = self.retention_horizon()?;
+        let Some(cut) = self.now.checked_sub(horizon) else {
+            return Ok(());
+        };
+        let mut latest_act = BTreeMap::<BankKey, usize>::new();
+        for (index, issued) in self.history.iter().enumerate() {
+            if let Command::Activate { bank, .. } = issued.command {
+                latest_act.insert(bank, index);
+            }
+        }
+        let keep: BTreeSet<usize> = latest_act.into_values().collect();
+        let mut index = 0usize;
+        self.history.retain(|issued| {
+            let kept = keep.contains(&index) || issued.start >= cut;
+            index += 1;
+            kept
+        });
+        self.contracts.compact(SimTime(cut));
+        // Admission bookkeeping for closed time can never bind again: inputs
+        // at or before the closed frontier are rejected, and new commands
+        // cannot claim past bus slots or fall in past MRS row windows.
+        self.batches.retain(|at| *at >= cut);
+        self.slots.retain(|(_, at), _| *at >= cut);
+        self.mrs_windows.retain(|at| *at >= cut);
+        Ok(())
+    }
+    /// Measurable retained state (stage 5): live sizes and retired summaries.
+    /// `input_ids` is the one deliberately linear residual: run-wide command
+    /// ID uniqueness is part of the replay contract.
+    pub fn retention(&self) -> crate::contracts::RetentionView {
+        let mut view = self.contracts.retention_view(self.history.len());
+        view.input_ids = self.ids.len();
+        view.batches = self.batches.len();
+        view.slots = self.slots.len();
+        view
     }
     /// Whether accepted physical WRITE obligations remain unresolved on a PC.
     pub(crate) fn physical_write_pending(&self, pc: u8) -> bool {
@@ -1914,6 +1986,7 @@ impl Simulator {
             self.now = time;
             self.contracts
                 .retire_completed(SimTime(time.saturating_sub(self.ck())));
+            self.retain_bounded()?;
             // Failed candidates roll back their own proposed effects. Input
             // evidence for already accepted operations has a separate commit
             // boundary, so an unrelated new command cannot erase a valid beat.
@@ -1998,6 +2071,7 @@ impl Simulator {
         self.now = at.0;
         self.contracts
             .retire_completed(SimTime(at.0.saturating_sub(self.ck())));
+        self.retain_bounded()?;
         Ok(())
     }
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {

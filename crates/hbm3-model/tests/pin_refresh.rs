@@ -235,3 +235,41 @@ fn rfm_pin_execution_preserves_written_data_and_activity_counts_across_snapshot(
         }
     }
 }
+/// A refresh deadline is a core event the pin session must wake for by
+/// itself: skipping the poll at the deadline and supplying the next input
+/// later yields the same violation time and core state.
+#[test]
+fn refresh_audit_fails_at_its_own_time_regardless_of_host_polling() {
+    let run = |poll: bool| {
+        let c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-accounting.json"))
+                .unwrap();
+        let mut s = ActPinSession::new(
+            c.validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic refresh accounting fixture".into(),
+        )
+        .unwrap();
+        s.advance(
+            SimTime(0),
+            &[drive("CK_t".into(), false), drive("CK_c".into(), true)],
+        )
+        .unwrap();
+        let wake = s.next_completion().expect("refresh audit wake");
+        if poll {
+            assert!(s.advance(wake, &[]).is_err());
+        } else {
+            assert!(s.advance(SimTime(wake.0 + 100 * CK), &[]).is_err());
+        }
+        let violation = s
+            .drain_observations()
+            .into_iter()
+            .find(|o| o.kind == "PinViolation")
+            .unwrap();
+        (wake, violation.at, serde_json::to_value(s.inspect_core()).unwrap())
+    };
+    let (wake, at, state) = run(false);
+    assert_eq!(at, wake);
+    assert_eq!((wake, at, state), run(true));
+}

@@ -901,23 +901,36 @@ fn invalid_differential_wdqs_keeps_its_physical_cause_in_core_response() {
     assert!(state.stopped);
 }
 
+/// A missing edge is audited at its own deadline by the session's kernel,
+/// not when the host next polls: a host that skips the deadline and supplies
+/// its next input later sees the same fault, time and core state as a host
+/// that polls exactly at the deadline.
 #[test]
-fn late_wdqs_discovery_keeps_physical_deadline_distinct_from_logical_audit() {
+fn late_host_poll_audits_missing_wdqs_at_its_own_deadline() {
     use hbm3_model::response::DeviceConsequence;
     let expected = 17 * CK + CK / 4;
-    let detected = expected + 10_000;
+    let late = expected + 10_000;
     let mut input = events(false, false);
     input.remove(&expected);
-    let mut s = session();
-    for (at, drives) in input {
-        let result = s.advance(SimTime(at), &drives);
-        if at == detected {
-            assert!(result.unwrap_err().contains("missing WDQS"));
-            break;
+    let run = |poll_deadline: bool| {
+        let mut s = session();
+        for (at, drives) in &input {
+            if poll_deadline && *at > expected && !s.stopped() {
+                assert!(s.advance(SimTime(expected), &[]).unwrap_err().contains("missing WDQS"));
+            }
+            if s.stopped() {
+                break;
+            }
+            let result = s.advance(SimTime(*at), drives);
+            if *at == late {
+                assert!(result.unwrap_err().contains("missing WDQS"));
+                break;
+            }
+            result.unwrap();
         }
-        result.unwrap();
-    }
-    let state = s.inspect_core();
+        s.inspect_core()
+    };
+    let state = run(false);
     let fault = &state
         .operations
         .iter()
@@ -925,13 +938,17 @@ fn late_wdqs_discovery_keeps_physical_deadline_distinct_from_logical_audit() {
         .unwrap()
         .physical_failures[0];
     assert_eq!(fault.expected_at, Some(SimTime(expected)));
-    assert_eq!(fault.detected_at, SimTime(detected));
-    assert_eq!(state.now, SimTime(expected - 1));
+    assert_eq!(fault.detected_at, SimTime(expected));
+    assert!(state.now < SimTime(expected));
     assert!(
         state
             .diagnostics
             .iter()
             .any(|d| matches!(d.consequence, DeviceConsequence::PhysicalWriteFailed { .. }))
+    );
+    assert_eq!(
+        serde_json::to_value(&state).unwrap(),
+        serde_json::to_value(run(true)).unwrap()
     );
 }
 

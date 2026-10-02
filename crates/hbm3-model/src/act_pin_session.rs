@@ -39,7 +39,6 @@ pub struct ActPinSession {
     assembler: RowAssembler,
     core: Simulator,
     wsp: Option<crate::wsp::WspPins>,
-    buffered_inputs: std::collections::BTreeMap<SimTime, BufferedPinInput>,
     mission_until: Option<SimTime>,
     mission_invalidated: Option<SimTime>,
     pending_wsp_faults: Vec<crate::write_strobe::PhysicalWriteFault>,
@@ -47,8 +46,81 @@ pub struct ActPinSession {
     next_id: u64,
     stopped: bool,
     confirmed_until: Option<SimTime>,
+    /// Pin work of the session on the shared kernel (SPEC section 6): drive
+    /// batches and the per-timestamp region stages.
+    kernel: crate::sim::Kernel<PinWork>,
+    /// Data carried between the region stages of the current timestamp.
+    stage: Option<StageContext>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+enum PinWork {
+    /// One timestamp of controller input (and engine evidence), at its own
+    /// mission time; the joint WSP path keeps it pending until the port hold.
+    Drive(BufferedPinInput),
+    Stage(PinStage),
+    /// A component's next due work. `physical` is the physical event time
+    /// (edge, deadline, output), `confirm` the end of its confirmation window
+    /// when it has one; the wake time is the kernel key.
+    Wake {
+        source: WakeSource,
+        physical: Option<SimTime>,
+        confirm: Option<SimTime>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum WakeSource {
+    CaSampleHold,
+    InitializationReady,
+    InitializationOutput,
+    ClockEdgeDeadline,
+    LowPowerOutput,
+    LowPowerTransition,
+    ReadStrobe(u8),
+    WriteSampleHold(u8),
+    PhysicalEdgeDeadline,
+    WrapperFault,
+    DutyCycleOutput,
+    AlignmentOutput,
+    CoreEvent,
+    CaParityOutput,
+}
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+enum PinStage {
+    Resolve,
+    Sample,
+    Evaluate,
+    Commit,
+    Audit,
+}
+type PhysicalFaults = Vec<(crate::write_strobe::PhysicalWriteFault, String, usize)>;
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct StageContext {
+    at: SimTime,
+    scheduled: bool,
+    drives: Vec<PinDrive>,
+    power_stable: bool,
+    data: [Vec<PinDrive>; 2],
+    batch: Option<crate::clocked::ClockBatch>,
+    physical_faults: PhysicalFaults,
+    physical_declarations: Vec<(u8, crate::write_strobe::WriteEdgeDeclaration)>,
+    physical_read_declarations: Vec<crate::read_strobe::ReadEdgeDeclaration>,
+}
+impl StageContext {
+    fn new(at: SimTime) -> Self {
+        Self {
+            at,
+            scheduled: false,
+            drives: vec![],
+            power_stable: false,
+            data: [vec![], vec![]],
+            batch: None,
+            physical_faults: vec![],
+            physical_declarations: vec![],
+            physical_read_declarations: vec![],
+        }
+    }
+}
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct BufferedPinInput {
     drives: Vec<PinDrive>,
     outcomes: Vec<crate::ecc::ReadOutcome>,
@@ -68,10 +140,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE12\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE13\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE12\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE13\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -290,7 +362,6 @@ impl ActPinSession {
             initialization: crate::pin_initialization::PinInitialization::new(preinitialized),
             init_output_at: None,
             wsp,
-            buffered_inputs: Default::default(),
             mission_until: None,
             mission_invalidated: None,
             pending_wsp_faults: vec![],
@@ -324,6 +395,8 @@ impl ActPinSession {
             next_id: 0,
             stopped: false,
             confirmed_until: None,
+            kernel: crate::sim::Kernel::default(),
+            stage: None,
         })
     }
     pub fn wso(&self) -> Option<crate::pins::Logic> {
@@ -336,7 +409,7 @@ impl ActPinSession {
     }
     pub fn next_completion(&self) -> Option<SimTime> {
         let Some(wsp) = &self.wsp else {
-            return self.next_mission_completion();
+            return self.kernel.next_at();
         };
         let delay = wsp.hold();
         wsp.next_completion()
@@ -347,12 +420,8 @@ impl ActPinSession {
                     .and_then(|at| at.checked_add(delay).ok()),
             )
             .chain(
-                self.buffered_inputs
-                    .first_key_value()
-                    .and_then(|(at, _)| at.checked_add(delay).ok()),
-            )
-            .chain(
-                self.next_mission_completion()
+                self.kernel
+                    .next_at()
                     .and_then(|at| at.checked_add(delay).ok()),
             )
             .min()
@@ -376,9 +445,9 @@ impl ActPinSession {
         let waiting_power = self.initialization.state == crate::lifecycle::InitState::Unpowered
             && !power_stable
             && !self
-                .buffered_inputs
-                .values()
-                .any(|input| input.power_stable);
+                .kernel
+                .iter()
+                .any(|(_, work)| matches!(work, PinWork::Drive(input) if input.power_stable));
         let wsp = self.wsp.as_mut().unwrap();
         let delay = wsp.hold();
         let received = if waiting_power {
@@ -408,44 +477,24 @@ impl ActPinSession {
             self.core
                 .enqueue_sampled_port(event.at, event.id, event.event)?;
         }
+        // Mission input waits in the kernel, at its own time, until the port
+        // hold confirms the wrapper events that may precede it.
         if !mission.is_empty() || !outcomes.is_empty() || !ecs.is_empty() || power_stable {
-            self.buffered_inputs.insert(
+            self.kernel.schedule(
                 at,
-                BufferedPinInput {
+                crate::sim::Region::Drive,
+                PinWork::Drive(BufferedPinInput {
                     drives: mission,
                     outcomes: outcomes.to_vec(),
                     ecs: ecs.to_vec(),
                     power_stable,
-                },
-            );
+                }),
+            )?;
         }
         if let Some(through) = at.0.checked_sub(delay.0).map(SimTime) {
-            loop {
-                let input = self.buffered_inputs.first_key_value().map(|(at, _)| *at);
-                let next = input
-                    .into_iter()
-                    .chain(self.next_mission_completion())
-                    .min();
-                let Some(next) = next.filter(|next| *next <= through) else {
-                    break;
-                };
-                if self.mission_until.is_some_and(|last| next <= last) {
-                    return Err("joint pin completion did not advance mission frontier".into());
-                }
-                let b = self.buffered_inputs.remove(&next);
-                if let Some(b) = b {
-                    self.core.enqueue_ecc_reads(next, b.outcomes)?;
-                    self.core.enqueue_ecs_cycles(next, b.ecs)?;
-                    self.apply(next, &b.drives, b.power_stable)?;
-                } else {
-                    self.apply(next, &[], false)?;
-                }
-                self.mission_until = Some(next);
-            }
-            if self.mission_until.is_none_or(|last| last < through) {
-                self.apply(through, &[], false)?;
-                self.mission_until = Some(through);
-            }
+            self.run_kernel(through, true)?;
+        } else {
+            self.register_wakes()?;
         }
         if let Some(confirmed) = self.confirmed_until {
             self.wsp.as_mut().unwrap().flush_outputs(confirmed);
@@ -504,6 +553,14 @@ impl ActPinSession {
 
         Ok(())
     }
+    fn complete_initialization_due(&mut self, at: SimTime) -> Result<()> {
+        if self.initialization.ready_at.is_some_and(|t| t <= at) {
+            let ready = self.initialization.ready_at.take().unwrap();
+            self.initialization.completion_pending = true;
+            self.enqueue_initialization(ready, crate::lifecycle::InitAction::Complete)?;
+        }
+        Ok(())
+    }
     fn observe_wrapper(&mut self, observations: &[Observation]) -> Result<()> {
         for observation in observations {
             if let Some(wsp) = &mut self.wsp {
@@ -547,10 +604,19 @@ impl ActPinSession {
             ) && self.initialization.state == crate::lifecycle::InitState::AwaitMrs
                 && !self.initialization.completion_pending
             {
-                self.initialization.ready_at = self
-                    .core
-                    .next_initialization_ready_at()?
-                    .filter(|ready| *ready > self.mission_until.unwrap_or(SimTime(0)));
+                let ready = self.core.next_initialization_ready_at()?;
+                // The completion must enter the core at its own time; a ready
+                // time the core has already closed cannot be honoured, so it
+                // is an explicit error rather than a silently lost milestone.
+                if let (Some(ready), Some(closed)) = (ready, self.confirmed_until)
+                    && ready <= closed
+                {
+                    return Err(format!(
+                        "initialization ready time {} fs precedes the pin confirmation frontier {} fs; tMOD shorter than decode plus input hold is unsupported",
+                        ready.0, closed.0
+                    ));
+                }
+                self.initialization.ready_at = ready;
             }
             if observation.kind == "ModeRegistersUpdated" {
                 let update: crate::registers::WrapperModeUpdate =
@@ -706,95 +772,89 @@ impl ActPinSession {
     pub fn stopped(&self) -> bool {
         self.stopped
     }
-    fn next_mission_completion(&self) -> Option<SimTime> {
-        self.sampler
-            .next_completion()
-            .into_iter()
-            .chain(self.initialization.ready_at)
-            .chain(
-                self.init_output_at
-                    .and_then(|t| t.checked_add(self.hold).ok()),
-            )
-            .chain(
-                (self.mission_invalidated.is_none() && self.initialization.mission()
-                    || self.initialization.clock_required())
-                .then(|| self.clock.next_deadline())
+    /// Every component's next due work as `(wake, source, physical,
+    /// confirm)`. A physical event that needs the input hold to be confirmed
+    /// wakes at `physical + hold`; receivers and samplers report their own
+    /// confirmation time; deadlines wake at the deadline itself.
+    fn wake_sources(&self) -> Vec<(SimTime, WakeSource, Option<SimTime>, Option<SimTime>)> {
+        let hold = self.hold;
+        let held = |source, physical: Option<SimTime>| {
+            physical.and_then(|p| {
+                p.checked_add(hold)
+                    .ok()
+                    .map(|wake| (wake, source, Some(p), Some(wake)))
+            })
+        };
+        let confirmed = |source, confirm: Option<SimTime>| confirm.map(|c| (c, source, None, Some(c)));
+        let deadline = |source, at: Option<SimTime>| at.map(|d| (d, source, Some(d), None));
+        let after_confirmed = |wake: &(SimTime, WakeSource, Option<SimTime>, Option<SimTime>)| {
+            self.confirmed_until
+                .and_then(|c| c.checked_add(hold).ok())
+                .is_none_or(|previous| wake.0 > previous)
+        };
+        let mut wakes = vec![];
+        wakes.extend(confirmed(WakeSource::CaSampleHold, self.sampler.next_completion()));
+        wakes.extend(deadline(
+            WakeSource::InitializationReady,
+            self.initialization.ready_at,
+        ));
+        wakes.extend(held(WakeSource::InitializationOutput, self.init_output_at));
+        wakes.extend(deadline(
+            WakeSource::ClockEdgeDeadline,
+            (self.mission_invalidated.is_none() && self.initialization.mission()
+                || self.initialization.clock_required())
+            .then(|| self.clock.next_deadline())
+            .flatten(),
+        ));
+        wakes.extend(held(WakeSource::LowPowerOutput, self.output_wake));
+        wakes.extend(held(
+            WakeSource::LowPowerTransition,
+            self.power
+                .as_ref()
+                .and_then(|p| p.next_transition(self.core.config().raw().ck_period_fs)),
+        ));
+        for (pc, receiver) in self.read_receivers.iter().enumerate() {
+            if let Some((_, r)) = receiver {
+                wakes.extend(confirmed(WakeSource::ReadStrobe(pc as u8), r.next_completion()));
+            }
+        }
+        for (pc, receiver) in self.write_receivers.iter().enumerate() {
+            if let Some(r) = receiver {
+                wakes.extend(confirmed(
+                    WakeSource::WriteSampleHold(pc as u8),
+                    r.next_sample_completion(),
+                ));
+            }
+        }
+        wakes.extend(deadline(
+            WakeSource::PhysicalEdgeDeadline,
+            (self.pending_wsp_faults.is_empty() && self.initialization.mission())
+                .then(|| self.core.next_physical_write_deadline())
                 .flatten(),
+        ));
+        for fault in &self.pending_wsp_faults {
+            wakes.extend(held(WakeSource::WrapperFault, Some(fault.detected_at)));
+        }
+        wakes.extend(
+            held(
+                WakeSource::DutyCycleOutput,
+                self.duty.as_ref().and_then(|d| d.next_output()),
             )
-            .chain(
-                self.output_wake
-                    .and_then(|at| at.checked_add(self.hold).ok()),
+            .filter(after_confirmed),
+        );
+        wakes.extend(
+            held(
+                WakeSource::AlignmentOutput,
+                self.alignment.as_ref().and_then(|a| a.next_output()),
             )
-            .chain(
-                self.power
-                    .as_ref()
-                    .and_then(|p| p.next_transition(self.core.config().raw().ck_period_fs))
-                    .and_then(|at| at.checked_add(self.hold).ok()),
-            )
-            .chain(
-                self.read_receivers
-                    .iter()
-                    .flatten()
-                    .filter_map(|(_, r)| r.next_completion()),
-            )
-            .chain(
-                self.write_receivers
-                    .iter()
-                    .flatten()
-                    .filter_map(|r| r.next_sample_completion()),
-            )
-            .chain(
-                (self.pending_wsp_faults.is_empty() && self.initialization.mission())
-                    .then(|| self.core.next_physical_write_deadline())
-                    .flatten(),
-            )
-            .chain(
-                self.pending_wsp_faults
-                    .iter()
-                    .filter_map(|f| f.detected_at.checked_add(self.hold).ok()),
-            )
-            .chain(
-                self.duty
-                    .as_ref()
-                    .and_then(|d| d.next_output())
-                    .and_then(|at| at.checked_add(self.hold).ok())
-                    .filter(|at| {
-                        self.confirmed_until
-                            .and_then(|c| c.checked_add(self.hold).ok())
-                            .is_none_or(|previous| *at > previous)
-                    }),
-            )
-            .chain(
-                self.alignment
-                    .as_ref()
-                    .and_then(|a| a.next_output())
-                    .and_then(|at| at.checked_add(self.hold).ok())
-                    .filter(|at| {
-                        self.confirmed_until
-                            .and_then(|c| c.checked_add(self.hold).ok())
-                            .is_none_or(|previous| *at > previous)
-                    }),
-            )
-            .chain(
-                self.core
-                    .config()
-                    .raw()
-                    .data_parity
-                    .as_ref()
-                    .map(|_| ())
-                    .or_else(|| self.power.as_ref().map(|_| ()))
-                    .or_else(|| self.wsp.as_ref().map(|_| ()))
-                    .or_else(|| (!self.initialization.mission()).then_some(()))
-                    .and_then(|_| self.core.next_event_at())
-                    .and_then(|t| t.checked_add(self.hold).ok()),
-            )
-            .chain(
-                self.ca_parity
-                    .as_ref()
-                    .and_then(|ca| ca.next_output())
-                    .and_then(|at| at.checked_add(self.hold).ok()),
-            )
-            .min()
+            .filter(after_confirmed),
+        );
+        wakes.extend(held(WakeSource::CoreEvent, self.core.next_event_at()));
+        wakes.extend(held(
+            WakeSource::CaParityOutput,
+            self.ca_parity.as_ref().and_then(|ca| ca.next_output()),
+        ));
+        wakes
     }
     fn advance_power_outputs(&mut self, through: SimTime) -> Result<()> {
         use crate::pin_power::Transition;
@@ -878,19 +938,194 @@ impl ActPinSession {
         let result = if staged.wsp.is_some() {
             staged.apply_joint(at, drives, outcomes, ecs, power_stable)
         } else {
-            staged.core.enqueue_ecc_reads(at, outcomes.to_vec())?;
-            staged.core.enqueue_ecs_cycles(at, ecs.to_vec())?;
-            staged.apply(at, drives, power_stable)
+            staged.apply(
+                at,
+                BufferedPinInput {
+                    drives: drives.to_vec(),
+                    outcomes: outcomes.to_vec(),
+                    ecs: ecs.to_vec(),
+                    power_stable,
+                },
+            )
         };
         if result.is_ok() || staged.stopped {
             *self = staged;
         }
         result
     }
-    fn apply(&mut self, at: SimTime, drives: &[PinDrive], power_stable: bool) -> Result<()> {
+    /// One timestamp of pin input enters the kernel as a Drive event; the
+    /// pipeline then runs as region stages (SPEC section 6): Resolve, Sample,
+    /// Evaluate, Commit and Audit at the same time and delta.
+    fn apply(&mut self, at: SimTime, input: BufferedPinInput) -> Result<()> {
         if self.stopped {
             return Err("ACT pin session stopped after violation".into());
         }
+        self.kernel
+            .schedule(at, crate::sim::Region::Drive, PinWork::Drive(input))?;
+        self.run_kernel(at, false)
+    }
+    /// Run pin work through `through` in kernel order. Each due wake or
+    /// input timestamp runs the region pipeline once at its own time, so the
+    /// result does not depend on how often the host polls; same-time input
+    /// and wakes share one pipeline. With `frontier`, a pipeline also runs at
+    /// `through` itself (the joint WSP path confirms through that time).
+    fn run_kernel(&mut self, through: SimTime, frontier: bool) -> Result<()> {
+        // The host may have changed component state since the last pipeline
+        // (e.g. wrapper operations handed to the core), so wakes are rebuilt
+        // from the current state before anything runs.
+        self.register_wakes()?;
+        let mut frontier_scheduled = false;
+        loop {
+            if frontier
+                && !frontier_scheduled
+                && self.kernel.next_at().is_none_or(|t| t > through)
+                && self.mission_until.is_none_or(|last| last < through)
+            {
+                frontier_scheduled = true;
+                self.kernel.schedule(
+                    through,
+                    crate::sim::Region::Drive,
+                    PinWork::Drive(BufferedPinInput::default()),
+                )?;
+            }
+            let Some(next) = self.kernel.next_at().filter(|t| *t <= through) else {
+                break;
+            };
+            let (key, work) = self.kernel.pop().expect("kernel nonempty");
+            // A malformed batch fails while routing and resolving drives: an
+            // input error the host may correct at the same timestamp, not a
+            // pipeline violation.
+            let input_stage =
+                matches!(work, PinWork::Drive(_) | PinWork::Stage(PinStage::Resolve));
+            let result = match work {
+                PinWork::Drive(input) => {
+                    if self.mission_until.is_some_and(|last| key.at <= last) {
+                        Err("pin input at an already processed timestamp".into())
+                    } else {
+                        self.core.enqueue_ecc_reads(key.at, input.outcomes)?;
+                        self.core.enqueue_ecs_cycles(key.at, input.ecs)?;
+                        let pending =
+                            self.stage.get_or_insert_with(|| StageContext::new(key.at));
+                        pending.drives.extend(input.drives);
+                        pending.power_stable |= input.power_stable;
+                        self.start_pipeline(key.at)
+                    }
+                }
+                PinWork::Wake { .. } => {
+                    if self.mission_until.is_some_and(|last| key.at <= last) {
+                        Ok(())
+                    } else {
+                        self.stage.get_or_insert_with(|| StageContext::new(key.at));
+                        self.start_pipeline(key.at)
+                    }
+                }
+                PinWork::Stage(stage) => self.run_stage(key.at, stage),
+            };
+            if let Err(error) = result {
+                self.stage = None;
+                self.kernel
+                    .retain(|_, w| !matches!(w, PinWork::Stage(_)));
+                if !input_stage {
+                    self.fail_pipeline(next, &error)?;
+                }
+                return Err(error);
+            }
+        }
+        self.register_wakes()
+    }
+    fn start_pipeline(&mut self, at: SimTime) -> Result<()> {
+        let pending = self.stage.as_mut().ok_or("internal: pin stage context missing")?;
+        if !pending.scheduled {
+            pending.scheduled = true;
+            self.kernel.schedule(
+                at,
+                crate::sim::Region::Resolve,
+                PinWork::Stage(PinStage::Resolve),
+            )?;
+        }
+        Ok(())
+    }
+    /// Replace the registered wakes by the components' current next work.
+    fn register_wakes(&mut self) -> Result<()> {
+        self.kernel.retain(|_, w| !matches!(w, PinWork::Wake { .. }));
+        let after = self.mission_until;
+        for (at, source, physical, confirm) in self.wake_sources() {
+            if after.is_some_and(|last| at <= last) {
+                continue;
+            }
+            self.kernel.schedule(
+                at,
+                crate::sim::Region::Completion,
+                PinWork::Wake {
+                    source,
+                    physical,
+                    confirm,
+                },
+            )?;
+        }
+        Ok(())
+    }
+    fn run_stage(&mut self, at: SimTime, stage: PinStage) -> Result<()> {
+        let next = match stage {
+            PinStage::Resolve => {
+                self.stage_resolve(at)?;
+                Some((crate::sim::Region::Sample, PinStage::Sample))
+            }
+            PinStage::Sample => {
+                self.stage_sample(at)?;
+                Some((crate::sim::Region::Evaluate, PinStage::Evaluate))
+            }
+            PinStage::Evaluate => {
+                self.stage_evaluate(at)?;
+                Some((crate::sim::Region::Commit, PinStage::Commit))
+            }
+            PinStage::Commit => {
+                self.stage_commit(at)?;
+                Some((crate::sim::Region::Audit, PinStage::Audit))
+            }
+            PinStage::Audit => {
+                self.stage_audit(at)?;
+                self.stage = None;
+                self.mission_until = Some(at);
+                self.register_wakes()?;
+                None
+            }
+        };
+        if let Some((region, stage)) = next {
+            self.kernel.schedule(at, region, PinWork::Stage(stage))?;
+        }
+        Ok(())
+    }
+    fn fail_pipeline(&mut self, at: SimTime, error: &str) -> Result<()> {
+        let error = error.to_string();
+            self.stopped = true;
+            self.assembler.invalidate_clock();
+            if let Some(column) = &mut self.column {
+                column.invalidate_clock();
+            }
+            self.pin_observations.push(Observation {
+                command: None,
+                at,
+                kind: "PinViolation".into(),
+                id: String::new(),
+                detail: error.clone(),
+                beat: None,
+                data_evidence: None,
+                index: None,
+            });
+            // A CK fault is a typed channel obligation failure in the common
+            // response, not only a pin-local violation string.
+            if let Some(fault) = self.clock.take_fault() {
+                self.core.fail_clock(fault)?;
+            }
+        Ok(())
+    }
+    /// Drive and Resolve regions: route controller drives and resolve buses;
+    /// sample the CA/CK receivers.
+    fn stage_resolve(&mut self, at: SimTime) -> Result<()> {
+        let pending = self.stage.as_mut().ok_or("internal: pin stage context missing")?;
+        let drives = std::mem::take(&mut pending.drives);
+        let drives = &drives[..];
         let mut control = Vec::new();
         let mut data: [Vec<PinDrive>; 2] = [Vec::new(), Vec::new()];
         for drive in drives {
@@ -939,6 +1174,18 @@ impl ActPinSession {
             self.data_buses[pc].resolve(at, updates)?;
         }
         let batch = self.sampler.advance(at, &control)?;
+        let pending = self.stage.as_mut().ok_or("internal: pin stage context missing")?;
+        pending.data = data;
+        pending.batch = Some(batch);
+        Ok(())
+    }
+    /// Sample region: initialization inputs, CK monitor, training/DCM inputs,
+    /// strobe receivers and the physical-edge ledger.
+    fn stage_sample(&mut self, at: SimTime) -> Result<()> {
+        let mut context = self.stage.take().ok_or("internal: pin stage context missing")?;
+        let power_stable = context.power_stable;
+        let data = std::mem::take(&mut context.data);
+        let batch = context.batch.take().ok_or("internal: pin batch missing")?;
         let result: Result<()> = (|| {
             let static_low = self.sampler.inspect("CK_t")?.value == crate::pins::Logic::Zero
                 && self.sampler.inspect("CK_c")?.value == crate::pins::Logic::One;
@@ -998,11 +1245,7 @@ impl ActPinSession {
                     return Err("initial PDX drive requires static WDQS; section 4.1 step 5".into());
                 }
             }
-            if self.initialization.ready_at.is_some_and(|t| t <= at) {
-                let ready = self.initialization.ready_at.take().unwrap();
-                self.initialization.completion_pending = true;
-                self.enqueue_initialization(ready, crate::lifecycle::InitAction::Complete)?;
-            }
+            self.complete_initialization_due(at)?;
             if self.init_output_at.is_some_and(|t| {
                 t.checked_add(self.hold)
                     .is_ok_and(|deadline| deadline <= at)
@@ -1094,8 +1337,8 @@ impl ActPinSession {
                 }
             }
             let mut physical_faults = vec![];
-            let mut physical_declarations = vec![];
-            let mut physical_read_declarations = vec![];
+            let physical_declarations = vec![];
+            let physical_read_declarations = vec![];
             let mut writes = std::collections::BTreeMap::<
                 SimTime,
                 Vec<crate::write_strobe::ReceivedWriteBeat>,
@@ -1215,6 +1458,23 @@ impl ActPinSession {
             for (time, inputs) in parities {
                 self.core.enqueue_sampled_parities(time, inputs)?;
             }
+            context.physical_faults = physical_faults;
+            context.physical_declarations = physical_declarations;
+            context.physical_read_declarations = physical_read_declarations;
+            Ok(())
+        })();
+        context.batch = Some(batch);
+        context.data = data;
+        self.stage = Some(context);
+        result
+    }
+    /// Evaluate region: decode sampled frames into core commands.
+    fn stage_evaluate(&mut self, at: SimTime) -> Result<()> {
+        let mut context = self.stage.take().ok_or("internal: pin stage context missing")?;
+        let batch = context.batch.take().ok_or("internal: pin batch missing")?;
+        let mut physical_declarations = std::mem::take(&mut context.physical_declarations);
+        let mut physical_read_declarations = std::mem::take(&mut context.physical_read_declarations);
+        let result: Result<()> = (|| {
             for mut frame in batch.frames {
                 if !self.initialization.mission() {
                     let static_wdqs = self.data_buses.iter().all(|bus| {
@@ -1641,6 +1901,21 @@ impl ActPinSession {
                 }
             }
 
+            Ok(())
+        })();
+        context.physical_declarations = physical_declarations;
+        context.physical_read_declarations = physical_read_declarations;
+        self.stage = Some(context);
+        result
+    }
+    /// Commit region: advance the core to the confirmed frontier, consume its
+    /// observations, deliver outputs and declare physical obligations.
+    fn stage_commit(&mut self, at: SimTime) -> Result<()> {
+        let mut context = self.stage.take().ok_or("internal: pin stage context missing")?;
+        let mut physical_faults = std::mem::take(&mut context.physical_faults);
+        let physical_declarations = std::mem::take(&mut context.physical_declarations);
+        let physical_read_declarations = std::mem::take(&mut context.physical_read_declarations);
+        let result: Result<()> = (|| {
             if self.wsp.is_some() && !physical_faults.is_empty() {
                 for (fault, _, pc) in physical_faults.drain(..) {
                     match fault.direction {
@@ -1675,6 +1950,9 @@ impl ActPinSession {
                 self.confirmed_until = Some(SimTime(confirmed));
                 let observations = self.core.drain_observations();
                 self.observe_wrapper(&observations)?;
+                // A ready time found in this commit at or before the current
+                // pipeline has no later wake; it is due now.
+                self.complete_initialization_due(at)?;
                 for observation in &observations {
                     if observation.kind == "CommandCommitted"
                         && let Some(record) = &observation.command
@@ -2044,40 +2322,29 @@ impl ActPinSession {
                     self.pin_observations.extend(observations);
                 }
             }
-            self.resolve_wrapper_faults(at)?;
-            let mut applied = None;
-            for (fault, message, _) in physical_faults {
-                if self.core.fail_physical_write(fault)? {
-                    applied.get_or_insert(message);
-                }
-            }
-            if let Some(message) = applied {
-                return Err(message);
-            }
             Ok(())
         })();
-        if let Err(error) = &result {
-            self.stopped = true;
-            self.assembler.invalidate_clock();
-            if let Some(column) = &mut self.column {
-                column.invalidate_clock();
-            }
-            self.pin_observations.push(Observation {
-                command: None,
-                at,
-                kind: "PinViolation".into(),
-                id: String::new(),
-                detail: error.clone(),
-                beat: None,
-                data_evidence: None,
-                index: None,
-            });
-            // A CK fault is a typed channel obligation failure in the common
-            // response, not only a pin-local violation string.
-            if let Some(fault) = self.clock.take_fault() {
-                self.core.fail_clock(fault)?;
-            }
-        }
+        context.physical_faults = physical_faults;
+        self.stage = Some(context);
         result
     }
+    /// Audit region: adjudicate deferred wrapper faults and apply the
+    /// physical failures found at this timestamp.
+    fn stage_audit(&mut self, at: SimTime) -> Result<()> {
+        let mut context = self.stage.take().ok_or("internal: pin stage context missing")?;
+        let physical_faults = std::mem::take(&mut context.physical_faults);
+        self.stage = Some(context);
+        self.resolve_wrapper_faults(at)?;
+        let mut applied = None;
+        for (fault, message, _) in physical_faults {
+            if self.core.fail_physical_write(fault)? {
+                applied.get_or_insert(message);
+            }
+        }
+        if let Some(message) = applied {
+            return Err(message);
+        }
+        Ok(())
+    }
+
 }

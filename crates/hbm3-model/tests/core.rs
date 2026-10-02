@@ -1,6 +1,6 @@
 use hbm3_model::{
     act::Catalog,
-    sim::{Input, Region, Scheduler},
+    sim::{EventKey, Input, Kernel, Region, Scheduler},
     types::{Address, SimDuration, SimTime},
 };
 fn input(id: &str, region: Region) -> Input {
@@ -158,4 +158,65 @@ fn delta_loop_guard_and_time_overflow() {
     );
     assert!(SimTime(u64::MAX).checked_add(SimDuration(1)).is_err());
     assert_eq!(SimTime(2).checked_add(SimDuration(3)).unwrap(), SimTime(5));
+}
+/// Kernel order under fixed-seed interleavings of scheduling and execution:
+/// events run in (time, delta, region, sequence) order; a same-time event in a
+/// later region stays in the executing delta, one in the same or an earlier
+/// region moves to the next delta; nothing runs before the executing event.
+#[test]
+fn kernel_orders_by_time_delta_region_under_random_interleaving() {
+    const REGIONS: [Region; 9] = [
+        Region::AsyncReset,
+        Region::Completion,
+        Region::Drive,
+        Region::Resolve,
+        Region::Sample,
+        Region::Evaluate,
+        Region::Commit,
+        Region::Audit,
+        Region::Wrapper,
+    ];
+    for seed in 1..=64u64 {
+        let mut state = seed;
+        let mut next = |n: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let mut k = Kernel::<u32>::default();
+        for i in 0..8 {
+            k.schedule(SimTime(next(4)), REGIONS[next(9) as usize], i)
+                .unwrap();
+        }
+        let mut last: Option<EventKey> = None;
+        let mut executed = 0;
+        while let Some((key, _)) = k.pop() {
+            if let Some(previous) = &last {
+                assert!(*previous < key, "seed {seed}: {previous:?} then {key:?}");
+            }
+            if executed < 200 && next(2) == 0 {
+                let region = REGIONS[next(9) as usize];
+                let at = SimTime(key.at.0 + next(2));
+                let scheduled = k.schedule(at, region, 0).unwrap();
+                let expected = if at == key.at {
+                    key.delta + u32::from(region <= key.region)
+                } else {
+                    0
+                };
+                assert_eq!(scheduled.delta, expected, "seed {seed}");
+            }
+            if key.at.0 > 0 {
+                assert!(k.schedule(SimTime(key.at.0 - 1), Region::Wrapper, 0).is_err());
+            }
+            executed += 1;
+            last = Some(key);
+        }
+        if let Some(last) = last {
+            k.seal(last.at);
+            assert!(k.schedule(last.at, Region::Wrapper, 0).is_err());
+            k.schedule(SimTime(last.at.0 + 1), Region::AsyncReset, 0)
+                .unwrap();
+        }
+    }
 }

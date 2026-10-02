@@ -627,10 +627,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-11\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-12\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-11\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-12\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -2084,158 +2084,39 @@ impl Simulator {
         Ok(())
     }
     pub fn run_until(&mut self, at: SimTime) -> Result<()> {
+        self.open_through(at)?;
+        self.seal(at)
+    }
+    fn ensure_running(&self) -> Result<()> {
         if self.stopped {
             return Err("simulation stopped after violation".into());
         }
         if self.paused_after_report.is_some() {
             return Err("simulation paused after non-rejecting diagnostic".into());
         }
+        Ok(())
+    }
+    /// Co-simulation step (internal): run every event through `at` but keep
+    /// `at` open, so a peer's zero-delay reaction can still enter later
+    /// deltas of the same time. `run_until` is `open_through` then `seal`.
+    pub(crate) fn open_through(&mut self, at: SimTime) -> Result<()> {
+        self.ensure_running()?;
         if at.0 < self.now || self.closed.is_some_and(|t| at.0 < t) {
             return Err("cannot run backwards".into());
         }
         while self.queue.next_at().is_some_and(|t| t.0 <= at.0) {
-            let (key, event) = self.queue.pop().expect("queue nonempty");
-            let time = key.at.0;
-            let mut events = vec![event];
-            // A decode region is one group: its commands share one snapshot.
-            if key.region == Region::Evaluate {
-                while let Some(peer) = self.queue.pop_peer(&key) {
-                    events.push(peer);
-                }
-            }
-            self.now = time;
-            self.contracts
-                .retire_completed(SimTime(time.saturating_sub(self.ck())));
-            self.retain_bounded()?;
-            // Failed candidates roll back their own proposed effects. Input
-            // evidence for already accepted operations has a separate commit
-            // boundary, so an unrelated new command cannot erase a valid beat.
-            // Evidence for work the device already cancelled (reset or a
-            // destructive wrapper access) is ignored, as the pin receivers
-            // ignore the rest of an old train (SPEC section 6 same-time
-            // policy; section 4.3 lets inputs be undefined during reset).
-            // Only well-formed evidence at the cancelled slot's own time
-            // qualifies, so the rule does not depend on plan retention and
-            // never hides a malformed, mistimed or misdirected input.
-            if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_mut_slice() {
-                let cancelled_slot = |id: &str, index: u8, parity: bool| {
-                    self.contracts.get(id).is_ok_and(|plan| {
-                        plan.is_write()
-                            && plan.cancellation.is_some()
-                            && plan.obligations.get(index as usize).is_some_and(|o| {
-                                o.parity.is_some() == parity
-                                    && o.at.0 == time
-                                    && matches!(
-                                        o.status,
-                                        crate::contracts::Status::Cancelled { .. }
-                                    )
-                            })
-                    })
-                };
-                let mut ignored = vec![];
-                batch.writes.retain(|w| {
-                    let ignore = w.beat.metadata.is_none_or(|md| md.validate().is_ok())
-                        && cancelled_slot(&w.transfer, w.index, false);
-                    if ignore {
-                        ignored.push((w.transfer.clone(), w.index));
-                    }
-                    !ignore
-                });
-                batch.parities.retain(|p| {
-                    let index = p.index.saturating_add(8);
-                    let ignore = cancelled_slot(&p.transfer, index, true);
-                    if ignore {
-                        ignored.push((p.transfer.clone(), index));
-                    }
-                    !ignore
-                });
-                for (transfer, index) in ignored {
-                    self.now = time;
-                    self.observe(
-                        "InputIgnoredAfterCancellation",
-                        &transfer,
-                        "evidence at a cancelled slot's own time; no obligation remains".into(),
-                        None,
-                        Some(index),
-                    );
-                }
-            }
-            let causes = events.iter().flat_map(Event::causes).collect();
-            let input_result = match events.as_slice() {
-                [Event::Batch(batch) | Event::PinBatch(batch)] => self.contracts.receive_batch(
-                    SimTime(time),
-                    batch
-                        .writes
-                        .iter()
-                        .map(|w| (w.transfer.as_str(), w.index, w.beat)),
-                    self.config.raw().transfer_failure_policy,
-                ),
-                [Event::SampledParities { at, inputs }] => self
-                    .contracts
-                    .receive_sampled_parities(*at, inputs)
-                    .map(|_| vec![]),
-                [Event::SampledWrites { at, beats }] => self.contracts.receive_sampled_batch(
-                    *at,
-                    beats,
-                    self.config.raw().transfer_failure_policy,
-                ),
-                _ => Ok(vec![]),
-            };
-            let input_result = input_result.and_then(|failures| {
-                if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_slice() {
-                    self.contracts
-                        .receive_parities(SimTime(time), &batch.parities)?;
-                    self.receive_ecc_reads(SimTime(time), &batch.ecc_reads)?;
-                    self.receive_ecs_cycles(SimTime(time), &batch.ecs_cycles)?;
-                }
-                Ok(failures)
-            });
-            // Accepted-transfer failures commit before candidate rollback,
-            // just like valid evidence for already accepted operations.
-            let input_result = match input_result {
-                Ok(failures) => {
-                    let mut fatal = None;
-                    for failure in failures {
-                        if let Err(error) = self.handle_failure(failure, vec![])
-                            && fatal.is_none()
-                        {
-                            fatal = Some(error);
-                        }
-                    }
-                    if let Some(error) = fatal {
-                        return Err(error);
-                    }
-                    Ok(())
-                }
-                Err(failure) => Err(failure),
-            };
-            let backup = self.clone();
-            let result = (|| {
-                input_result?;
-                if key.region == Region::Evaluate {
-                    let commands = events
-                        .into_iter()
-                        .map(|event| match event {
-                            Event::Decode(issued) => Ok(issued),
-                            _ => Err(Failure::internal("internal: non-command in decode region")),
-                        })
-                        .collect::<ExecutionResult<Vec<_>>>()?;
-                    return self.commit_decodes(commands);
-                }
-                for event in events {
-                    self.execute(event)?;
-                }
-                Ok::<(), Failure>(())
-            })();
-            if let Err(failure) = result {
-                *self = backup;
-                self.handle_failure(failure, causes)?;
-            }
-            // Reports reach this boundary only after their effects committed.
-            // Pausing the host neither rolls back nor rejects the operation.
-            if self.paused_after_report.is_some() {
-                return Err("simulation paused after non-rejecting diagnostic".into());
-            }
+            self.step_group()?;
+        }
+        Ok(())
+    }
+    /// Close every time through `at`; later input must be strictly after it.
+    pub(crate) fn seal(&mut self, at: SimTime) -> Result<()> {
+        self.ensure_running()?;
+        if at.0 < self.now || self.closed.is_some_and(|t| at.0 < t) {
+            return Err("cannot seal before the current frontier".into());
+        }
+        if self.queue.next_at().is_some_and(|t| t <= at) {
+            return Err("cannot seal a time with pending events".into());
         }
         self.closed = Some(at.0);
         self.queue.seal(at);
@@ -2243,6 +2124,154 @@ impl Simulator {
         self.contracts
             .retire_completed(SimTime(at.0.saturating_sub(self.ck())));
         self.retain_bounded()?;
+        Ok(())
+    }
+    /// Execute the earliest event group: one event, or a whole decode
+    /// region of one delta (its commands share one snapshot).
+    pub(crate) fn step_group(&mut self) -> Result<()> {
+        self.ensure_running()?;
+        let (key, event) = self.queue.pop().ok_or("no pending event")?;
+        let time = key.at.0;
+        let mut events = vec![event];
+        // A decode region is one group: its commands share one snapshot.
+        if key.region == Region::Evaluate {
+            while let Some(peer) = self.queue.pop_peer(&key) {
+                events.push(peer);
+            }
+        }
+        self.now = time;
+        self.contracts
+            .retire_completed(SimTime(time.saturating_sub(self.ck())));
+        self.retain_bounded()?;
+        // Failed candidates roll back their own proposed effects. Input
+        // evidence for already accepted operations has a separate commit
+        // boundary, so an unrelated new command cannot erase a valid beat.
+        // Evidence for work the device already cancelled (reset or a
+        // destructive wrapper access) is ignored, as the pin receivers
+        // ignore the rest of an old train (SPEC section 6 same-time
+        // policy; section 4.3 lets inputs be undefined during reset).
+        // Only well-formed evidence at the cancelled slot's own time
+        // qualifies, so the rule does not depend on plan retention and
+        // never hides a malformed, mistimed or misdirected input.
+        if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_mut_slice() {
+            let cancelled_slot = |id: &str, index: u8, parity: bool| {
+                self.contracts.get(id).is_ok_and(|plan| {
+                    plan.is_write()
+                        && plan.cancellation.is_some()
+                        && plan.obligations.get(index as usize).is_some_and(|o| {
+                            o.parity.is_some() == parity
+                                && o.at.0 == time
+                                && matches!(
+                                    o.status,
+                                    crate::contracts::Status::Cancelled { .. }
+                                )
+                        })
+                })
+            };
+            let mut ignored = vec![];
+            batch.writes.retain(|w| {
+                let ignore = w.beat.metadata.is_none_or(|md| md.validate().is_ok())
+                    && cancelled_slot(&w.transfer, w.index, false);
+                if ignore {
+                    ignored.push((w.transfer.clone(), w.index));
+                }
+                !ignore
+            });
+            batch.parities.retain(|p| {
+                let index = p.index.saturating_add(8);
+                let ignore = cancelled_slot(&p.transfer, index, true);
+                if ignore {
+                    ignored.push((p.transfer.clone(), index));
+                }
+                !ignore
+            });
+            for (transfer, index) in ignored {
+                self.now = time;
+                self.observe(
+                    "InputIgnoredAfterCancellation",
+                    &transfer,
+                    "evidence at a cancelled slot's own time; no obligation remains".into(),
+                    None,
+                    Some(index),
+                );
+            }
+        }
+        let causes = events.iter().flat_map(Event::causes).collect();
+        let input_result = match events.as_slice() {
+            [Event::Batch(batch) | Event::PinBatch(batch)] => self.contracts.receive_batch(
+                SimTime(time),
+                batch
+                    .writes
+                    .iter()
+                    .map(|w| (w.transfer.as_str(), w.index, w.beat)),
+                self.config.raw().transfer_failure_policy,
+            ),
+            [Event::SampledParities { at, inputs }] => self
+                .contracts
+                .receive_sampled_parities(*at, inputs)
+                .map(|_| vec![]),
+            [Event::SampledWrites { at, beats }] => self.contracts.receive_sampled_batch(
+                *at,
+                beats,
+                self.config.raw().transfer_failure_policy,
+            ),
+            _ => Ok(vec![]),
+        };
+        let input_result = input_result.and_then(|failures| {
+            if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_slice() {
+                self.contracts
+                    .receive_parities(SimTime(time), &batch.parities)?;
+                self.receive_ecc_reads(SimTime(time), &batch.ecc_reads)?;
+                self.receive_ecs_cycles(SimTime(time), &batch.ecs_cycles)?;
+            }
+            Ok(failures)
+        });
+        // Accepted-transfer failures commit before candidate rollback,
+        // just like valid evidence for already accepted operations.
+        let input_result = match input_result {
+            Ok(failures) => {
+                let mut fatal = None;
+                for failure in failures {
+                    if let Err(error) = self.handle_failure(failure, vec![])
+                        && fatal.is_none()
+                    {
+                        fatal = Some(error);
+                    }
+                }
+                if let Some(error) = fatal {
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Err(failure) => Err(failure),
+        };
+        let backup = self.clone();
+        let result = (|| {
+            input_result?;
+            if key.region == Region::Evaluate {
+                let commands = events
+                    .into_iter()
+                    .map(|event| match event {
+                        Event::Decode(issued) => Ok(issued),
+                        _ => Err(Failure::internal("internal: non-command in decode region")),
+                    })
+                    .collect::<ExecutionResult<Vec<_>>>()?;
+                return self.commit_decodes(commands);
+            }
+            for event in events {
+                self.execute(event)?;
+            }
+            Ok::<(), Failure>(())
+        })();
+        if let Err(failure) = result {
+            *self = backup;
+            self.handle_failure(failure, causes)?;
+        }
+        // Reports reach this boundary only after their effects committed.
+        // Pausing the host neither rolls back nor rejects the operation.
+        if self.paused_after_report.is_some() {
+            return Err("simulation paused after non-rejecting diagnostic".into());
+        }
         Ok(())
     }
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {
@@ -4714,5 +4743,70 @@ mod background_tests {
         assert!(s.run_until(SimTime(106_000_000)).is_err());
         assert_eq!(s.inspect().ecs_effects.len(), 1);
         assert!(s.contracts.ecs_effect("fresh").is_none());
+    }
+}
+
+#[cfg(test)]
+mod cosim_tests {
+    use super::*;
+    fn sim() -> Simulator {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        Simulator::new(config.validate().unwrap())
+    }
+    fn activate(at: u64, id: &str) -> InputBatch {
+        InputBatch {
+            at: SimTime(at),
+            commands: vec![CommandInput {
+                id: id.into(),
+                command: Command::Activate {
+                    bank: BankKey {
+                        pc: 0,
+                        sid: 0,
+                        bank: 0,
+                    },
+                    row: 1,
+                },
+            }],
+            writes: vec![],
+            parities: vec![],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+        }
+    }
+    /// An opened time has run its events but still accepts a peer's
+    /// zero-delay reaction (in a later delta); sealing closes it exactly as
+    /// `run_until` does.
+    #[test]
+    fn open_then_seal_matches_run_until_and_keeps_the_time_open() {
+        let at = 1_000_000;
+        let mut opened = sim();
+        let mut closed = sim();
+        for s in [&mut opened, &mut closed] {
+            s.enqueue_batch(activate(at, "act")).unwrap();
+        }
+        opened.open_through(SimTime(at)).unwrap();
+        assert!(opened.inspect().closed_through.is_none_or(|t| t < SimTime(at)));
+        assert_eq!(opened.inspect().now, SimTime(at));
+        let reaction = opened
+            .queue
+            .schedule(SimTime(at), Region::Sample, Event::Batch(InputBatch {
+                commands: vec![],
+                ..activate(at, "unused")
+            }))
+            .unwrap();
+        // The ACT decoded in Evaluate; a Sample reaction runs in the next delta.
+        assert_eq!(reaction.delta, 1);
+        assert!(opened.seal(SimTime(at)).is_err(), "pending events block the seal");
+        opened.open_through(SimTime(at)).unwrap();
+        opened.seal(SimTime(at)).unwrap();
+        closed.run_until(SimTime(at)).unwrap();
+        assert_eq!(opened.inspect().closed_through, Some(SimTime(at)));
+        assert!(opened.enqueue_batch(activate(at, "late")).is_err());
+        assert!(opened.seal(SimTime(at - 1)).is_err(), "frontiers never move back");
+        assert_eq!(
+            serde_json::to_value(opened.inspect()).unwrap(),
+            serde_json::to_value(closed.inspect()).unwrap()
+        );
     }
 }

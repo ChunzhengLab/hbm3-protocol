@@ -284,6 +284,30 @@ fn reset_startup_without_physical_wsp_uses_the_same_initialization_path() {
     assert_eq!(s.inspect_core().initialization, InitState::Ready);
     known_reads(&log, EXIT + 258 * NS);
 }
+/// A ready time the pin path can only learn after the core has closed it
+/// (tMOD no longer than the MRS decode offset plus the input hold) must not
+/// leave initialization silently stuck in AwaitMrs.
+#[test]
+fn initialization_ready_before_the_confirmation_frontier_is_an_explicit_error() {
+    let (_, mut e, until) = fixture(true);
+    let mut c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap();
+    c.wsp = None;
+    c.features.retain(|f| f != "mbist");
+    c.mrs.as_mut().unwrap().mode_delay.value = 500_000;
+    for i in e.values_mut() {
+        i.drives.retain(|d| {
+            !matches!(
+                d.pin.as_str(),
+                "WRCK" | "SelectWIR" | "CaptureWR" | "ShiftWR" | "UpdateWR" | "WSI"
+            )
+        });
+    }
+    let mut s = session(c);
+    let err = run(&mut s, e, until, &mut Log::default()).unwrap_err();
+    assert!(err.contains("confirmation frontier"), "{err}");
+    assert_ne!(s.inspect_core().initialization, InitState::Ready);
+}
 #[test]
 fn initialization_counterexamples_do_not_manufacture_timing_or_strobe_evidence() {
     for case in 0..9 {

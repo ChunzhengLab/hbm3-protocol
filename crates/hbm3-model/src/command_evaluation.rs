@@ -65,7 +65,7 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-34");
+        hash.update(b"hbm3-command-view-35");
         hash.update(bincode::serialize(&self.test_port).map_err(|e| e.to_string())?);
         hash.update(bincode::serialize(&self.ecs.modes_locked).map_err(|e| e.to_string())?);
         hash.update(bincode::serialize(&self.ecc_test.pairs).map_err(|e| e.to_string())?);
@@ -96,7 +96,9 @@ impl Simulator {
                 self.report_policy,
                 &self.auto_ids,
                 &self.refresh_rounds,
-                &self.refresh_accounting,
+                &self
+                    .project_refresh_accounting(self.now)
+                    .expect("valid committed refresh projection"),
                 &self.mrs_windows,
                 &self.wrapper_mode_update,
                 self.self_refresh_entered,
@@ -1050,10 +1052,11 @@ impl Simulator {
                     .collect(),
                 Event::Decode(i) => vec![(i.start, i.id.as_str(), &i.command)],
                 Event::RefreshAudit => {
+                    let refresh_current = self.project_refresh_accounting(time)?;
                     let accounting = if time == end {
-                        refresh_after.or(self.refresh_accounting.as_ref())
+                        refresh_after.or(refresh_current.as_ref())
                     } else {
-                        self.refresh_accounting.as_ref()
+                        refresh_current.as_ref()
                     };
                     if accounting.is_some_and(|a| a.check(time).is_err()) {
                         gate(

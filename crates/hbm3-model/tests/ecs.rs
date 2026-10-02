@@ -781,14 +781,12 @@ fn shared_refab_fact_supplies_debt_and_ecs_while_other_pc_reads_in_parallel() {
         ),
         ("scrub", "ref0", Status::Confirmed)
     );
-    assert_eq!(effect.binding, fact.ecs.clone().unwrap());
+    assert_eq!(effect.trigger, fact.operation);
+    assert_eq!(effect.scan, fact.ecs_scan);
     for obligation in view.refresh_obligations {
         assert_eq!(obligation.serviced, u64::from(obligation.bank.pc == 0));
         assert_eq!(
-            obligation
-                .service_dependency
-                .as_ref()
-                .map(|f| f.operation.as_str()),
+            obligation.service_dependency.as_deref(),
             (obligation.bank.pc == 0).then_some("ref0")
         );
     }
@@ -903,8 +901,19 @@ fn accepted_ecs_opportunity_keeps_its_modes_after_legal_wrapper_update() {
     s.run_until(SimTime(105 * CK)).unwrap();
     assert_eq!(s.read_memory(address(0)), data(500));
     let effect = &s.inspect().ecs_effects[0];
-    assert_eq!(effect.binding.mr9, 0x73);
-    assert!(effect.binding.evidence.parameters.iter().any(|p|p.name=="ECSCEM" && p.value==1 && matches!(&p.origin,
+    assert_eq!(
+        s.inspect()
+            .background_facts
+            .iter()
+            .find(|f| f.operation == effect.trigger)
+            .unwrap()
+            .ecs
+            .as_ref()
+            .unwrap()
+            .mr9,
+        0x73
+    );
+    assert!(s.inspect().background_facts.iter().find(|f| f.operation == effect.trigger).unwrap().ecs.as_ref().unwrap().evidence.parameters.iter().any(|p|p.name=="ECSCEM" && p.value==1 && matches!(&p.origin,
         ParameterOrigin::ModeRegister {address:9, encoded:0x73,programming:Some(event),..} if event.operation=="mode")));
 }
 #[test]
@@ -916,10 +925,7 @@ fn sre_fact_suspends_existing_debt_and_snapshot_restores_ecs_and_resumed_deadlin
     let paused = s.inspect();
     for obligation in &paused.refresh_obligations {
         assert_eq!(obligation.paused_at, Some(SimTime(800 * CK)));
-        assert_eq!(
-            obligation.pause_dependency.as_ref().unwrap().operation,
-            "sre-fact"
-        );
+        assert_eq!(obligation.pause_dependency.as_deref().unwrap(), "sre-fact");
         assert_eq!(obligation.status, Status::Planned);
     }
     assert_eq!(

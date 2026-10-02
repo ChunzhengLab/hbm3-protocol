@@ -104,13 +104,14 @@ struct Ledger {
     serviced: u64,
     last: u64,
     recent: std::collections::VecDeque<u64>,
-    service_dependency: Option<crate::contracts::BackgroundFact>,
+    service_dependency: Option<String>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RefreshAccounting {
     paused: Option<u64>,
-    pause_dependency: Option<crate::contracts::BackgroundFact>,
+    pause_dependency: Option<String>,
     epoch: u64,
+    base_epoch: u64,
     interval: u64,
     banks: BTreeMap<BankKey, Ledger>,
 }
@@ -143,8 +144,8 @@ pub struct RefreshObligation {
     pub serviced: u64,
     pub deadline: Option<crate::types::SimTime>,
     pub paused_at: Option<crate::types::SimTime>,
-    pub pause_dependency: Option<crate::contracts::BackgroundFact>,
-    pub service_dependency: Option<crate::contracts::BackgroundFact>,
+    pub pause_dependency: Option<String>,
+    pub service_dependency: Option<String>,
     pub owner: crate::contracts::Responsibility,
     pub status: crate::contracts::Status,
     pub evidence: crate::contracts::RuleRef,
@@ -189,6 +190,7 @@ impl RefreshAccounting {
             paused: None,
             pause_dependency: None,
             epoch,
+            base_epoch: epoch,
             interval,
             banks,
         })
@@ -410,7 +412,7 @@ impl RefreshAccounting {
                 next.banks
                     .get_mut(target)
                     .ok_or("unknown refresh target")?
-                    .service_dependency = Some(fact.clone());
+                    .service_dependency = Some(fact.operation.clone());
             }
         }
         Ok((next, violations))
@@ -423,7 +425,7 @@ impl RefreshAccounting {
             return Err("refresh suspension requires active channel execution fact".into());
         }
         self.pause(fact.started.0)?;
-        self.pause_dependency = Some(fact.clone());
+        self.pause_dependency = Some(fact.operation.clone());
         Ok(())
     }
     pub(crate) fn resume_from(
@@ -432,7 +434,7 @@ impl RefreshAccounting {
         at: crate::types::SimTime,
     ) -> Result<()> {
         if self.pause_dependency.as_ref().is_none_or(|dependency| {
-            dependency.operation != fact.operation || dependency.started != fact.started
+            dependency != &fact.operation || self.paused != Some(fact.started.0)
         }) || fact.status != crate::contracts::Status::Planned
         {
             return Err("refresh resume requires matching active suspension fact".into());
@@ -478,5 +480,66 @@ impl RefreshAccounting {
             .checked_sub(self.epoch)
             .ok_or("time before refresh epoch")?;
         Ok((elapsed / self.interval).saturating_sub(l.serviced))
+    }
+}
+
+impl RefreshAccounting {
+    #[cfg(test)]
+    pub(crate) fn interval_value(&self) -> u64 {
+        self.interval
+    }
+    /// The native arithmetic is a projection of committed facts, never an
+    /// independent supply/notification ledger. Rebuild also repairs any lost
+    /// consumer cache update and keeps referenced facts authoritative.
+    pub(crate) fn rebuilt(&self, facts: &crate::contracts::Ledger, at: u64) -> Result<Self> {
+        use crate::contracts::{BackgroundKind, Status};
+        let mut next = Self::new(
+            self.base_epoch,
+            self.interval,
+            self.banks.keys().copied().collect(),
+        )?;
+        let mut events = vec![];
+        for fact in facts
+            .background_facts()
+            .filter(|f| f.started.0 >= self.base_epoch && f.started.0 <= at)
+        {
+            if !fact.refresh_targets.is_empty() {
+                events.push((fact.started.0, 1u8, fact));
+            }
+            if fact.suspends_external_refresh {
+                events.push((fact.started.0, 2u8, fact));
+                let end = match fact.status {
+                    Status::Cancelled { at, .. } => Some(at),
+                    _ => fact.until,
+                };
+                if let Some(end) = end.filter(|end| end.0 <= at) {
+                    events.push((end.0, 0u8, fact));
+                }
+            }
+        }
+        events.sort_by(|a, b| (a.0, a.1, &a.2.operation).cmp(&(b.0, b.1, &b.2.operation)));
+        for (time, action, fact) in events {
+            match action {
+                0 => next.resume(time)?,
+                1 => {
+                    next.service(time, &fact.refresh_targets)?;
+                    for bank in &fact.refresh_targets {
+                        next.banks
+                            .get_mut(bank)
+                            .ok_or("unknown committed refresh target")?
+                            .service_dependency = Some(fact.operation.clone());
+                    }
+                }
+                _ => {
+                    if fact.kind == BackgroundKind::EccEngineTest {
+                        next.freeze_for_ecc_test(time)?;
+                    } else {
+                        next.pause(time)?;
+                    }
+                    next.pause_dependency = Some(fact.operation.clone());
+                }
+            }
+        }
+        Ok(next)
     }
 }

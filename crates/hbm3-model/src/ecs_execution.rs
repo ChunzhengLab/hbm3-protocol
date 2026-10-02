@@ -45,6 +45,9 @@ impl Simulator {
         let mut effects = vec![];
         for cycle in cycles {
             cycle.validate()?;
+            if self.contracts.ecs_effect(&cycle.id).is_some() {
+                return Err("duplicate ECS cycle".into());
+            }
             cycle
                 .address
                 .validate(&catalog, &self.config.raw().density_code)?;
@@ -58,7 +61,7 @@ impl Simulator {
                 at,
                 address: cycle.address,
                 status: crate::contracts::Status::Confirmed,
-                binding: binding.clone(),
+                scan: self.contracts.active_ecs_scan().map(|scan| scan.id.clone()),
                 vendor_source: cycle.source.clone(),
             });
             if !memory.contains(cycle.address)
@@ -149,22 +152,17 @@ impl Simulator {
 
 impl Simulator {
     pub(super) fn cancel_ecs_scan(&mut self, reason: &str) -> Result<()> {
-        if let Some(mut scan) = self.ecs.scan.take() {
-            scan.view.status = crate::contracts::Status::Cancelled {
-                at: SimTime(self.now),
-                reason: reason.into(),
-            };
-            self.ecs.last_cancelled_scan = Some(scan.view.clone());
+        if let Some(view) = self.contracts.cancel_ecs_scan(SimTime(self.now), reason) {
             self.observe(
                 "EcsScanCancelled",
                 "ECS",
-                serde_json::to_string(&scan.view).map_err(|e| e.to_string())?,
+                serde_json::to_string(&view).map_err(|e| e.to_string())?,
                 None,
                 None,
             );
         }
         self.queue
-            .retain(|_, event| !matches!(event, Event::EcsScanDue));
+            .retain(|_, event| !matches!(event, Event::EcsScanDue { .. }));
         Ok(())
     }
     /// Scan checkpoints use complete timestamp boundaries. This fixed-window
@@ -179,10 +177,9 @@ impl Simulator {
             && modes & 0x30 != 0
             && !crate::ecc_test::enabled(Some(modes));
         if self
-            .ecs
-            .scan
-            .as_ref()
-            .is_some_and(|s| enabled && s.view.modes == modes & 0x30)
+            .contracts
+            .active_ecs_scan()
+            .is_some_and(|s| enabled && s.modes == modes & 0x30)
         {
             return Ok(());
         }
@@ -196,38 +193,34 @@ impl Simulator {
                 self.test_port.supported_sids,
                 modes,
             )?;
-            scan.view.evidence.parameters.extend(
+            scan.evidence.parameters.extend(
                 self.registers
                     .column_parameters(&self.config)
                     .into_iter()
                     .filter(|p| matches!(p.name.as_str(), "ECSREF" | "ECSSRF" | "ECSCEM")),
             );
-            if let Some(fact) = self.contracts.active_self_refresh() {
-                scan.suspend(SimTime(self.now));
-                scan.view.suspension_dependency = Some(fact.operation.clone());
-            }
-            let deadline = scan.view.deadline;
+            let deadline = scan.deadline;
+            let id = self.contracts.start_ecs_scan(scan)?;
+            let view = self
+                .contracts
+                .ecs_scan_view(self.contracts.active_ecs_scan().unwrap(), SimTime(self.now))
+                .0;
             self.observe(
                 "EcsScanStarted",
                 "ECS",
-                serde_json::to_string(&scan.view).map_err(|e| e.to_string())?,
+                serde_json::to_string(&view).map_err(|e| e.to_string())?,
                 None,
                 None,
             );
-            self.ecs.scan = Some(scan);
-            self.schedule(deadline.0, 4, Event::EcsScanDue)?;
+            self.schedule(deadline.0, 4, Event::EcsScanDue { scan: id })?;
         }
         Ok(())
     }
-    pub(super) fn audit_ecs_scan(&mut self) -> Result<()> {
-        let Some(scan) = self.ecs.scan.take() else {
+    pub(super) fn audit_ecs_scan(&mut self, id: &str) -> Result<()> {
+        let assessments = self.contracts.finish_ecs_scan(id, SimTime(self.now))?;
+        if assessments.is_empty() {
             return Ok(());
-        };
-        if scan.view.deadline != SimTime(self.now) {
-            return Err("internal ECS scan deadline mismatch".into());
         }
-        let assessments = scan.assessments(SimTime(self.now));
-        self.ecs.last_scan = assessments.clone();
         self.synchronize_ecs_scan()?;
         for assessment in assessments {
             self.observe(

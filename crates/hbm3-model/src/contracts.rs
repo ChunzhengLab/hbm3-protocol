@@ -426,7 +426,13 @@ pub(crate) struct Ledger {
     physical_timing: BTreeMap<String, crate::write_strobe::WriteStrobeConfig>,
     background: BTreeMap<String, BackgroundFact>,
     self_refresh_fact: Option<String>,
+    ecc_test_fact: Option<String>,
     ecs_effects: BTreeMap<String, EcsEffectFact>,
+    ecs_scans: BTreeMap<String, crate::ecs::Scan>,
+    active_ecs_scan: Option<String>,
+    last_ecs_scan: Option<String>,
+    last_cancelled_ecs_scan: Option<String>,
+    next_ecs_scan: u64,
 }
 impl Ledger {
     /// Retire only proven completion, not elapsed deadlines. One completed
@@ -1730,8 +1736,10 @@ impl Ledger {
         Ok(roots)
     }
     pub fn cancel_pending(&mut self, at: SimTime, reason: &str) -> Vec<String> {
+        self.cancel_ecs_scan(at, reason);
         let mut cancelled = vec![];
         self.self_refresh_fact = None;
+        self.ecc_test_fact = None;
         for fact in self.background.values_mut() {
             if fact.status == Status::Planned {
                 fact.status = Status::Cancelled {

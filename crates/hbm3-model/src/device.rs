@@ -207,7 +207,9 @@ enum Event {
     EccReads(Vec<crate::ecc::ReadOutcome>),
     EcsCycles(Vec<crate::ecs::Cycle>),
     EcsPeriod,
-    EcsScanDue,
+    EcsScanDue {
+        scan: String,
+    },
     BackgroundDone {
         operation: String,
     },
@@ -562,10 +564,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-04\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-05\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-04\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-05\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -630,7 +632,8 @@ impl Simulator {
             physical_edges: self.contracts.physical_edges().cloned().collect(),
             physical_samples: self.contracts.physical_sample_views(),
             refresh_obligations: self
-                .refresh_accounting
+                .project_refresh_accounting(self.now)
+                .expect("valid committed refresh projection")
                 .as_ref()
                 .map_or_else(Vec::new, |ledger| {
                     ledger.obligations(self.now, &self.refresh_obligation_rule())
@@ -640,7 +643,7 @@ impl Simulator {
             ecc_test_pairs: self.ecc_test.pairs.clone(),
             background_facts: self.contracts.background_facts().cloned().collect(),
             ecs_effects: self.contracts.ecs_effects().cloned().collect(),
-            ecs: self.ecs.view(),
+            ecs: self.ecs.view(&self.contracts, SimTime(self.now)),
             raa: self.config.raw().rfm.as_ref().map(|_| {
                 self.raa.view(
                     self.rfm_level(),
@@ -1758,7 +1761,7 @@ impl Simulator {
             }
             Event::EccReads(outcomes) => self.receive_ecc_reads(SimTime(self.now), &outcomes),
             Event::EcsCycles(cycles) => self.receive_ecs_cycles(SimTime(self.now), &cycles),
-            Event::EcsScanDue => self.audit_ecs_scan().map_err(Failure::internal),
+            Event::EcsScanDue { scan } => self.audit_ecs_scan(&scan).map_err(Failure::internal),
             Event::BackgroundDone { operation } => {
                 if self
                     .contracts
@@ -1820,7 +1823,7 @@ impl Simulator {
                 Ok(())
             }
             Event::RefreshAudit => {
-                let Some(accounting) = &self.refresh_accounting else {
+                let Some(accounting) = self.project_refresh_accounting(self.now)? else {
                     return Ok(());
                 };
                 let violations = accounting
@@ -2223,9 +2226,8 @@ impl Simulator {
         // No reset result can revive a cancelled scan or its scheduled audit.
         self.cancel_ecs_scan(reason)
             .expect("serializable ECS cancellation");
-        let cancelled_scan = self.ecs.last_cancelled_scan.clone();
         self.ecs = crate::ecs::EcsState::new();
-        self.ecs.last_cancelled_scan = cancelled_scan;
+        self.contracts.reset_ecs_assessment();
         self.sync_ecs_log();
         self.derr_windows.clear();
         self.reset_derr();
@@ -3031,11 +3033,9 @@ impl Simulator {
         }
         self.history.extend(prepared.history);
         self.observations.extend(prepared.observations);
+        let background_changed = background.is_some() || background_exit.is_some();
         if let Some(fact) = background {
             self.contracts.commit_background(fact.clone())?;
-            if let Some(scan) = &mut self.ecs.scan {
-                scan.observe_background(&fact)?;
-            }
             self.observe(
                 "BackgroundStarted",
                 &fact.operation,
@@ -3047,10 +3047,16 @@ impl Simulator {
         if let Some((operation, exit, at)) = background_exit {
             self.contracts
                 .finish_background(&operation, at, Some(exit))?;
-            if let Some(scan) = &mut self.ecs.scan {
-                scan.resume(at);
-            }
             self.observe("BackgroundCompleted", &operation, String::new(), None, None);
+        }
+        if background_changed {
+            self.queue
+                .retain(|_, event| !matches!(event, Event::RefreshAudit));
+            if let Some(accounting) = self.project_refresh_accounting(self.now)?
+                && let Some(next) = accounting.next_deadline()
+            {
+                self.schedule(next, 4, Event::RefreshAudit)?;
+            }
         }
         self.synchronize_ecs_scan()?;
         Ok(())
@@ -3428,6 +3434,15 @@ impl Simulator {
             assessment,
             conditional_earliest_start,
         })
+    }
+    fn project_refresh_accounting(
+        &self,
+        at: u64,
+    ) -> Result<Option<crate::refresh::RefreshAccounting>> {
+        self.refresh_accounting
+            .as_ref()
+            .map(|ledger| ledger.rebuilt(&self.contracts, at))
+            .transpose()
     }
     fn start_refresh_accounting(&mut self, epoch: u64) -> Result<()> {
         if let Some(config) = &self.config.raw().refresh_accounting {
@@ -3940,5 +3955,199 @@ mod background_tests {
             );
         }
         assert_eq!(s.inspect(), restored.inspect());
+    }
+    fn background_input(at: u64, id: &str, command: Command) -> InputBatch {
+        InputBatch {
+            at: SimTime(at * 1_000_000),
+            commands: vec![CommandInput {
+                id: id.into(),
+                command,
+            }],
+            writes: vec![],
+            parities: vec![],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+        }
+    }
+    #[test]
+    fn refresh_cache_loss_cannot_change_shared_supply_or_resume_debt() {
+        let mut config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let accounting: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-accounting.json"))
+                .unwrap();
+        config.refresh_accounting = accounting.refresh_accounting;
+        let mut s = Simulator::new(config.validate().unwrap());
+        s.enqueue_batch(background_input(
+            100,
+            "service",
+            Command::RefreshAll { pc: 0 },
+        ))
+        .unwrap();
+        s.enqueue_batch(background_input(800, "suspend", Command::SelfRefreshEnter))
+            .unwrap();
+        s.enqueue_batch(background_input(1800, "resume", Command::SelfRefreshExit))
+            .unwrap();
+        s.run_until(SimTime(802_000_000)).unwrap();
+        let before = s.inspect().refresh_obligations;
+        let version = s.state_version().unwrap();
+        let cache = s.refresh_accounting.as_ref().unwrap();
+        // Emulate losing every dedicated consumer update. Only the initial
+        // definition remains; committed source facts must still drive behavior.
+        s.refresh_accounting = Some(
+            crate::refresh::RefreshAccounting::new(
+                0,
+                cache.interval_value(),
+                before.iter().map(|o| o.bank).collect(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(s.inspect().refresh_obligations, before);
+        assert_eq!(s.state_version().unwrap(), version);
+        assert_eq!(s.inspect().ecs.scan.unwrap().refab_count, [1, 0]);
+        let bytes = s.snapshot_bytes("lost-consumer-cache").unwrap();
+        let mut restored = Simulator::from_snapshot_bytes(&bytes, "lost-consumer-cache").unwrap();
+        for core in [&mut s, &mut restored] {
+            core.run_until(SimTime(1_899_000_000)).unwrap();
+            for obligation in core.inspect().refresh_obligations {
+                assert_eq!(obligation.serviced, u64::from(obligation.bank.pc == 0));
+                assert_eq!(
+                    obligation.deadline,
+                    Some(SimTime(if obligation.bank.pc == 0 {
+                        2_000_000_000
+                    } else {
+                        1_900_000_000
+                    }))
+                );
+                assert!(obligation.pause_dependency.is_none());
+            }
+            assert!(
+                core.run_until(SimTime(1_900_000_000))
+                    .unwrap_err()
+                    .contains("refresh obligation overdue")
+            );
+        }
+        assert_eq!(s.inspect(), restored.inspect());
+    }
+    #[test]
+    fn refab_at_scan_boundary_belongs_to_one_accepted_window() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let mut s = Simulator::new(config.validate().unwrap());
+        s.enqueue_batch(background_input(
+            1000,
+            "boundary-supply",
+            Command::RefreshAll { pc: 0 },
+        ))
+        .unwrap();
+        s.run_until(SimTime(1_001_000_000)).unwrap();
+        let view = s.inspect();
+        assert_eq!(
+            view.ecs
+                .last_scan
+                .iter()
+                .find(|a| a.pc == 0)
+                .unwrap()
+                .refab_count,
+            1
+        );
+        assert_eq!(view.ecs.scan.unwrap().refab_count, [0, 0]);
+        let fact = &view.background_facts[0];
+        assert!(fact.ecs_scan.is_some());
+    }
+    #[test]
+    fn shared_cancellation_closes_scan_without_consumer_notification() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let mut s = Simulator::new(config.validate().unwrap());
+        s.run_until(SimTime(10_000_000)).unwrap();
+        s.contracts.cancel_pending(
+            SimTime(s.now),
+            "device cancellation without scan consumer callback",
+        );
+        assert!(s.inspect().ecs.scan.is_none());
+        assert!(matches!(
+            s.inspect().ecs.last_cancelled_scan.unwrap().status,
+            crate::contracts::Status::Cancelled { .. }
+        ));
+        let bytes = s.snapshot_bytes("stale-scan").unwrap();
+        let mut restored = Simulator::from_snapshot_bytes(&bytes, "stale-scan").unwrap();
+        s.drain_observations();
+        restored.drain_observations();
+        for core in [&mut s, &mut restored] {
+            core.run_until(SimTime(1_100_000_000)).unwrap();
+        }
+        assert_eq!(s.inspect(), restored.inspect());
+        let observations = s.drain_observations();
+        assert_eq!(observations, restored.drain_observations());
+        assert!(
+            !observations
+                .iter()
+                .any(|o| matches!(o.kind.as_str(), "EcsScanAssessed" | "EcsScanStarted"))
+        );
+    }
+    #[test]
+    fn functional_reset_clears_current_assessment_reference_and_keeps_fact_history() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let mut s = Simulator::new(config.validate().unwrap());
+        s.run_until(SimTime(1_000_000_000)).unwrap();
+        assert!(!s.inspect().ecs.last_scan.is_empty());
+        let old_scan = s.inspect().ecs.last_scan[0].scan.clone();
+        s.reset_mission_state("functional reset");
+        assert!(s.inspect().ecs.last_scan.is_empty());
+        assert!(s.contracts.ecs_scan(&old_scan).is_some());
+    }
+    #[test]
+    fn lost_ecs_consumer_dedup_cache_cannot_partially_confirm_a_duplicate_group() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let mut s = Simulator::new(config.validate().unwrap());
+        let address = BurstAddress {
+            channel: 0,
+            pc: 0,
+            sid: 0,
+            bank: 0,
+            row: 0,
+            column: 3,
+        };
+        for index in 0..8 {
+            s.memory
+                .write_beat(
+                    address,
+                    index,
+                    Beat {
+                        value: 100 + u32::from(index),
+                        known_mask: u32::MAX,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        s.enqueue_batch(background_input(100, "ref", Command::RefreshAll { pc: 0 }))
+            .unwrap();
+        s.run_until(SimTime(101_000_000)).unwrap();
+        let cycle = |id: &str| crate::ecs::Cycle {
+            id: id.into(),
+            trigger: "ref".into(),
+            started: SimTime(100_000_000),
+            address,
+            severity: crate::ecc::Severity::Ne,
+            corrected: None,
+            source: "synthetic observed no-error engine result".into(),
+        };
+        let mut input = background_input(105, "unused", Command::ColumnNop);
+        input.commands.clear();
+        input.ecs_cycles = vec![cycle("confirmed")];
+        s.enqueue_batch(input).unwrap();
+        s.run_until(SimTime(105_000_000)).unwrap();
+        s.ecs = crate::ecs::EcsState::new();
+        let mut input = background_input(106, "unused", Command::ColumnNop);
+        input.commands.clear();
+        input.ecs_cycles = vec![cycle("fresh"), cycle("confirmed")];
+        s.enqueue_batch(input).unwrap();
+        assert!(s.run_until(SimTime(106_000_000)).is_err());
+        assert_eq!(s.inspect().ecs_effects.len(), 1);
+        assert!(s.contracts.ecs_effect("fresh").is_none());
     }
 }

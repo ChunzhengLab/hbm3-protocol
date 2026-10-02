@@ -115,6 +115,7 @@ impl Simulator {
             refresh_targets: targets,
             suspends_external_refresh: suspends,
             ecs,
+            ecs_scan: None,
             ended_by: None,
         })
     }
@@ -248,6 +249,24 @@ impl Simulator {
                         vec![],
                     );
                 }
+                proposed.background = Some(crate::contracts::BackgroundFact {
+                    operation: issued.id.clone(),
+                    kind: crate::contracts::BackgroundKind::EccEngineTest,
+                    scope: Scope::Channel,
+                    started: SimTime(issued.start),
+                    until: None,
+                    minimum_until: None,
+                    status: Status::Planned,
+                    evidence: RuleRef::new(
+                        "ECC test retention suspension",
+                        "JESD238B.01 section 6.9.6; array retention not guaranteed during ECCTM",
+                    ),
+                    refresh_targets: vec![],
+                    suspends_external_refresh: true,
+                    ecs: None,
+                    ecs_scan: None,
+                    ended_by: None,
+                });
                 proposed.ecc_test_entry = Some(issued.id.clone());
                 if self.self_refresh_entered.is_some() || self.power_down_entered.is_some() {
                     gate(
@@ -259,22 +278,29 @@ impl Simulator {
                         "exit low power before entering ECCTM",
                         vec![],
                     );
-                } else if let Some(mut ledger) = self.refresh_accounting.clone() {
+                } else if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                     ledger.freeze_for_ecc_test(issued.start)?;
                     proposed.refresh_accounting = Some(ledger);
                     proposed.discard_refresh_audits = true;
                 }
             }
-            if address == 9
-                && value & 4 == 0
-                && crate::ecc_test::enabled(issued.mr9)
-                && let Some(mut ledger) = self.refresh_accounting.clone()
-            {
-                ledger.resume(issued.start)?;
-                if let Some(next) = ledger.next_deadline() {
-                    proposed.events.push((next, 4, Event::RefreshAudit));
+            if address == 9 && value & 4 == 0 && crate::ecc_test::enabled(issued.mr9) {
+                let fact = self
+                    .contracts
+                    .active_ecc_test()
+                    .ok_or("missing ECC test suspension fact")?;
+                proposed.background_exit = Some((
+                    fact.operation.clone(),
+                    issued.id.clone(),
+                    SimTime(issued.start),
+                ));
+                if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
+                    ledger.resume(issued.start)?;
+                    if let Some(next) = ledger.next_deadline() {
+                        proposed.events.push((next, 4, Event::RefreshAudit));
+                    }
+                    proposed.refresh_accounting = Some(ledger);
                 }
-                proposed.refresh_accounting = Some(ledger);
             }
             registers.bind_programming(address, &issued.id, issued.start, self.now);
             proposed.registers = Some(registers);
@@ -507,7 +533,9 @@ impl Simulator {
                     raa.decrement(&targets, amount);
                     proposed.raa = Some(raa);
                 }
-                if !management && let Some(ledger) = &self.refresh_accounting {
+                if !management
+                    && let Some(ledger) = self.project_refresh_accounting(issued.start)?
+                {
                     let (accounting, violations) =
                         ledger.prepare_service_fact(proposed.background.as_ref().unwrap())?;
                     proposed.refresh_accounting = Some(accounting);
@@ -561,7 +589,7 @@ impl Simulator {
                         "already in self refresh",
                         vec![],
                     );
-                } else if let Some(mut ledger) = self.refresh_accounting.clone() {
+                } else if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                     let violations = ledger.assess_deadlines(issued.start)?;
                     if violations.is_empty() {
                         ledger.pause_for(&fact)?;
@@ -620,7 +648,7 @@ impl Simulator {
                         issued.id.clone(),
                         SimTime(issued.start),
                     ));
-                    if let Some(mut ledger) = self.refresh_accounting.clone() {
+                    if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                         ledger.resume_from(fact, SimTime(issued.start))?;
                         if let Some(next) = ledger.next_deadline() {
                             proposed.events.push((next, 4, Event::RefreshAudit));

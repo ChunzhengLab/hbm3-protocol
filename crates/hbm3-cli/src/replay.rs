@@ -42,7 +42,7 @@ pub fn run(
         let schema = if wsp {
             "hbm3-wsp-trace-0.1"
         } else if pins {
-            "hbm3-pin-trace-0.19"
+            "hbm3-pin-trace-0.20"
         } else {
             "hbm3-command-0.4"
         };

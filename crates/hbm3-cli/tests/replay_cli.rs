@@ -259,9 +259,32 @@ fn ecs_shared_facts_and_supply_failure_replay_exactly() {
     for (name, profile, horizon, expected_effects) in [
         ("ecs-rw-log", "synthetic-ecs", "1500000000", 3),
         ("ecs-supply-gap", "synthetic-ecs-coverage", "1000000000", 0),
+        ("ecs-ended-window", "synthetic-ecs", "500000000", 3),
     ] {
         let f = Fixture::new(name, false);
-        fs::copy(model().join(format!("scenarios/{name}.jsonl")), &f.input).unwrap();
+        let scenario = if name == "ecs-ended-window" {
+            "ecs-rw-log"
+        } else {
+            name
+        };
+        fs::copy(
+            model().join(format!("scenarios/{scenario}.jsonl")),
+            &f.input,
+        )
+        .unwrap();
+        if name == "ecs-ended-window" {
+            let late = serde_json::json!({
+                "at": 500000000, "commands": [], "writes": [],
+                "ecs_cycles": [{
+                    "id": "late-result", "trigger": "sre", "started": 495000000,
+                    "address": {"channel":0,"pc":0,"sid":0,"bank":0,"row":0,"column":3},
+                    "severity": "Ne", "source": "synthetic late vendor result after actual SRX"
+                }]
+            });
+            let mut input = fs::read_to_string(&f.input).unwrap();
+            input.push_str(&format!("{late}\n"));
+            fs::write(&f.input, input).unwrap();
+        }
         fs::copy(model().join(format!("profiles/{profile}.json")), &f.profile).unwrap();
         let original = Command::new(env!("CARGO_BIN_EXE_hbm3"))
             .arg("run")
@@ -273,7 +296,7 @@ fn ecs_shared_facts_and_supply_failure_replay_exactly() {
             .output()
             .unwrap();
         assert!(
-            original.status.success(),
+            original.status.success() == (name != "ecs-ended-window"),
             "{}",
             String::from_utf8_lossy(&original.stderr)
         );
@@ -303,6 +326,26 @@ fn ecs_shared_facts_and_supply_failure_replay_exactly() {
                     })
             );
         } else {
+            if name == "ecs-ended-window" {
+                assert!(
+                    records
+                        .iter()
+                        .filter(|r| r["kind"] == "Diagnostic")
+                        .any(|r| {
+                            let diagnostic: Value =
+                                serde_json::from_str(r["detail"].as_str().unwrap()).unwrap();
+                            diagnostic["causes"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|cause| {
+                                    cause["EcsInput"]["id"] == "late-result"
+                                        && cause["EcsInput"]["source"]
+                                            == "synthetic late vendor result after actual SRX"
+                                })
+                        })
+                );
+            }
             let reads: Vec<_> = records
                 .iter()
                 .filter(|r| r["kind"] == "ReadBeatProduced")
@@ -316,6 +359,6 @@ fn ecs_shared_facts_and_supply_failure_replay_exactly() {
                         && r["beat"]["known_mask"] == u32::MAX)
             );
         }
-        verified(f.replay(Some(&f.trace)), true);
+        verified(f.replay(Some(&f.trace)), name != "ecs-ended-window");
     }
 }

@@ -1,0 +1,174 @@
+//! Wrapper state-machine preparation participates in the composite decision.
+//! The port supplies a proposed successor, never mutates the Simulator itself.
+use super::*;
+use crate::{
+    contracts::{ControlEvent, ControlFact, FactRef, RuleRef, Scope},
+    decision::{Blocker, CommandDecision, DecisionStatus as S, Domain, Evidence},
+    ieee1500::{Instruction, PortEvent, PortReport, PortState},
+};
+pub(super) struct PreparedPort {
+    pub port: PortState,
+    pub lifecycle: crate::lifecycle::Lifecycle,
+    pub modes: Option<PreparedCommand>,
+    pub report: PortReport,
+    pub reset_started: bool,
+    pub fact: ControlFact,
+}
+impl Simulator {
+    pub(super) fn prepare_test_port(
+        &self,
+        at: u64,
+        input: &CommandInput,
+        event: &PortEvent,
+        physical: bool,
+    ) -> Result<(CommandDecision, Option<PreparedPort>)> {
+        let input_source = if physical {
+            crate::contracts::ControlInputSource::SampledWrapper
+        } else {
+            crate::contracts::ControlInputSource::Normalized
+        };
+        let mut decision = CommandDecision::new(at);
+        decision.request = Some(self.request_fact(at, input));
+        decision.coverage.control_input = Some(input_source);
+        decision
+            .coverage
+            .evaluated_domains
+            .push(Domain::WrapperPort);
+        let mut port = self.test_port.clone();
+        let mut modes = match self.prepare_wrapper_modes(at, &mut port, input, event) {
+            Ok(modes) => modes,
+            Err(failure) => {
+                if let Some(failed) = failure.decision {
+                    decision.blockers.extend(failed.blockers);
+                    decision
+                        .coverage
+                        .evaluated_domains
+                        .extend(failed.coverage.evaluated_domains);
+                } else {
+                    return Err(failure.message);
+                }
+                None
+            }
+        };
+        if let Some(prepared) = &mut modes {
+            for fact in &mut prepared.control_facts {
+                fact.input =
+                    crate::contracts::ControlInputSource::ModeRegisterWrapper { sampled: physical };
+            }
+        }
+        if physical {
+            port.confirm_sampled_select(event);
+        }
+        let mut report = match port.prepare(SimTime(at), &input.id, event) {
+            Ok(report) => report,
+            Err(violation) => {
+                decision.coverage.unsupported_command |= violation.status == S::Unsupported;
+                decision.blockers.push(Blocker {
+                    facts: vec![],
+                    status: violation.status,
+                    scope: Scope::Channel,
+                    rule: violation.rule,
+                    at: SimTime(at),
+                    conditional_earliest_start: None,
+                    evidence: Evidence::References(vec![
+                        Cause::Fact(self.test_port.evidence_ref()),
+                        Cause::Fact(self.lifecycle.configuration_origin()),
+                        Cause::Command {
+                            operation: input.id.clone(),
+                            start: SimTime(at),
+                        },
+                    ]),
+                    detail: violation.detail,
+                });
+                decision.finish();
+                return Ok((decision, None));
+            }
+        };
+        port = report.state.clone();
+        report.ac_timing_checked = physical;
+        report.initialization_timing_checked = physical;
+        if physical
+            && !port.reset_asserted
+            && !matches!(port.instruction, Instruction::Bypass)
+            && matches!(
+                event,
+                PortEvent::Rising {
+                    select_wir: false,
+                    capture: true,
+                    ..
+                } | PortEvent::Rising {
+                    select_wir: false,
+                    shift: true,
+                    ..
+                } | PortEvent::Falling { update: true, .. }
+            )
+        {
+            let window = self.lifecycle.assess_wrapper_instruction(at);
+            decision.blockers.extend(window.blockers);
+            decision
+                .coverage
+                .evaluated_domains
+                .push(Domain::Initialization);
+        }
+        let mut lifecycle = self.lifecycle.clone();
+        let mut constraints = vec![RuleRef::new(
+            "wrapper event interpretation",
+            "JESD238B.01 section 13; Tables 108/111/112/118/122/133/134",
+        )];
+        let mut reset_started = false;
+        let mut dependencies = vec![
+            self.test_port.evidence_ref(),
+            self.lifecycle.configuration_origin(),
+        ];
+        let reference = FactRef {
+            operation: input.id.clone(),
+            fact: FactKey::TestPortAction,
+        };
+        if let Some(asserted) = report.functional_reset {
+            let preparation = lifecycle.prepare_test_reset(at, asserted, reference.clone());
+            decision.blockers.extend(preparation.decision.blockers);
+            decision
+                .coverage
+                .evaluated_domains
+                .push(Domain::Initialization);
+            dependencies.extend(preparation.dependencies);
+            constraints.extend(preparation.rules);
+            if let Some(next) = preparation.successor {
+                reset_started =
+                    asserted && lifecycle.state() != crate::lifecycle::InitState::ResetHeld;
+                lifecycle = next;
+                if asserted {
+                    port.reset_required = None;
+                }
+            }
+        }
+        decision.finish();
+        if decision.status != S::Allowed {
+            return Ok((decision, None));
+        }
+        let fact = ControlFact {
+            reference,
+            at: SimTime(at),
+            scope: Scope::Channel,
+            event: ControlEvent::TestPort(event.clone()),
+            input: input_source,
+            dependencies,
+            constraints,
+            evidence: RuleRef::new(
+                "accepted wrapper event",
+                "JESD238B.01 section 13; Tables 108/112/133/134",
+            ),
+        };
+        Ok((
+            decision,
+            Some(PreparedPort {
+                port,
+                lifecycle,
+                modes,
+                report,
+                reset_started,
+                fact,
+            }),
+        ))
+    }
+}

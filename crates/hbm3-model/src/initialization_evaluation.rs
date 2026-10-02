@@ -1,0 +1,203 @@
+//! One transactional preparation for normalized and sampled initialization.
+use super::*;
+use crate::{
+    contracts::{
+        ControlEvent, ControlFact, FactRef, ParameterBinding, ParameterOrigin, RuleRef, Scope,
+    },
+    decision::{Blocker, CommandDecision, DecisionStatus as S, Domain, Evidence},
+    lifecycle::{InitAction, InitState},
+};
+
+pub(super) struct PreparedInitialization {
+    pub lifecycle: crate::lifecycle::Lifecycle,
+    pub port: crate::ieee1500::PortState,
+    pub fact: ControlFact,
+    pub reset_source: Option<crate::lifecycle::ResetSource>,
+}
+fn missing(
+    out: &mut CommandDecision,
+    status: S,
+    rule: &str,
+    source: &str,
+    detail: &str,
+    reference: FactRef,
+) {
+    out.blockers.push(Blocker {
+        facts: vec![],
+        status,
+        scope: Scope::Channel,
+        rule: RuleRef::new(rule, source),
+        at: out.candidate_start,
+        conditional_earliest_start: None,
+        evidence: Evidence::References(vec![Cause::Fact(reference)]),
+        detail: detail.into(),
+    });
+}
+impl Simulator {
+    pub(super) fn prepare_initialization(
+        &self,
+        at: u64,
+        input: &CommandInput,
+        action: &InitAction,
+        physical: bool,
+    ) -> Result<(CommandDecision, Option<PreparedInitialization>)> {
+        let input_source = if physical {
+            crate::contracts::ControlInputSource::SampledInitialization
+        } else {
+            crate::contracts::ControlInputSource::Normalized
+        };
+        let mut missing_parameters = CommandDecision::new(at);
+        missing_parameters.request = Some(self.request_fact(at, input));
+        missing_parameters.coverage.control_input = Some(input_source);
+        missing_parameters
+            .coverage
+            .evaluated_domains
+            .push(Domain::Initialization);
+        let Some(mrs) = self.config.raw().mrs.as_ref() else {
+            missing(
+                &mut missing_parameters,
+                S::Unsupported,
+                "initialization MRS parameters",
+                "JESD238B.01 section 4; Table 7; SPEC parameter contract",
+                "initialization requires MRS timings",
+                self.lifecycle.configuration_origin(),
+            );
+            missing_parameters.coverage.unsupported_command = true;
+            missing_parameters.finish();
+            return Ok((missing_parameters, None));
+        };
+        let wrapper = self.lifecycle.mode_delay_is_wrapper();
+        let delay = if wrapper {
+            self.config
+                .raw()
+                .mode_register_port
+                .as_ref()
+                .map(|p| &p.update_delay)
+        } else {
+            Some(&mrs.mode_delay)
+        };
+        let Some(delay) = delay else {
+            missing(
+                &mut missing_parameters,
+                S::Unsupported,
+                "initialization wrapper parameters",
+                "JESD238B.01 section 13.5.13; Table 134 tUPDMRS",
+                "initialization requires wrapper mode update timing",
+                self.lifecycle.configuration_origin(),
+            );
+            missing_parameters.coverage.unsupported_command = true;
+            missing_parameters.finish();
+            return Ok((missing_parameters, None));
+        };
+        let parameter = ParameterBinding {
+            name: if wrapper { "tUPDMRS" } else { "tMOD" }.into(),
+            value: delay.value,
+            unit: delay.unit,
+            origin: ParameterOrigin::Profile {
+                field: if wrapper {
+                    "mode_register_port.update_delay"
+                } else {
+                    "mrs.mode_delay"
+                }
+                .into(),
+                evidence: Some(delay.evidence.clone()),
+            },
+        };
+        let reference = FactRef {
+            operation: input.id.clone(),
+            fact: FactKey::InitializationAction,
+        };
+        let preparation = self.lifecycle.prepare_action(
+            at,
+            action,
+            self.ck(),
+            parameter.clone(),
+            self.test_port.hbm_reset,
+            reference.clone(),
+        );
+        let mut decision = preparation.decision;
+        decision.request = Some(self.request_fact(at, input));
+        decision.coverage.control_input = Some(input_source);
+        let mut dependencies = preparation.dependencies;
+        let mut constraints = preparation.rules;
+        if matches!(action, InitAction::Complete)
+            && self.config.raw().ecs.is_some()
+            && self.registers.read(9)?.is_none()
+        {
+            missing(
+                &mut decision,
+                S::NeedsAction,
+                "ECS initial mode programming",
+                "JESD238B.01 section 6.9.4; Table 55",
+                "ECS requires explicit MR9 programming during initialization; section 6.9.4",
+                self.lifecycle.mode_programming_origin(),
+            );
+        }
+        let mut successor = preparation.successor;
+        let mut port = self.test_port.clone();
+        let is_reset = matches!(
+            action,
+            InitAction::PowerStable { .. } | InitAction::FunctionalReset { .. }
+        );
+        if is_reset {
+            port.reset_required = None;
+            let wrapper_reset = matches!(
+                action,
+                InitAction::PowerStable { .. } | InitAction::FunctionalReset { wrst_low: true }
+            );
+            if !physical && wrapper_reset {
+                // Preflight BOTH reset sources before changing any live state.
+                if port.hbm_reset
+                    && let Some(lifecycle) = &successor
+                {
+                    let clear = lifecycle.prepare_test_reset(at, false, reference.clone());
+                    decision.blockers.extend(clear.decision.blockers);
+                    constraints.extend(clear.rules);
+                    for dependency in clear.dependencies {
+                        if dependency != reference && !dependencies.contains(&dependency) {
+                            dependencies.push(dependency);
+                        }
+                    }
+                    successor = clear.successor;
+                }
+                port.functional_reset(SimTime(at));
+                port.bind_evidence(reference.clone());
+            }
+        }
+        decision.finish();
+        if decision.status != S::Allowed {
+            return Ok((decision, None));
+        }
+        let lifecycle = successor.ok_or("allowed initialization has no prepared successor")?;
+        let reset_source = (is_reset && self.lifecycle.state() != InitState::ResetHeld).then_some(
+            if matches!(action, InitAction::PowerStable { .. }) {
+                crate::lifecycle::ResetSource::PowerUp
+            } else {
+                crate::lifecycle::ResetSource::ResetN
+            },
+        );
+        let fact = ControlFact {
+            reference,
+            at: SimTime(at),
+            scope: Scope::Channel,
+            event: ControlEvent::Initialization(action.clone()),
+            input: input_source,
+            dependencies,
+            constraints,
+            evidence: RuleRef::new(
+                "accepted initialization action",
+                "JESD238B.01 sections 4.1/4.3; Table 7; section 13.5.3",
+            )
+            .with_parameters(vec![parameter]),
+        };
+        Ok((
+            decision,
+            Some(PreparedInitialization {
+                lifecycle,
+                port,
+                fact,
+                reset_source,
+            }),
+        ))
+    }
+}

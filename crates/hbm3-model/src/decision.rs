@@ -46,6 +46,7 @@ pub struct StateCheck {
     pub idle_after_reference: Option<SimTime>,
     pub satisfied: bool,
     pub rule: RuleRef,
+    pub facts: Vec<crate::contracts::FactRef>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Evidence {
@@ -65,6 +66,7 @@ pub enum Evidence {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blocker {
+    pub facts: Vec<crate::contracts::FactRef>,
     pub status: DecisionStatus,
     pub scope: Scope,
     pub rule: RuleRef,
@@ -80,12 +82,15 @@ pub struct Coverage {
     pub simultaneous_peers: bool,
     pub unsupported_command: bool,
     pub evaluated_domains: Vec<Domain>,
+    #[serde(default)]
+    pub control_input: Option<crate::contracts::ControlInputSource>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Domain {
     InputAdmission,
     CommandBus,
     Initialization,
+    WrapperPort,
     Power,
     BankState,
     CommandIntervals,
@@ -98,6 +103,7 @@ pub enum Domain {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandDecision {
+    pub request: Option<crate::contracts::ControlFact>,
     pub status: DecisionStatus,
     pub candidate_start: SimTime,
     pub states: Vec<StateCheck>,
@@ -112,6 +118,7 @@ pub struct CommandDecision {
 impl CommandDecision {
     pub(crate) fn new(start: u64) -> Self {
         Self {
+            request: None,
             status: DecisionStatus::Allowed,
             candidate_start: SimTime(start),
             states: vec![],
@@ -125,12 +132,29 @@ impl CommandDecision {
                 simultaneous_peers: false,
                 unsupported_command: false,
                 evaluated_domains: vec![],
+                control_input: None,
             },
         }
     }
     pub(crate) fn finish(&mut self) {
         use crate::contracts::EvaluationStatus as D;
         use DecisionStatus as S;
+        for blocker in &mut self.blockers {
+            if let Evidence::References(causes) = &blocker.evidence {
+                for cause in causes {
+                    if let Cause::Fact(reference) = cause
+                        && !blocker.facts.contains(reference)
+                    {
+                        blocker.facts.push(reference.clone());
+                    }
+                }
+            }
+            if let Some(request) = &self.request
+                && !blocker.facts.contains(&request.reference)
+            {
+                blocker.facts.push(request.reference.clone());
+            }
+        }
         let mut statuses: Vec<_> = self.blockers.iter().map(|b| b.status).collect();
         statuses.push(match self.data.status {
             D::Allowed => S::Allowed,
@@ -150,6 +174,8 @@ impl CommandDecision {
         .into_iter()
         .find(|s| statuses.contains(s))
         .unwrap_or(S::Allowed);
+        self.coverage.unsupported_command |=
+            self.blockers.iter().any(|b| b.status == S::Unsupported);
         self.conditional_earliest_start = self
             .blockers
             .iter()

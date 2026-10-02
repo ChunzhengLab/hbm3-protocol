@@ -84,6 +84,34 @@ pub(crate) fn events(
         .collect())
 }
 
+struct Binding<'a> {
+    field: &'a str,
+    parameter: &'a Parameter,
+    ck: u64,
+}
+fn parameters(binding: Binding<'_>) -> Vec<crate::contracts::ParameterBinding> {
+    use crate::contracts::{ParameterBinding, ParameterOrigin};
+    vec![
+        ParameterBinding {
+            name: binding.field.into(),
+            value: binding.parameter.value,
+            unit: binding.parameter.unit,
+            origin: ParameterOrigin::Profile {
+                field: binding.field.into(),
+                evidence: Some(binding.parameter.evidence.clone()),
+            },
+        },
+        ParameterBinding {
+            name: "CK".into(),
+            value: binding.ck,
+            unit: crate::config::Unit::Fs,
+            origin: ParameterOrigin::Profile {
+                field: "ck_period_fs".into(),
+                evidence: None,
+            },
+        },
+    ]
+}
 fn interval(
     id: &str,
     source: &str,
@@ -91,9 +119,11 @@ fn interval(
     to: K,
     relation: R,
     minimum: u64,
-    parameter: &Parameter,
+    binding: Binding<'_>,
 ) -> Rule {
+    let parameter = binding.parameter;
     Rule {
+        parameters: parameters(binding),
         id: id.into(),
         source: format!(
             "{source}; parameter={} {:?}; {:?}: {} / {}",
@@ -121,7 +151,11 @@ pub(crate) fn ca_disable_rule(c: &ValidatedConfig) -> Option<Rule> {
         K::CaParityDisable,
         R::SameChannel,
         parameter.value,
-        parameter,
+        Binding {
+            field: "ca_parity.report_delay",
+            parameter,
+            ck: c.raw().ck_period_fs,
+        },
     ))
 }
 fn configured(c: &ValidatedConfig, timing: Timing, from: K, to: K, relation: R) -> Result<Rule> {
@@ -137,12 +171,30 @@ fn configured(c: &ValidatedConfig, timing: Timing, from: K, to: K, relation: R) 
         to,
         relation,
         c.timing(timing)?.0,
-        parameter,
+        Binding {
+            field: &format!("timings.{timing:?}"),
+            parameter,
+            ck: c.raw().ck_period_fs,
+        },
     ))
 }
 fn faw(c: &ValidatedConfig, counted: Vec<K>) -> Result<Rule> {
     let parameter = &c.raw().timings[&Timing::Faw];
+    let mut bound = parameters(Binding {
+        field: "timings.Faw",
+        parameter,
+        ck: c.raw().ck_period_fs,
+    });
+    bound.push(crate::contracts::ParameterBinding {
+        name: "rolling count limit".into(),
+        value: 4,
+        unit: crate::config::Unit::Encoding,
+        origin: crate::contracts::ParameterOrigin::Standard {
+            source: "JESD238B.01 Table 93 note 10; tFAW".into(),
+        },
+    });
     Ok(Rule {
+        parameters: bound,
         id: "tFAW".into(),
         source: format!(
             "JESD238B.01 Table 93 note 10; {:?}: {} / {}",
@@ -227,10 +279,10 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                 K::SelfRefreshExit,
                 K::SelfRefreshHold,
             ] {
-                let (name, parameter) = if to == K::ModeRegisterSet {
-                    ("tMRD", &mrs.mrd)
+                let (name, field, parameter) = if to == K::ModeRegisterSet {
+                    ("tMRD", "mrs.mrd", &mrs.mrd)
                 } else {
-                    ("tMOD", &mrs.mode_delay)
+                    ("tMOD", "mrs.mode_delay", &mrs.mode_delay)
                 };
                 rules.push(interval(
                     &format!("MRS timing violation ({name})"),
@@ -239,12 +291,21 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     to,
                     R::SameChannel,
                     parameter.value,
-                    parameter,
+                    Binding {
+                        field,
+                        parameter,
+                        ck: c.raw().ck_period_fs,
+                    },
                 ));
             }
-            for (from, name, parameter) in [
-                (K::ReadStart, "tRDMRS", &mrs.read_to_mrs),
-                (K::WriteStart, "tWRMRS", &mrs.write_to_mrs),
+            for (from, name, field, parameter) in [
+                (K::ReadStart, "tRDMRS", "mrs.read_to_mrs", &mrs.read_to_mrs),
+                (
+                    K::WriteStart,
+                    "tWRMRS",
+                    "mrs.write_to_mrs",
+                    &mrs.write_to_mrs,
+                ),
             ] {
                 rules.push(interval(
                     &format!("MRS timing violation ({name})"),
@@ -253,7 +314,11 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     K::ModeRegisterSet,
                     R::SameChannel,
                     parameter.value,
-                    parameter,
+                    Binding {
+                        field,
+                        parameter,
+                        ck: c.raw().ck_period_fs,
+                    },
                 ));
             }
         }
@@ -279,7 +344,11 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     to,
                     R::SamePc,
                     refresh.rfc_ab.value,
-                    &refresh.rfc_ab,
+                    Binding {
+                        field: "refresh.rfc_ab",
+                        parameter: &refresh.rfc_ab,
+                        ck: c.raw().ck_period_fs,
+                    },
                 ));
                 rules.push(interval(
                     "tRFCpb",
@@ -288,7 +357,11 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     to,
                     R::SameBank,
                     refresh.rfc_pb.value,
-                    &refresh.rfc_pb,
+                    Binding {
+                        field: "refresh.rfc_pb",
+                        parameter: &refresh.rfc_pb,
+                        ck: c.raw().ck_period_fs,
+                    },
                 ));
             }
             for to in [K::Activate, K::RefreshBank] {
@@ -299,7 +372,11 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     to,
                     R::DifferentBank,
                     refresh.rrefd.value,
-                    &refresh.rrefd,
+                    Binding {
+                        field: "refresh.rrefd",
+                        parameter: &refresh.rrefd,
+                        ck: c.raw().ck_period_fs,
+                    },
                 ));
             }
             for (t, relation) in [

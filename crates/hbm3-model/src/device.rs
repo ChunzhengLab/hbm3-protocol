@@ -16,10 +16,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "command_evaluation.rs"]
 mod command_evaluation;
+#[path = "decision_sources.rs"]
+mod decision_sources;
 #[path = "ecs_execution.rs"]
 mod ecs_execution;
+#[path = "initialization_evaluation.rs"]
+mod initialization_evaluation;
 #[path = "mode_register_port.rs"]
 mod mode_register_port;
+#[path = "test_port_evaluation.rs"]
+mod test_port_evaluation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BankKey {
     pub pc: u8,
@@ -158,6 +164,7 @@ pub struct Inspection {
     pub power_down: bool,
     pub last_violation: Option<Observation>,
     pub operations: Vec<OperationPlan>,
+    pub control_facts: Vec<crate::contracts::ControlFact>,
     pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
     pub physical_samples: Vec<crate::contracts::PhysicalWriteSampleView>,
     pub refresh_obligations: Vec<crate::refresh::RefreshObligation>,
@@ -302,6 +309,9 @@ impl Event {
 /// this value changes the live model until the entire decode group validates.
 #[derive(Debug, Default)]
 struct PreparedCommand {
+    source: Option<crate::contracts::FactRef>,
+    source_subjects: Vec<crate::contracts::StateSubject>,
+    control_facts: Vec<crate::contracts::ControlFact>,
     raa: Option<crate::rfm::RaaState>,
     ecc_test: Option<crate::ecc_test::TestState>,
     ecc_test_entry: Option<String>,
@@ -501,6 +511,27 @@ impl Simulator {
             power_down_entered: None,
             power_down_exited: None,
         };
+        simulator
+            .contracts
+            .commit_control(crate::contracts::ControlFact {
+                reference: crate::contracts::FactRef {
+                    operation: "$configuration".into(),
+                    fact: FactKey::Configuration,
+                },
+                at: SimTime(0),
+                scope: crate::contracts::Scope::Channel,
+                event: crate::contracts::ControlEvent::Configuration {
+                    startup: simulator.config.raw().startup,
+                },
+                input: crate::contracts::ControlInputSource::Configuration,
+                constraints: vec![],
+                evidence: crate::contracts::RuleRef::new(
+                    "initial configuration",
+                    "SPEC configuration contract; explicit startup assumption",
+                ),
+                dependencies: vec![],
+            })
+            .expect("unique initial configuration fact");
         if simulator.config.raw().startup == crate::config::Startup::Preinitialized {
             simulator
                 .start_refresh_accounting(0)
@@ -564,10 +595,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-05\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-06\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-05\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-06\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -629,6 +660,7 @@ impl Simulator {
             power_down: self.power_down_entered.is_some(),
             last_violation: self.last_violation.clone(),
             operations: self.contracts.plans().cloned().collect(),
+            control_facts: self.contracts.control_facts().cloned().collect(),
             physical_edges: self.contracts.physical_edges().cloned().collect(),
             physical_samples: self.contracts.physical_sample_views(),
             refresh_obligations: self
@@ -683,10 +715,57 @@ impl Simulator {
         a.checked_add(b).ok_or("time overflow".into())
     }
     fn schedule(&mut self, at: u64, phase: i8, event: Event) -> Result<()> {
+        self.schedule_with_inputs(at, phase, event, None)
+    }
+    fn schedule_with_inputs(
+        &mut self,
+        at: u64,
+        phase: i8,
+        event: Event,
+        receipts: Option<(
+            SimTime,
+            &[CommandInput],
+            crate::contracts::ControlInputSource,
+        )>,
+    ) -> Result<()> {
         let next = self
             .sequence
             .checked_add(1)
             .ok_or("event sequence overflow")?;
+        use crate::contracts::ControlInputSource as I;
+        if let Some((requested_at, inputs, source)) = receipts {
+            for input in inputs {
+                self.observe_input(requested_at, input, source)?;
+            }
+        } else {
+            match &event {
+                Event::Batch(batch) | Event::PinBatch(batch) => {
+                    let source = if matches!(event, Event::PinBatch(_)) {
+                        I::SampledMission
+                    } else {
+                        I::Normalized
+                    };
+                    for input in &batch.commands {
+                        self.observe_input(batch.at, input, source)?;
+                    }
+                }
+                Event::SampledPort { at, input } => {
+                    self.observe_input(*at, input, I::SampledWrapper)?
+                }
+                Event::SampledInitialization { at, input } => {
+                    self.observe_input(*at, input, I::SampledInitialization)?
+                }
+                Event::Decode(i) => self.observe_input(
+                    SimTime(i.start),
+                    &CommandInput {
+                        id: i.id.clone(),
+                        command: i.received_command.as_ref().unwrap_or(&i.command).clone(),
+                    },
+                    I::SampledMission,
+                )?,
+                _ => {}
+            }
+        }
         self.queue.insert((at, phase, self.sequence), event);
         self.sequence = next;
         Ok(())
@@ -1087,9 +1166,16 @@ impl Simulator {
             }
         };
         for violation in &failure.timing {
-            let rule = crate::contracts::RuleRef::new(&violation.rule, &violation.source);
+            let rule = crate::contracts::RuleRef::new(&violation.rule, &violation.source)
+                .with_parameters(violation.parameters.clone());
             if !rules.contains(&rule) {
                 rules.push(rule);
+            }
+            for reference in &violation.facts {
+                let cause = Cause::Fact(reference.clone());
+                if !causes.contains(&cause) {
+                    causes.push(cause);
+                }
             }
             for reference in &violation.references {
                 let cause = Cause::TimingReference(reference.clone());
@@ -1100,6 +1186,12 @@ impl Simulator {
         }
         if let Some(decision) = &failure.decision {
             for blocker in &decision.blockers {
+                for reference in &blocker.facts {
+                    let cause = Cause::Fact(reference.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
                 if !rules.contains(&blocker.rule) {
                     rules.push(blocker.rule.clone());
                 }
@@ -1161,7 +1253,36 @@ impl Simulator {
                 }
             }
         }
-        evidence_complete |= !failure.timing.is_empty() || failure.decision.is_some();
+        let resolves = |reference: &crate::contracts::FactRef| {
+            self.contracts.contains_fact(reference)
+                || failure
+                    .decision
+                    .as_ref()
+                    .and_then(|d| d.request.as_ref())
+                    .is_some_and(|r| r.reference == *reference)
+        };
+        let timing_complete = !failure.timing.is_empty()
+            && failure.timing.iter().all(|v| {
+                !v.source.is_empty()
+                    && !v.parameters.is_empty()
+                    && !v.facts.is_empty()
+                    && v.facts.iter().all(&resolves)
+            });
+        let decision_complete = failure.decision.as_ref().is_some_and(|d| {
+            d.blockers.iter().all(|b| {
+                !b.rule.source.is_empty() && !b.facts.is_empty() && b.facts.iter().all(&resolves)
+            }) && d.data.blockers.iter().all(|b| {
+                !b.rule.source.is_empty()
+                    && !b.producer_rule.source.is_empty()
+                    && resolves(&b.producer)
+            }) && d.timing.violations.iter().all(|v| {
+                !v.source.is_empty()
+                    && !v.parameters.is_empty()
+                    && !v.facts.is_empty()
+                    && v.facts.iter().all(&resolves)
+            })
+        });
+        evidence_complete |= timing_complete || decision_complete;
         let diagnostic_at = failure
             .write_fault
             .as_ref()
@@ -1203,6 +1324,7 @@ impl Simulator {
         {
             return Err("closed, duplicate timestamp or stopped session".into());
         }
+        let submitted = batch.commands.clone();
         let mut automatic = BTreeSet::new();
         for input in &mut batch.commands {
             self.validate_command_feature(&input.command)?;
@@ -1232,7 +1354,7 @@ impl Simulator {
             self.validate_command_address(&input.command, &catalog)?;
         }
         batch.commands.sort_by(|a, b| a.id.cmp(&b.id));
-        self.schedule(
+        self.schedule_with_inputs(
             batch.at.0,
             1,
             if pins {
@@ -1240,6 +1362,15 @@ impl Simulator {
             } else {
                 Event::Batch(batch.clone())
             },
+            Some((
+                batch.at,
+                &submitted,
+                if pins {
+                    crate::contracts::ControlInputSource::SampledMission
+                } else {
+                    crate::contracts::ControlInputSource::Normalized
+                },
+            )),
         )?;
         self.ids.extend(ids);
         self.auto_ids.extend(automatic);
@@ -1329,6 +1460,10 @@ impl Simulator {
         {
             return Err("invalid sampled column command or closed frontier".into());
         }
+        let submitted = CommandInput {
+            id: id.clone(),
+            command: column.command.clone(),
+        };
         let automatic = matches!(
             column.command,
             Command::ReadAuto { .. } | Command::WriteAuto { .. }
@@ -1389,7 +1524,16 @@ impl Simulator {
                 .flatten()
                 .is_some_and(|v| v & 0x40 != 0),
         };
-        self.schedule(column.decode_complete.0, 2, Event::Decode(issued))?;
+        self.schedule_with_inputs(
+            column.decode_complete.0,
+            2,
+            Event::Decode(issued),
+            Some((
+                column.start_rise,
+                &[submitted],
+                crate::contracts::ControlInputSource::SampledMission,
+            )),
+        )?;
         if is_mrs {
             self.mrs_windows.insert(column.start_rise.0);
         }
@@ -2118,6 +2262,13 @@ impl Simulator {
                         BankState::Precharging { until } => until.max(planned_until),
                         _ => planned_until,
                     };
+                    self.contracts.bind_state_source(
+                        crate::contracts::StateSubject::Bank(close.bank),
+                        crate::contracts::FactRef {
+                            operation: operation.clone(),
+                            fact,
+                        },
+                    );
                     self.begin_precharge(close.bank, until)
                         .map_err(Failure::internal)?;
                     self.observe(
@@ -2139,56 +2290,25 @@ impl Simulator {
         action: &crate::lifecycle::InitAction,
         physical: bool,
     ) -> ExecutionResult<()> {
-        if self.config.raw().mrs.is_none() {
-            return Err("initialization requires MRS timings".into());
+        let (decision, prepared) =
+            self.prepare_initialization(self.now, input, action, physical)?;
+        if decision.status != crate::decision::DecisionStatus::Allowed {
+            return Err(Failure::decision(decision));
         }
-        if matches!(action, crate::lifecycle::InitAction::Complete)
-            && self.config.raw().ecs.is_some()
-            && self.registers.read(9)?.is_none()
-        {
-            return Err(
-                "ECS requires explicit MR9 programming during initialization; section 6.9.4".into(),
-            );
-        }
-        let reset_started = self.lifecycle.state() != crate::lifecycle::InitState::ResetHeld;
-        self.lifecycle.apply_with_test_reset(
-            self.now,
-            action,
-            self.ck(),
-            self.config.raw().mrs.as_ref().unwrap().mode_delay.value,
-            self.test_port.hbm_reset,
-        )?;
-        if matches!(
-            action,
-            crate::lifecycle::InitAction::PowerStable { .. }
-                | crate::lifecycle::InitAction::FunctionalReset { .. }
-        ) {
-            self.test_port.reset_required = None;
-            // Physical WRST_n has its own asynchronous port event. For
-            // normalized input only an explicitly asserted WRST_n resets
-            // the port; external RESET_n alone must preserve its WDRs.
-            let wrapper_reset = matches!(
-                action,
-                crate::lifecycle::InitAction::PowerStable { .. }
-                    | crate::lifecycle::InitAction::FunctionalReset { wrst_low: true }
-            );
-            if !physical && wrapper_reset {
-                if self.test_port.hbm_reset {
-                    self.lifecycle.test_reset(self.now, false)?;
-                }
-                self.test_port.functional_reset(SimTime(self.now));
-            }
-            if reset_started {
-                self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
-                self.observe_reset_started(
-                    &input.id,
-                    if matches!(action, crate::lifecycle::InitAction::PowerStable { .. }) {
-                        crate::lifecycle::ResetSource::PowerUp
-                    } else {
-                        crate::lifecycle::ResetSource::ResetN
-                    },
-                )?;
-            }
+        let prepared = prepared
+            .ok_or_else(|| Failure::internal("allowed initialization has no prepared successor"))?;
+        let reference = prepared.fact.reference.clone();
+        self.contracts
+            .commit_control(prepared.fact)
+            .map_err(Failure::internal)?;
+        self.lifecycle = prepared.lifecycle;
+        self.test_port = prepared.port;
+        self.contracts
+            .bind_state_source(crate::contracts::StateSubject::Lifecycle, reference.clone());
+        if let Some(source) = prepared.reset_source {
+            self.contracts.reset_state_sources(reference);
+            self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
+            self.observe_reset_started(&input.id, source)?;
         }
         if matches!(action, crate::lifecycle::InitAction::Complete) {
             self.start_refresh_accounting(self.now)?;
@@ -2277,43 +2397,20 @@ impl Simulator {
         ac_checked: bool,
     ) -> ExecutionResult<()> {
         let previous_output_deadline = self.test_port.channel_id_output.deadline;
-        let mut port = self.test_port.clone();
-        let mut lifecycle = self.lifecycle.clone();
-        let prepared_modes = self.prepare_wrapper_modes(&mut port, input, event)?;
-        if ac_checked {
-            port.confirm_sampled_select(event);
+        let (decision, prepared) = self.prepare_test_port(self.now, input, event, ac_checked)?;
+        if decision.status != crate::decision::DecisionStatus::Allowed {
+            return Err(Failure::decision(decision));
         }
-        let mut report = port.apply(SimTime(self.now), &input.id, event)?;
-        report.ac_timing_checked = ac_checked;
-        report.initialization_timing_checked = ac_checked;
-        if ac_checked
-            && !port.reset_asserted
-            && !matches!(port.instruction, crate::ieee1500::Instruction::Bypass)
-            && matches!(
-                event,
-                crate::ieee1500::PortEvent::Rising {
-                    select_wir: false,
-                    capture: true,
-                    ..
-                } | crate::ieee1500::PortEvent::Rising {
-                    select_wir: false,
-                    shift: true,
-                    ..
-                } | crate::ieee1500::PortEvent::Falling { update: true, .. }
-            )
-        {
-            lifecycle.allow_wrapper_instruction(self.now)?;
-        }
-        let mut reset_started = false;
-        if let Some(asserted) = report.functional_reset {
-            reset_started = lifecycle.test_reset(self.now, asserted)?;
-            if asserted {
-                port.reset_required = None;
-            }
-        }
-        self.test_port = port;
-        self.lifecycle = lifecycle;
-        if let Some(prepared) = prepared_modes {
+        let prepared = prepared
+            .ok_or_else(|| Failure::internal("allowed port event has no prepared successor"))?;
+        self.contracts
+            .commit_control(prepared.fact)
+            .map_err(Failure::internal)?;
+        self.test_port = prepared.port;
+        self.lifecycle = prepared.lifecycle;
+        let mut report = prepared.report;
+        let reset_started = prepared.reset_started;
+        if let Some(prepared) = prepared.modes {
             let before = self.registers.values();
             self.apply_prepared(prepared).map_err(Failure::internal)?;
             let delay = self
@@ -2324,7 +2421,14 @@ impl Simulator {
                 .unwrap()
                 .update_delay
                 .value;
-            self.lifecycle.record_wrapper_modes(self.now, delay);
+            self.lifecycle.record_wrapper_origin(
+                self.now,
+                delay,
+                crate::contracts::FactRef {
+                    operation: input.id.clone(),
+                    fact: FactKey::ModeProgramming,
+                },
+            );
             self.wrapper_mode_update = Some(crate::registers::ProgrammingEvent {
                 operation: input.id.clone(),
                 start: SimTime(self.now),
@@ -2344,6 +2448,11 @@ impl Simulator {
             );
         }
         if reset_started {
+            self.contracts
+                .reset_state_sources(crate::contracts::FactRef {
+                    operation: input.id.clone(),
+                    fact: FactKey::TestPortAction,
+                });
             self.reset_mission_state(
                 "HBM_RESET; JESD238B.01 section 13.5.3; SPEC section 10 reset policy",
             );
@@ -2952,6 +3061,17 @@ impl Simulator {
         Ok(())
     }
     fn apply_prepared(&mut self, prepared: PreparedCommand) -> Result<()> {
+        for fact in prepared.control_facts {
+            if let crate::contracts::ControlEvent::ModeProgramming { values, .. } = &fact.event {
+                for (address, _) in values {
+                    self.contracts.bind_state_source(
+                        crate::contracts::StateSubject::Mode(*address),
+                        fact.reference.clone(),
+                    );
+                }
+            }
+            self.contracts.commit_control(fact)?;
+        }
         let background = prepared.background;
         let background_exit = prepared.background_exit;
         if prepared.ecs_reset {
@@ -2977,7 +3097,31 @@ impl Simulator {
                 "array retention not guaranteed; SPEC digital policy invalidates array certainty; JESD238B.01 section 6.9.6".into(),None,None);
         }
         if let Some(raa) = prepared.raa {
+            if let Some(reference) = &prepared.source {
+                let before: BTreeMap<_, _> = self.raa.nonzero_banks().collect();
+                let after: BTreeMap<_, _> = raa.nonzero_banks().collect();
+                for bank in before.keys().chain(after.keys()) {
+                    if before.get(bank) != after.get(bank) {
+                        self.contracts.bind_state_source(
+                            crate::contracts::StateSubject::Raa(*bank),
+                            reference.clone(),
+                        );
+                    }
+                }
+            }
             self.raa = raa;
+        }
+        if let Some(reference) = &prepared.source {
+            for (bank, _) in &prepared.banks {
+                self.contracts.bind_state_source(
+                    crate::contracts::StateSubject::Bank(*bank),
+                    reference.clone(),
+                );
+            }
+            for subject in &prepared.source_subjects {
+                self.contracts
+                    .bind_state_source(*subject, reference.clone());
+            }
         }
         self.banks.extend(prepared.banks);
         if let Some(value) = prepared.registers {
@@ -2997,10 +3141,22 @@ impl Simulator {
             self.refresh_accounting = Some(value);
         }
         if let Some((entered, exited)) = prepared.power_down {
+            if let Some(reference) = &prepared.source {
+                self.contracts.bind_state_source(
+                    crate::contracts::StateSubject::PowerDown,
+                    reference.clone(),
+                );
+            }
             self.power_down_entered = entered;
             self.power_down_exited = exited;
         }
         if let Some((entered, exited)) = prepared.self_refresh {
+            if let Some(reference) = &prepared.source {
+                self.contracts.bind_state_source(
+                    crate::contracts::StateSubject::SelfRefresh,
+                    reference.clone(),
+                );
+            }
             self.self_refresh_entered = entered;
             self.self_refresh_exited = exited;
         }
@@ -3173,6 +3329,7 @@ impl Simulator {
         if decision.status != crate::decision::DecisionStatus::Allowed {
             return Err(Failure::decision(decision));
         }
+        self.prepare_command_source(&issued, &decision, &mut prepared)?;
         let mut compiled_plan = prepared.data.take();
         if self.prepare_power_down(&issued, &mut prepared)? {
             return Ok(prepared);
@@ -3384,6 +3541,7 @@ impl Simulator {
             assessment.checks.extend(result.checks);
             assessment.violations.extend(result.violations);
         }
+        self.bind_interval_sources(&mut assessment);
         Ok(assessment)
     }
     fn check_interval_family(

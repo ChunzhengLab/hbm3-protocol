@@ -532,8 +532,22 @@ fn scope_is_explicit_and_missing_state_is_not_reported_as_allowed() {
             ),
         )
         .unwrap();
-    assert_eq!(q.decision.status, S::Unsupported);
-    assert!(q.decision.blockers[0].detail.contains("not migrated"));
+    // Initialization has migrated to the composite decision: a ready device
+    // reports why the action is not applicable instead of "not migrated".
+    assert_ne!(q.decision.status, S::Allowed);
+    assert!(
+        q.decision
+            .coverage
+            .evaluated_domains
+            .contains(&Domain::Initialization)
+    );
+    assert!(!q.decision.blockers.is_empty());
+    assert!(
+        q.decision
+            .blockers
+            .iter()
+            .all(|b| !b.rule.source.is_empty() && !b.detail.contains("not migrated"))
+    );
 }
 
 #[test]

@@ -74,7 +74,7 @@ pub fn run(scenario: &str, profile: &str) -> Result<(), String> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     emit(
         &mut out,
-        json!({"type":"header","schema":"hbm3-wsp-trace-0.1","provenance":crate::provenance::metadata(&raw,&text),"source_sha256":SOURCE_HASH,"input_mode":"WSP_pins_and_logical_mission","wsp_scope":"single_channel; sourced_common_port_AC; reset_WIR_WDR_WSO; instruction_specific_checks_when_supported; mission_CA_DWORD_pins_and_vendor_MBIST_engine_not_checked","serial_sampling":"control_fault_stops; shifted_serial_fault_becomes_X","clock_contract":"declared_nominal_WRCK_period; minimum_pulses; three_initialization_periods; analog_and_variable_frequency_waveforms_not_certified","until_fs":header.until_fs}),
+        json!({"type":"header","schema":"hbm3-wsp-trace-0.2","provenance":crate::provenance::metadata(&raw,&text),"source_sha256":SOURCE_HASH,"input_mode":"WSP_pins_and_logical_mission","wsp_scope":"single_channel; sourced_common_port_AC; reset_WIR_WDR_WSO; instruction_specific_checks_when_supported; mission_CA_DWORD_pins_and_vendor_MBIST_engine_not_checked","serial_sampling":"control_fault_stops; shifted_serial_fault_becomes_X","clock_contract":"declared_nominal_WRCK_period; minimum_pulses; three_initialization_periods; analog_and_variable_frequency_waveforms_not_certified","until_fs":header.until_fs}),
     )?;
     let result = (|| {
         for batch in batches {

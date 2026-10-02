@@ -1,7 +1,7 @@
 //! Shared command assessment used by read-only queries and real preparation.
 use super::*;
 use crate::{
-    contracts::{EvaluationStatus, FactRef, RuleRef, Scope, Status},
+    contracts::{EvaluationStatus, FactRef, RuleRef, Scope, StateSubject, Status},
     decision::{
         BankPredicate, Blocker, CommandDecision, CommandEvaluation, DecisionStatus as S, Domain,
         Evidence, StateCheck,
@@ -31,6 +31,8 @@ pub(super) fn migrated(command: &Command) -> bool {
             | Command::SelfRefreshEnter
             | Command::SelfRefreshExit
             | Command::SelfRefreshHold
+            | Command::Initialize { .. }
+            | Command::TestPort { .. }
     )
 }
 fn gate(
@@ -43,6 +45,7 @@ fn gate(
     causes: Vec<Cause>,
 ) {
     out.blockers.push(Blocker {
+        facts: vec![],
         status,
         scope: Scope::Channel,
         rule: RuleRef::new(rule, source),
@@ -65,7 +68,7 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-35");
+        hash.update(b"hbm3-command-view-36");
         hash.update(bincode::serialize(&self.test_port).map_err(|e| e.to_string())?);
         hash.update(bincode::serialize(&self.ecs.modes_locked).map_err(|e| e.to_string())?);
         hash.update(bincode::serialize(&self.ecc_test.pairs).map_err(|e| e.to_string())?);
@@ -120,7 +123,7 @@ impl Simulator {
     }
     /// Composite single-candidate query for the migrated logical path. Future
     /// queued commands are not silently executed. Missing evidence is explicit;
-    /// initialization actions remain outside this command query. Same-time
+    /// initialization actions use their own shared transaction. Same-time
     /// peer compatibility is checked at group commit.
     pub fn evaluate(&self, at: SimTime, input: &CommandInput) -> Result<CommandEvaluation> {
         if at.0 < self.now {
@@ -157,6 +160,22 @@ impl Simulator {
                 reason,
                 vec![],
             );
+            out
+        } else if matches!(
+            normalized.command,
+            Command::Initialize { .. } | Command::TestPort { .. }
+        ) {
+            let mut out = match &normalized.command {
+                Command::Initialize { action } => {
+                    self.prepare_initialization(at.0, &normalized, action, false)?
+                        .0
+                }
+                Command::TestPort { event } => {
+                    self.prepare_test_port(at.0, &normalized, event, false)?.0
+                }
+                _ => unreachable!(),
+            };
+            self.assess_pending_control(at.0, &mut out);
             out
         } else {
             self.assess_command(&self.issued_at(at.0, &normalized), automatic, true)?
@@ -195,6 +214,7 @@ impl Simulator {
                 vec![],
             );
         }
+        decision.request = Some(self.request_fact(at.0, input));
         decision
             .coverage
             .evaluated_domains
@@ -208,6 +228,41 @@ impl Simulator {
         })
     }
 
+    fn assess_pending_control(&self, at: u64, out: &mut CommandDecision) {
+        out.coverage.evaluated_domains.push(Domain::PendingCommands);
+        for (&(time, _, _), event) in self.queue.range(..=(at, i8::MAX, u64::MAX)) {
+            let pending: Vec<_> = match event {
+                Event::Batch(batch) | Event::PinBatch(batch) => batch
+                    .commands
+                    .iter()
+                    .map(|i| (i.id.clone(), batch.at))
+                    .collect(),
+                Event::SampledPort { at, input } | Event::SampledInitialization { at, input } => {
+                    vec![(input.id.clone(), *at)]
+                }
+                Event::Decode(i) => vec![(i.id.clone(), SimTime(i.start))],
+                _ => vec![],
+            };
+            for (id, start) in pending {
+                gate(
+                    out,
+                    S::Indeterminate,
+                    "pending input before control",
+                    "SPEC sections 9/10; query does not execute queued inputs",
+                    None,
+                    format!("queued input {id} at {time} may change the control view"),
+                    vec![
+                        Cause::Command {
+                            operation: id.clone(),
+                            start,
+                        },
+                        self.input_cause(&id),
+                    ],
+                );
+            }
+        }
+    }
+
     pub(super) fn assess_command(
         &self,
         issued: &Issued,
@@ -215,6 +270,7 @@ impl Simulator {
         forecast: bool,
     ) -> Result<(CommandDecision, PreparedCommand)> {
         let mut out = CommandDecision::new(issued.start);
+        self.bind_request(issued, &mut out);
         if let Some(access) = &self.test_port.reset_required {
             out.coverage.evaluated_domains.push(Domain::Initialization);
             gate(
@@ -227,10 +283,16 @@ impl Simulator {
                     "interface state is undefined after {}; perform functional reset before mission-mode commands",
                     access.instruction
                 ),
-                vec![Cause::Command {
-                    operation: access.operation.clone(),
-                    start: access.at,
-                }],
+                vec![
+                    Cause::Command {
+                        operation: access.operation.clone(),
+                        start: access.at,
+                    },
+                    Cause::Fact(FactRef {
+                        operation: access.operation.clone(),
+                        fact: FactKey::TestPortAction,
+                    }),
+                ],
             );
             out.finish();
             return Ok((out, PreparedCommand::default()));
@@ -248,7 +310,7 @@ impl Simulator {
                 "JESD238B.01 sections 13.5.9,13.6; Table 133",
                 None,
                 "unload CHANNEL_ID before mission-mode operation",
-                vec![],
+                vec![Cause::Fact(self.test_port.evidence_ref())],
             );
             out.finish();
             return Ok((out, PreparedCommand::default()));
@@ -263,7 +325,7 @@ impl Simulator {
                 "JESD238B.01 section 13.5.9; Table 134 tOZCHN",
                 Some(deadline.0),
                 "DWORD outputs have not returned to functional mode",
-                vec![],
+                vec![Cause::Fact(self.test_port.evidence_ref())],
             );
         }
         out.coverage.evaluated_domains.extend([
@@ -292,10 +354,16 @@ impl Simulator {
                     "JESD238B.01 section 13.5.13; Table 134 note 14",
                     Some(ready),
                     "mode-register WDR update not yet valid for mission commands",
-                    vec![Cause::Command {
-                        operation: update.operation.clone(),
-                        start: update.start,
-                    }],
+                    vec![
+                        Cause::Command {
+                            operation: update.operation.clone(),
+                            start: update.start,
+                        },
+                        Cause::Fact(FactRef {
+                            operation: update.operation.clone(),
+                            fact: FactKey::ModeProgramming,
+                        }),
+                    ],
                 );
                 out.blockers.last_mut().unwrap().rule.parameters.push(
                     crate::contracts::ParameterBinding {
@@ -352,7 +420,7 @@ impl Simulator {
                     source,
                     None,
                     "training permits REF/RFM, RNOP/CNOP and MRS to clear its mode bit",
-                    vec![],
+                    vec![self.source_cause(StateSubject::Mode(8))],
                 );
             }
         }
@@ -371,7 +439,7 @@ impl Simulator {
                     "JESD238B.01 section 6.9.6; Figure 77 notes 1-3,13",
                     None,
                     "ECC test allows plain WR/RD, CNOP and MRS to disable ECCTM; row bus remains RNOP",
-                    vec![],
+                    vec![self.source_cause(StateSubject::Mode(9))],
                 );
             }
         }
@@ -401,6 +469,7 @@ impl Simulator {
                 idle_after_reference,
                 satisfied,
                 rule: requirement.source.clone(),
+                facts: vec![self.source(crate::contracts::StateSubject::Bank(requirement.bank))],
             };
             if certain && !satisfied {
                 let promised_idle = if requirement.predicate == BankPredicate::Idle {
@@ -430,6 +499,7 @@ impl Simulator {
                     S::NeedsAction
                 };
                 out.blockers.push(Blocker {
+                    facts: check.facts.clone(),
                     status,
                     scope: Scope::Bank(requirement.bank),
                     rule: requirement.source,
@@ -582,7 +652,10 @@ impl Simulator {
                     "JESD238B.01 section 6.9.6; Figure 77 note 1",
                     None,
                     detail,
-                    vec![],
+                    vec![
+                        self.source_cause(StateSubject::EccPair(plan.address.pc)),
+                        self.source_cause(StateSubject::Mode(9)),
+                    ],
                 );
             } else {
                 proposed.ecc_test = Some(test);
@@ -741,7 +814,7 @@ impl Simulator {
                 "JESD238B.01 Tables 29,30,32",
                 Some(Self::add(issued.start, grid - issued.start % grid)?),
                 "command on invalid CK edge",
-                vec![],
+                vec![Cause::Fact(self.lifecycle.configuration_origin())],
             );
             return Ok(());
         }
@@ -752,6 +825,10 @@ impl Simulator {
                     && !claim.row_nop
                 {
                     out.blockers.push(Blocker {
+                        facts: vec![FactRef {
+                            operation: claim.owner.clone(),
+                            fact: FactKey::InputObserved,
+                        }],
                         status: S::BlockedUntil,
                         scope: Scope::Channel,
                         rule: RuleRef::new(
@@ -778,6 +855,10 @@ impl Simulator {
                 && !(own_slots && claim.owner == issued.id)
             {
                 out.blockers.push(Blocker {
+                    facts: vec![FactRef {
+                        operation: claim.owner.clone(),
+                        fact: FactKey::InputObserved,
+                    }],
                     status: S::BlockedUntil,
                     scope: Scope::Channel,
                     rule: RuleRef::new(
@@ -805,7 +886,10 @@ impl Simulator {
                         "JESD238B.01 section 6.3.3.4",
                         Some(Self::add(start, self.ck())?),
                         "MRS requires RNOP for full row command cycle",
-                        vec![],
+                        self.slots.get(&(true, start)).map_or_else(
+                            || vec![self.source_cause(StateSubject::Mode(0))],
+                            |claim| vec![self.input_cause(&claim.owner)],
+                        ),
                     );
                 }
             }
@@ -847,10 +931,13 @@ impl Simulator {
                         "JESD238B.01 Table 32",
                         Some(Self::add(issued.start, self.ck() / 2)?),
                         "Table 32 disallows same-bank PRE on following falling edge; PREab following row command requires other PC",
-                        vec![Cause::Command {
-                            operation: prior.id.clone(),
-                            start: SimTime(prior.start),
-                        }],
+                        vec![
+                            Cause::Command {
+                                operation: prior.id.clone(),
+                                start: SimTime(prior.start),
+                            },
+                            self.command_cause(&prior.id),
+                        ],
                     );
                 }
             }
@@ -874,7 +961,7 @@ impl Simulator {
                 "JESD238B.01 section 6.3.4.1",
                 None,
                 "command not permitted during power-down; requires PDX",
-                vec![],
+                vec![self.source_cause(StateSubject::PowerDown)],
             );
         }
         if let Some(exit) = self.power_down_exited
@@ -901,7 +988,7 @@ impl Simulator {
                     "JESD238B.01 Figure 18 note 4; section 6.3.4.1",
                     Some(until),
                     "tXP not satisfied at command FIRST edge",
-                    vec![],
+                    vec![self.source_cause(StateSubject::PowerDown)],
                 );
             }
         }
@@ -921,7 +1008,7 @@ impl Simulator {
                 "JESD238B.01 section 6.3.4.2",
                 None,
                 "command not permitted during self refresh; requires SRX",
-                vec![],
+                vec![self.source_cause(StateSubject::SelfRefresh)],
             );
         }
         if let Some(exit) = self.self_refresh_exited
@@ -949,7 +1036,7 @@ impl Simulator {
                     "JESD238B.01 Figure 18 note 4; section 6.3.4.2",
                     Some(until),
                     "tXS/tXSMRS not satisfied at command FIRST edge",
-                    vec![],
+                    vec![self.source_cause(StateSubject::SelfRefresh)],
                 );
             }
         }
@@ -973,7 +1060,7 @@ impl Simulator {
                         "JESD238B.01 section 6.3.4.1; Table 93",
                         Some(until),
                         "tPD minimum stay not met",
-                        vec![],
+                        vec![self.source_cause(StateSubject::PowerDown)],
                     );
                 }
             } else if self.power_down_exited.is_none() {
@@ -984,7 +1071,7 @@ impl Simulator {
                     "JESD238B.01 section 6.3.4.1",
                     None,
                     "PDX without PDE",
-                    vec![],
+                    vec![self.source_cause(StateSubject::PowerDown)],
                 );
             }
         }
@@ -1018,10 +1105,13 @@ impl Simulator {
                         "JESD238B.01 Table 93 tACTPDE/tPRPDER/tPRPDEF/tREFPDE",
                         Some(until),
                         "row operation entry interval",
-                        vec![Cause::Command {
-                            operation: prior.id.clone(),
-                            start: SimTime(prior.start),
-                        }],
+                        vec![
+                            Cause::Command {
+                                operation: prior.id.clone(),
+                                start: SimTime(prior.start),
+                            },
+                            self.command_cause(&prior.id),
+                        ],
                     );
                 }
             }
@@ -1120,10 +1210,13 @@ impl Simulator {
                         "SPEC sections 4.2,4.4,4.5; unaccepted input is not a fact",
                         None,
                         "relevant queued command has not committed",
-                        vec![Cause::Command {
-                            operation: id.into(),
-                            start: SimTime(start),
-                        }],
+                        vec![
+                            Cause::Command {
+                                operation: id.into(),
+                                start: SimTime(start),
+                            },
+                            self.input_cause(id),
+                        ],
                     );
                 }
             }

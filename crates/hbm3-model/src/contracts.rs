@@ -20,6 +20,13 @@ pub use background::{BackgroundFact, BackgroundKind, EcsBinding, EcsEffectFact};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FactKey {
+    CandidateRequest,
+    InputObserved,
+    CommandExecution,
+    Configuration,
+    InitializationAction,
+    TestPortAction,
+    ModeProgramming,
     DataStart,
     DataEnd,
     ParityStart,
@@ -57,6 +64,9 @@ pub struct ParameterBinding {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ParameterOrigin {
+    Standard {
+        source: String,
+    },
     Profile {
         field: String,
         evidence: Option<crate::config::Evidence>,
@@ -415,8 +425,69 @@ pub struct PhysicalWriteSampleView {
     pub state: PhysicalSampleState,
 }
 
+/// Accepted control evidence. Consumers retain references rather than copies of
+/// this event or an independently reconstructed control history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlFact {
+    pub reference: FactRef,
+    pub at: SimTime,
+    pub scope: Scope,
+    pub event: ControlEvent,
+    pub input: ControlInputSource,
+    pub constraints: Vec<RuleRef>,
+    pub evidence: RuleRef,
+    pub dependencies: Vec<FactRef>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlInputSource {
+    QueryRequest,
+    SampledMission,
+    MissionCommand,
+    Configuration,
+    Normalized,
+    SampledInitialization,
+    SampledWrapper,
+    ModeRegisterCommand,
+    ModeRegisterWrapper { sampled: bool },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlEvent {
+    Input {
+        requested_at: SimTime,
+        command: crate::device::Command,
+    },
+    CommandExecution {
+        start: SimTime,
+        command: crate::device::Command,
+    },
+    Configuration {
+        startup: crate::config::Startup,
+    },
+    Initialization(crate::lifecycle::InitAction),
+    TestPort(crate::ieee1500::PortEvent),
+    ModeProgramming {
+        command_start: SimTime,
+        values: Vec<(u8, u8)>,
+    },
+}
+/// Identity of the producer which last changed a specialized state. This is
+/// an index of shared facts, not another copy of those facts or their values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) enum StateSubject {
+    Lifecycle,
+    Bank(BankKey),
+    PowerDown,
+    SelfRefresh,
+    Mode(u8),
+    RefreshRound { pc: u8, sid: u8 },
+    RefreshAccounting,
+    Raa(BankKey),
+    EccPair(u8),
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Ledger {
+    control: BTreeMap<(String, FactKey), ControlFact>,
+    state_sources: BTreeMap<StateSubject, FactRef>,
     operations: BTreeMap<String, OperationPlan>,
     active: BTreeSet<String>,
     dominant: BTreeMap<(Capability, Scope, Edge), (SimTime, String)>,
@@ -435,6 +506,48 @@ pub(crate) struct Ledger {
     next_ecs_scan: u64,
 }
 impl Ledger {
+    pub(crate) fn state_source(&self, subject: StateSubject) -> FactRef {
+        self.state_sources
+            .get(&subject)
+            .or_else(|| self.state_sources.get(&StateSubject::Lifecycle))
+            .cloned()
+            .unwrap_or_else(|| FactRef {
+                operation: "$configuration".into(),
+                fact: FactKey::Configuration,
+            })
+    }
+    pub(crate) fn bind_state_source(&mut self, subject: StateSubject, reference: FactRef) {
+        self.state_sources.insert(subject, reference);
+    }
+    pub(crate) fn reset_state_sources(&mut self, reference: FactRef) {
+        self.state_sources.clear();
+        self.state_sources
+            .insert(StateSubject::Lifecycle, reference);
+    }
+    pub(crate) fn contains_fact(&self, reference: &FactRef) -> bool {
+        self.control_fact(reference).is_some()
+            || self
+                .operations
+                .get(&reference.operation)
+                .is_some_and(|p| p.facts.contains_key(&reference.fact))
+    }
+
+    pub(crate) fn commit_control(&mut self, fact: ControlFact) -> Result<()> {
+        let key = (fact.reference.operation.clone(), fact.reference.fact);
+        if self.control.contains_key(&key) {
+            return Err("duplicate accepted control fact".into());
+        }
+        self.control.insert(key, fact);
+        Ok(())
+    }
+    pub(crate) fn control_facts(&self) -> impl Iterator<Item = &ControlFact> {
+        self.control.values()
+    }
+    pub(crate) fn control_fact(&self, reference: &FactRef) -> Option<&ControlFact> {
+        self.control
+            .get(&(reference.operation.clone(), reference.fact))
+    }
+
     /// Retire only proven completion, not elapsed deadlines. One completed
     /// producer remains for every capability/scope/edge bound so future AP
     /// still records its causal references. Pending and failed work stays live.
@@ -1433,6 +1546,9 @@ impl Ledger {
     /// Reconstruct the exact causal roots through the same dependency graph
     /// used by projection and confirmation, including cross-operation AP.
     pub fn fact_failures(&self, reference: &FactRef) -> Result<Vec<WriteFault>> {
+        if self.control_fact(reference).is_some() {
+            return Ok(vec![]);
+        }
         let plan = self.get(&reference.operation)?;
         let mut failures = vec![];
         for dependency in &plan.fact(reference.fact).dependencies {
@@ -1704,6 +1820,9 @@ impl Ledger {
         &self,
         reference: &FactRef,
     ) -> Result<Vec<crate::write_strobe::PhysicalWriteFault>> {
+        if self.control_fact(reference).is_some() {
+            return Ok(vec![]);
+        }
         let plan = self.get(&reference.operation)?;
         let mut roots = plan.physical_failures.clone();
         let mut prior: Vec<_> = plan

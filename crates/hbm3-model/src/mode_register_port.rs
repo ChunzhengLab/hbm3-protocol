@@ -8,6 +8,7 @@ use crate::{
 impl Simulator {
     pub(super) fn prepare_wrapper_modes(
         &self,
+        at: u64,
         port: &mut PortState,
         input: &CommandInput,
         event: &PortEvent,
@@ -37,16 +38,17 @@ impl Simulator {
         {
             let parameter = &self.config.raw().mrs.as_ref().unwrap().mode_delay;
             let ready = Self::add(*start, parameter.value)?;
-            if self.now < ready {
+            if at < ready {
                 use crate::{
                     contracts::{ParameterBinding, ParameterOrigin, RuleRef, Scope},
                     decision::{Blocker, CommandDecision, DecisionStatus, Evidence},
                 };
-                let mut decision = CommandDecision::new(self.now);
+                let mut decision = CommandDecision::new(at);
                 decision.blockers.push(Blocker {
+                    facts: vec![],
                     status: DecisionStatus::BlockedUntil,
                     scope: Scope::Channel,
-                    at: SimTime(self.now),
+                    at: SimTime(at),
                     conditional_earliest_start: Some(SimTime(ready)),
                     rule: RuleRef::new(
                         "tMRSS=tMOD",
@@ -87,32 +89,67 @@ impl Simulator {
             retain_ecc_outcomes: true,
             ..Default::default()
         };
-        let mut decision = crate::decision::CommandDecision::new(self.now);
+        let mut decision = crate::decision::CommandDecision::new(at);
         let bits = port.shifted_mode_registers();
         for address in 0..16 {
             // Whole RFU MR13 is Don't Care; MR10/12 require vendor semantics.
             if matches!(address, 10 | 12 | 13) {
                 if address != 13 && bits[address * 8..address * 8 + 8].contains(&Logic::One) {
-                    return Err(
-                        "vendor-specific MR10/MR12 set is not implemented; Tables 22/24".into(),
-                    );
+                    decision.blockers.push(crate::decision::Blocker {
+                        facts: vec![],
+                        status: crate::decision::DecisionStatus::Unsupported,
+                        scope: crate::contracts::Scope::Channel,
+                        rule: crate::contracts::RuleRef::new(
+                            "vendor mode-register support",
+                            "JESD238B.01 Tables 22/24",
+                        ),
+                        at: SimTime(at),
+                        conditional_earliest_start: None,
+                        evidence: crate::decision::Evidence::References(vec![Cause::Fact(
+                            port.evidence_ref(),
+                        )]),
+                        detail: "vendor-specific MR10/MR12 set is not implemented; Tables 22/24"
+                            .into(),
+                    });
                 }
                 continue;
             }
             let mut value = 0u8;
+            let mut known = true;
             for bit in 0..8 {
                 // Table 20 note 3: dump/set can neither set nor clear lockout.
                 if address == 8 && bit == 0 {
                     value |= self.registers.read(8)?.unwrap_or(0) & 1;
                     continue;
                 }
-                let logic = bits[address * 8 + bit].known().ok_or_else(|| {
-                    format!("MR{address} OP{bit} WDR update is indeterminate; Table 122")
-                })?;
-                value |= u8::from(logic) << bit;
+                if let Some(logic) = bits[address * 8 + bit].known() {
+                    value |= u8::from(logic) << bit;
+                } else {
+                    known = false;
+                    decision.blockers.push(crate::decision::Blocker {
+                        facts: vec![],
+                        status: crate::decision::DecisionStatus::Indeterminate,
+                        scope: crate::contracts::Scope::Channel,
+                        rule: crate::contracts::RuleRef::new(
+                            "mode-register WDR evidence",
+                            "JESD238B.01 Table 122",
+                        ),
+                        at: SimTime(at),
+                        conditional_earliest_start: None,
+                        evidence: crate::decision::Evidence::References(vec![Cause::Fact(
+                            port.evidence_ref(),
+                        )]),
+                        detail: format!(
+                            "MR{address} OP{bit} WDR update is indeterminate; Table 122"
+                        ),
+                    });
+                }
+            }
+            if !known {
+                continue;
             }
             let issued = self.issued_at(
-                self.now,
+                at,
                 &CommandInput {
                     id: input.id.clone(),
                     command: Command::ModeRegisterSet {

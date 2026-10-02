@@ -121,6 +121,7 @@ impl Simulator {
     }
 
     pub(in crate::device) fn assess_lifecycle(&self, issued: &Issued, out: &mut CommandDecision) {
+        self.bind_request(issued, out);
         use crate::lifecycle::CommandReadiness as R;
         if !out
             .coverage
@@ -148,7 +149,9 @@ impl Simulator {
             "command before initialization ready / tINIT5",
             vec![],
         );
-        out.blockers.last_mut().unwrap().evidence = Evidence::Initialization(readiness);
+        let blocker = out.blockers.last_mut().unwrap();
+        blocker.evidence = Evidence::Initialization(readiness);
+        blocker.facts = vec![self.source(StateSubject::Lifecycle)];
     }
 
     // Shared mode semantics; the caller supplies CA or wrapper timing/admission.
@@ -183,7 +186,13 @@ impl Simulator {
                 &v.detail,
                 vec![],
             );
-            out.blockers.last_mut().unwrap().evidence = Evidence::ModeRegister(v);
+            let blocker = out.blockers.last_mut().unwrap();
+            blocker.facts = vec![
+                self.source(StateSubject::Mode(address)),
+                self.lifecycle.configuration_origin(),
+            ];
+            blocker.rule.parameters.extend(self.registers.column_parameters(&self.config).into_iter().filter(|p| matches!(p.origin, crate::contracts::ParameterOrigin::ModeRegister { address: a, .. } if a == address)));
+            blocker.evidence = Evidence::ModeRegister(v);
         } else {
             if address == 8 && self.registers.read(8)?.map(|v| v & 0x30) != Some(value & 0x30) {
                 for (bank, count) in self.raa.nonzero_banks() {
@@ -198,6 +207,10 @@ impl Simulator {
                     );
                     let blocker = out.blockers.last_mut().unwrap();
                     blocker.scope = Scope::Bank(bank);
+                    blocker.facts = vec![
+                        self.source(StateSubject::Raa(bank)),
+                        self.source(StateSubject::Mode(8)),
+                    ];
                     blocker.evidence = Evidence::RefreshManagementLevelChange(
                         crate::rfm::RaaLevelChangeViolation {
                             bank,
@@ -276,7 +289,7 @@ impl Simulator {
                         "JESD238B.01 section 6.9.6; Figure 77",
                         None,
                         "exit low power before entering ECCTM",
-                        vec![],
+                        vec![self.source_cause(StateSubject::PowerDown)],
                     );
                 } else if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                     ledger.freeze_for_ecc_test(issued.start)?;
@@ -308,7 +321,51 @@ impl Simulator {
                 .lifecycle
                 .clone()
                 .unwrap_or_else(|| self.lifecycle.clone());
-            lifecycle.record_mrs(address, issued.start);
+            lifecycle.record_mrs_origin(
+                address,
+                issued.start,
+                FactRef {
+                    operation: issued.id.clone(),
+                    fact: FactKey::ModeProgramming,
+                },
+            );
+            if let Some(fact) = proposed
+                .control_facts
+                .iter_mut()
+                .find(|f| f.reference.operation == issued.id)
+            {
+                if let crate::contracts::ControlEvent::ModeProgramming { values, .. } =
+                    &mut fact.event
+                {
+                    values.push((address, value));
+                }
+            } else {
+                proposed.control_facts.push(crate::contracts::ControlFact {
+                    reference: FactRef {
+                        operation: issued.id.clone(),
+                        fact: FactKey::ModeProgramming,
+                    },
+                    at: SimTime(self.now),
+                    scope: Scope::Channel,
+                    input: crate::contracts::ControlInputSource::ModeRegisterCommand,
+                    event: crate::contracts::ControlEvent::ModeProgramming {
+                        command_start: SimTime(issued.start),
+                        values: vec![(address, value)],
+                    },
+                    constraints: vec![RuleRef::new(
+                        "mode-register interpretation",
+                        "JESD238B.01 Tables 10-27",
+                    )],
+                    evidence: RuleRef::new(
+                        "accepted mode programming",
+                        "JESD238B.01 Tables 10-27; CA section 6.3.3.4 / WDR section 13.5.13",
+                    ),
+                    dependencies: vec![
+                        self.lifecycle.configuration_origin(),
+                        self.lifecycle.mode_programming_origin(),
+                    ],
+                });
+            }
             proposed.lifecycle = Some(lifecycle);
         }
         Ok(())
@@ -396,6 +453,10 @@ impl Simulator {
                         let b = out.blockers.last_mut().unwrap();
                         b.scope = Scope::Bank(bank);
                         b.rule = self.rfm_rule();
+                        b.facts = vec![
+                            self.source(StateSubject::Raa(bank)),
+                            self.source(StateSubject::Mode(8)),
+                        ];
                         b.evidence = Evidence::RefreshManagement(v);
                     } else {
                         let mut raa = self.raa.clone();
@@ -456,6 +517,10 @@ impl Simulator {
                         );
                         let b = out.blockers.last_mut().unwrap();
                         b.scope = Scope::Bank(bank);
+                        b.facts = vec![self.source(StateSubject::RefreshRound {
+                            pc: bank.pc,
+                            sid: bank.sid,
+                        })];
                         b.evidence = Evidence::RefreshRound(v);
                     }
                 } else if let Command::RefreshAll { pc } = issued.command {
@@ -476,6 +541,10 @@ impl Simulator {
                     );
                     let b = out.blockers.last_mut().unwrap();
                     b.scope = Scope::Bank(bank);
+                    b.facts = vec![self.source(StateSubject::RefreshRound {
+                        pc: bank.pc,
+                        sid: bank.sid,
+                    })];
                     b.evidence = Evidence::RefreshRound(v);
                 }
                 let targets = self.affected_banks(&issued.command)?;
@@ -556,6 +625,7 @@ impl Simulator {
                         let b = out.blockers.last_mut().unwrap();
                         b.scope = v.bank.map_or(Scope::Channel, Scope::Bank);
                         b.rule = self.refresh_obligation_rule();
+                        b.facts = vec![self.source(StateSubject::RefreshAccounting)];
                         b.evidence = Evidence::RefreshAccounting(v);
                     }
                 }
@@ -587,7 +657,7 @@ impl Simulator {
                         "JESD238B.01 section 6.3.4.2",
                         None,
                         "already in self refresh",
-                        vec![],
+                        vec![self.source_cause(StateSubject::SelfRefresh)],
                     );
                 } else if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                     let violations = ledger.assess_deadlines(issued.start)?;
@@ -608,6 +678,7 @@ impl Simulator {
                             let b = out.blockers.last_mut().unwrap();
                             b.scope = v.bank.map_or(Scope::Channel, Scope::Bank);
                             b.rule = self.refresh_obligation_rule();
+                            b.facts = vec![self.source(StateSubject::RefreshAccounting)];
                             b.evidence = Evidence::RefreshAccounting(v);
                         }
                     }
@@ -637,10 +708,13 @@ impl Simulator {
                             "JESD238B.01 section 6.3.4.2; Figure 56; Table 93",
                             Some(until),
                             "tCKSR/tCPDED minimum self refresh stay not met",
-                            vec![Cause::Command {
-                                operation: fact.operation.clone(),
-                                start: fact.started,
-                            }],
+                            vec![
+                                Cause::Command {
+                                    operation: fact.operation.clone(),
+                                    start: fact.started,
+                                },
+                                self.command_cause(&fact.operation),
+                            ],
                         );
                     }
                     proposed.background_exit = Some((
@@ -677,7 +751,7 @@ impl Simulator {
                         "JESD238B.01 section 6.3.4.2",
                         None,
                         "SRX without SRE",
-                        vec![],
+                        vec![self.source_cause(StateSubject::SelfRefresh)],
                     );
                 }
             }
@@ -690,7 +764,7 @@ impl Simulator {
                         "JESD238B.01 section 6.3.4.2; Figure 56",
                         None,
                         "self refresh hold outside SRE",
-                        vec![],
+                        vec![self.source_cause(StateSubject::SelfRefresh)],
                     );
                 }
             }

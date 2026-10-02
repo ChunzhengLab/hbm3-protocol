@@ -96,12 +96,15 @@ pub enum Operator {
 }
 #[derive(Debug, Clone)]
 pub struct Rule {
+    pub parameters: Vec<crate::contracts::ParameterBinding>,
     pub id: String,
     pub source: String,
     pub operator: Operator,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Violation {
+    pub parameters: Vec<crate::contracts::ParameterBinding>,
+    pub facts: Vec<crate::contracts::FactRef>,
     pub rule: String,
     pub source: String,
     pub event_id: String,
@@ -117,6 +120,8 @@ pub struct Violation {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleCheck {
+    pub parameters: Vec<crate::contracts::ParameterBinding>,
+    pub facts: Vec<crate::contracts::FactRef>,
     pub rule: String,
     pub source: String,
     pub event: TimingEvent,
@@ -165,6 +170,8 @@ pub fn evaluate(
                 let violation = if let Some(previous) = previous {
                     let earliest = previous.at.checked_add(*minimum)?;
                     (event.at < earliest).then(|| Violation {
+                        parameters: rule.parameters.clone(),
+                        facts: vec![],
                         rule: rule.id.clone(),
                         source: rule.source.clone(),
                         event_id: event.id.clone(),
@@ -204,6 +211,8 @@ pub fn evaluate(
                 let violation = if recent.len() >= *limit {
                     let boundary = &recent[recent.len() - limit];
                     Some(Violation {
+                        parameters: rule.parameters.clone(),
+                        facts: vec![],
                         rule: rule.id.clone(),
                         source: rule.source.clone(),
                         event_id: event.id.clone(),
@@ -223,6 +232,8 @@ pub fn evaluate(
             _ => continue,
         };
         out.checks.push(RuleCheck {
+            parameters: rule.parameters.clone(),
+            facts: vec![],
             rule: rule.id.clone(),
             source: rule.source.clone(),
             event: event.clone(),

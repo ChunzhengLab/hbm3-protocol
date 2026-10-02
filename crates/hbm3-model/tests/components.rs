@@ -125,6 +125,7 @@ fn event(id: &str, t: u64, kind: EventKind, pc: u8) -> TimingEvent {
 fn history() -> TimingHistory {
     TimingHistory::new(vec![
         Rule {
+            parameters: vec![],
             id: "tRCDRD".into(),
             source: "JESD238B.01 Figure 18; synthetic 10 fs".into(),
             operator: Operator::MinimumInterval {
@@ -135,6 +136,7 @@ fn history() -> TimingHistory {
             },
         },
         Rule {
+            parameters: vec![],
             id: "tFAW".into(),
             source: "JESD238B.01 Table 93 note 10; synthetic 20 fs".into(),
             operator: Operator::RollingCount {

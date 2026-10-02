@@ -4,6 +4,50 @@
 use crate::{Result, pins::Logic, types::SimTime};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug)]
+pub(crate) struct PortViolation {
+    pub status: crate::decision::DecisionStatus,
+    pub rule: crate::contracts::RuleRef,
+    pub detail: String,
+}
+impl PortViolation {
+    fn new(
+        status: crate::decision::DecisionStatus,
+        rule: &str,
+        source: &str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            status,
+            rule: crate::contracts::RuleRef::new(rule, source),
+            detail: detail.into(),
+        }
+    }
+    fn needs(rule: &str, source: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            crate::decision::DecisionStatus::NeedsAction,
+            rule,
+            source,
+            detail,
+        )
+    }
+    fn unknown(rule: &str, source: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            crate::decision::DecisionStatus::Indeterminate,
+            rule,
+            source,
+            detail,
+        )
+    }
+    fn unsupported(rule: &str, source: &str, detail: impl Into<String>) -> Self {
+        Self::new(
+            crate::decision::DecisionStatus::Unsupported,
+            rule,
+            source,
+            detail,
+        )
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PortEvent {
     /// Environmental input, not a WRCK edge. Per-SID values are the maximum
@@ -111,6 +155,7 @@ pub struct PortState {
     channel_id_shift: Logic,
     channel_id_enable: bool,
     pub channel_id_output: ChannelIdOutput,
+    origin: Option<crate::contracts::FactRef>,
     channel_id_config: Option<crate::config::ChannelIdConfig>,
 }
 impl Default for PortState {
@@ -143,6 +188,7 @@ impl Default for PortState {
             channel_id_enable: false,
             channel_id_output: ChannelIdOutput::default(),
             channel_id_config: None,
+            origin: None,
         }
     }
 }
@@ -261,9 +307,13 @@ impl PortState {
         self.wrapper_reset(at);
         self.reset_required = None;
     }
-    fn select(&mut self, select: bool, active: bool) -> Result<()> {
+    fn select(&mut self, select: bool, active: bool) -> std::result::Result<(), PortViolation> {
         if self.select_wir != select && active {
-            return Err("SelectWIR must change with CaptureWR/ShiftWR/UpdateWR inactive; JESD238B.01 Figure 100".into());
+            return Err(PortViolation::needs(
+                "SelectWIR inactive transition",
+                "JESD238B.01 Figure 100",
+                "SelectWIR must change with CaptureWR/ShiftWR/UpdateWR inactive; JESD238B.01 Figure 100",
+            ));
         }
         self.select_wir = select;
         Ok(())
@@ -278,6 +328,27 @@ impl PortState {
     /// Atomic control event. Indeterminate or unimplemented defined instructions
     /// are rejected before altering the active instruction. RFU selects BYPASS.
     pub fn apply(&mut self, at: SimTime, id: &str, event: &PortEvent) -> Result<PortReport> {
+        let report = self.prepare(at, id, event).map_err(|e| e.detail)?;
+        *self = report.state.clone();
+        Ok(report)
+    }
+    pub(crate) fn bind_evidence(&mut self, reference: crate::contracts::FactRef) {
+        self.origin = Some(reference);
+    }
+    pub(crate) fn evidence_ref(&self) -> crate::contracts::FactRef {
+        self.origin
+            .clone()
+            .unwrap_or_else(|| crate::contracts::FactRef {
+                operation: "$configuration".into(),
+                fact: crate::contracts::FactKey::Configuration,
+            })
+    }
+    pub(crate) fn prepare(
+        &self,
+        at: SimTime,
+        id: &str,
+        event: &PortEvent,
+    ) -> std::result::Result<PortReport, PortViolation> {
         let mut next = self.clone();
         let mut destructive = false;
         match *event {
@@ -287,13 +358,21 @@ impl PortState {
                     .iter()
                     .chain(readings.by_sid.iter().flatten())
                 {
-                    reading.bits()?;
+                    reading.bits().map_err(|e| {
+                        PortViolation::needs(
+                            "sensor temperature encoding",
+                            "JESD238B.01 Tables 121/126",
+                            e,
+                        )
+                    })?;
                 }
                 for (sid, reading) in readings.by_sid.iter().enumerate() {
                     if reading.is_some() && next.supported_sids & (1 << sid) == 0 {
-                        return Err(
-                            "sensor reading for unsupported SID; JESD238B.01 Table 4".into()
-                        );
+                        return Err(PortViolation::needs(
+                            "sensor SID",
+                            "JESD238B.01 Table 4",
+                            "sensor reading for unsupported SID; JESD238B.01 Table 4",
+                        ));
                     }
                 }
                 next.sensors = readings.clone();
@@ -309,7 +388,11 @@ impl PortState {
             } => {
                 next.select(select_wir, capture || shift)?;
                 if capture && shift {
-                    return Err("simultaneous CaptureWR and ShiftWR are not supported".into());
+                    return Err(PortViolation::unsupported(
+                        "simultaneous wrapper controls",
+                        "IEEE1500 event input contract; JESD238B.01 Figure 100",
+                        "simultaneous CaptureWR and ShiftWR are not supported",
+                    ));
                 }
                 if select_wir {
                     // Section 13.4: CaptureWR has no effect on the WIR.
@@ -367,10 +450,14 @@ impl PortState {
                             channel_select: 0 | 0x1f,
                         } => {
                             if capture {
-                                next.mode_register_shift = next
-                                    .mode_registers
-                                    .clone()
-                                    .ok_or("MODE_REGISTER_DUMP_SET not configured")?;
+                                next.mode_register_shift =
+                                    next.mode_registers.clone().ok_or_else(|| {
+                                        PortViolation::unsupported(
+                                            "mode-register port configuration",
+                                            "JESD238B.01 section 13.5.13; Table 134",
+                                            "MODE_REGISTER_DUMP_SET not configured",
+                                        )
+                                    })?;
                             } else if shift {
                                 next.serial_out = next.mode_register_shift.remove(0);
                                 next.mode_register_shift.push(if input.known().is_some() {
@@ -384,8 +471,13 @@ impl PortState {
                             channel_select: 0 | 0x1f,
                         } => {
                             if capture {
-                                next.ecs_log_shift =
-                                    next.ecs_log.clone().ok_or("ECS_ERROR_LOG not enabled")?;
+                                next.ecs_log_shift = next.ecs_log.clone().ok_or_else(|| {
+                                    PortViolation::unsupported(
+                                        "ECS log support",
+                                        "JESD238B.01 section 13.5.19",
+                                        "ECS_ERROR_LOG not enabled",
+                                    )
+                                })?;
                             } else if shift {
                                 next.serial_out = next.ecs_log_shift.remove(0);
                                 next.ecs_log_shift.push(Logic::X); // Read-only: WSI is ignored (§13.3.1).
@@ -432,7 +524,14 @@ impl PortState {
                                     if unsupported || reading.is_some() {
                                         *value |= reading
                                             .map(TemperatureReading::bits)
-                                            .transpose()?
+                                            .transpose()
+                                            .map_err(|e| {
+                                                PortViolation::needs(
+                                                    "sensor temperature encoding",
+                                                    "JESD238B.01 Tables 121/126",
+                                                    e,
+                                                )
+                                            })?
                                             .unwrap_or(0)
                                             << (9 * sid);
                                         *known |= 0x1ff << (9 * sid);
@@ -459,48 +558,106 @@ impl PortState {
                 next.select(select_wir, update)?;
                 if update && select_wir {
                     if next.wir_known_mask & 0xff != 0xff {
-                        return Err(
-                            "IEEE1500 instruction is indeterminate: WIR contains unknown bits"
-                                .into(),
-                        );
+                        return Err(PortViolation::unknown(
+                            "WIR opcode evidence",
+                            "JESD238B.01 section 13.4; Table 108",
+                            "IEEE1500 instruction is indeterminate: WIR contains unknown bits",
+                        ));
                     }
                     let opcode = next.wir_value as u8;
                     let channel = (next.wir_value >> 8) as u8;
                     if matches!(opcode, 6 | 0x0b | 0x0e | 0x10 | 0x15 | 0x18)
                         && next.wir_known_mask & 0x1f00 != 0x1f00
                     {
-                        return Err(
-                            "IEEE1500 channel selection is indeterminate; JESD238B.01 Table 108"
-                                .into(),
-                        );
+                        return Err(PortViolation::unknown(
+                            "WIR channel evidence",
+                            "JESD238B.01 Table 108",
+                            "IEEE1500 channel selection is indeterminate; JESD238B.01 Table 108",
+                        ));
                     }
                     next.instruction = match opcode {
                         0 => Instruction::Bypass,
                         5 => Instruction::HbmReset,
                         0x0b if channel <= 0x0f || channel == 0x1f => {
-                            if matches!(channel,0|0x1f) && next.channel_id_config.is_none() {
-                                return Err("CHANNEL_ID needs declared tOVCHN/tOZCHN; Tables 118/134".into());
+                            if matches!(channel, 0 | 0x1f) && next.channel_id_config.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "CHANNEL_ID output timing",
+                                    "JESD238B.01 Tables 118/134",
+                                    "CHANNEL_ID needs declared tOVCHN/tOZCHN; Tables 118/134",
+                                ));
                             }
-                            Instruction::ChannelId { channel_select: channel }
-                        },
-                        0x0b => return Err("reserved CHANNEL_ID selection; Tables 107/108".into()),
+                            Instruction::ChannelId {
+                                channel_select: channel,
+                            }
+                        }
+                        0x0b => {
+                            return Err(PortViolation::needs(
+                                "CHANNEL_ID channel selection",
+                                "JESD238B.01 Tables 107/108",
+                                "reserved CHANNEL_ID selection; Tables 107/108",
+                            ));
+                        }
                         0x10 if channel <= 0x0f || channel == 0x1f => {
-                            if matches!(channel,0|0x1f) && next.mode_registers.is_none() {
-                                return Err("MODE_REGISTER_DUMP_SET requires explicit tUPDMRS".into());
+                            if matches!(channel, 0 | 0x1f) && next.mode_registers.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "mode-register port timing",
+                                    "JESD238B.01 section 13.5.13; Table 134",
+                                    "MODE_REGISTER_DUMP_SET requires explicit tUPDMRS",
+                                ));
                             }
-                            Instruction::ModeRegisterDumpSet {channel_select: channel}
-                        },
-                        0x10 => return Err("reserved MODE_REGISTER_DUMP_SET selection; Table 108".into()),
+                            Instruction::ModeRegisterDumpSet {
+                                channel_select: channel,
+                            }
+                        }
+                        0x10 => {
+                            return Err(PortViolation::needs(
+                                "mode-register channel selection",
+                                "JESD238B.01 Table 108",
+                                "reserved MODE_REGISTER_DUMP_SET selection; Table 108",
+                            ));
+                        }
                         0x18 if channel <= 0x0f || channel == 0x1f => {
-                            if matches!(channel,0|0x1f) && next.ecs_log.is_none() {return Err("ECS_ERROR_LOG requires ECS support".into());}
-                            Instruction::EcsErrorLog {channel_select:channel}
-                        },
-                        0x18 => return Err("reserved ECS_ERROR_LOG channel selection; Table 108".into()),
+                            if matches!(channel, 0 | 0x1f) && next.ecs_log.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "ECS log support",
+                                    "JESD238B.01 section 13.5.19",
+                                    "ECS_ERROR_LOG requires ECS support",
+                                ));
+                            }
+                            Instruction::EcsErrorLog {
+                                channel_select: channel,
+                            }
+                        }
+                        0x18 => {
+                            return Err(PortViolation::needs(
+                                "ECS log channel selection",
+                                "JESD238B.01 Table 108",
+                                "reserved ECS_ERROR_LOG channel selection; Table 108",
+                            ));
+                        }
                         0x0f => Instruction::Temperature,
-                        0x0e if channel <= 0x0f || channel == 0x1f => Instruction::DeviceId { channel_select: channel },
-                        0x0e => return Err("reserved DEVICE_ID channel selection; JESD238B.01 Tables 107/108".into()),
-                        0x15 if channel <= 0x0f || channel == 0x1f => Instruction::ChannelTemperature { channel_select: channel },
-                        0x15 => return Err("reserved CHANNEL_TEMPERATURE channel selection; JESD238B.01 Tables 107/108".into()),
+                        0x0e if channel <= 0x0f || channel == 0x1f => Instruction::DeviceId {
+                            channel_select: channel,
+                        },
+                        0x0e => {
+                            return Err(PortViolation::needs(
+                                "DEVICE_ID channel selection",
+                                "JESD238B.01 Tables 107/108",
+                                "reserved DEVICE_ID channel selection; JESD238B.01 Tables 107/108",
+                            ));
+                        }
+                        0x15 if channel <= 0x0f || channel == 0x1f => {
+                            Instruction::ChannelTemperature {
+                                channel_select: channel,
+                            }
+                        }
+                        0x15 => {
+                            return Err(PortViolation::needs(
+                                "temperature channel selection",
+                                "JESD238B.01 Tables 107/108",
+                                "reserved CHANNEL_TEMPERATURE channel selection; JESD238B.01 Tables 107/108",
+                            ));
+                        }
                         // Table 108 note 1: unsupported standard encodings
                         // select BYPASS. Vendor-defined codes remain unknown.
                         3 | 4 | 0x0c | 0x1c..=0x3f => Instruction::Bypass,
@@ -508,14 +665,19 @@ impl PortState {
                             channel_select: channel,
                         },
                         6 => {
-                            return Err(
-                                "reserved MBIST channel selection; JESD238B.01 Tables 107/108"
-                                    .into(),
-                            );
+                            return Err(PortViolation::needs(
+                                "MBIST channel selection",
+                                "JESD238B.01 Tables 107/108",
+                                "reserved MBIST channel selection; JESD238B.01 Tables 107/108",
+                            ));
                         }
                         _ => {
-                            return Err(format!(
-                                "IEEE1500 opcode {opcode:02x} is not implemented; JESD238B.01 Table 108"
+                            return Err(PortViolation::unsupported(
+                                "IEEE1500 instruction coverage",
+                                "JESD238B.01 Table 108; SPEC modeled instruction scope",
+                                format!(
+                                    "IEEE1500 opcode {opcode:02x} is not implemented; JESD238B.01 Table 108"
+                                ),
                             ));
                         }
                     };
@@ -552,14 +714,15 @@ impl PortState {
                         }
                     )
                 {
-                    next.channel_id_enable = next
-                        .channel_id_shift
-                        .known()
-                        .ok_or("CHANNEL_ID enable bit unknown; Table 118")?;
+                    next.channel_id_enable = next.channel_id_shift.known().ok_or_else(|| {
+                        PortViolation::unknown(
+                            "CHANNEL_ID WDR evidence",
+                            "JESD238B.01 Table 118",
+                            "CHANNEL_ID enable bit unknown; Table 118",
+                        )
+                    })?;
                 } else if update && next.instruction == Instruction::HbmReset {
-                    next.hbm_reset = next.reset_shift.known().ok_or(
-                        "HBM_RESET update is indeterminate: WDR bit unknown; JESD238B.01 Table 111",
-                    )?;
+                    next.hbm_reset = next.reset_shift.known().ok_or_else(|| PortViolation::unknown("HBM_RESET WDR evidence", "JESD238B.01 Tables 111/112", "HBM_RESET update is indeterminate: WDR bit unknown; JESD238B.01 Table 111"))?;
                 } else if update
                     && matches!(
                         next.instruction,
@@ -586,10 +749,13 @@ impl PortState {
         if !matches!(event, PortEvent::Reset)
             && requested_high != self.channel_id_output.requested_high
         {
-            let config = next
-                .channel_id_config
-                .as_ref()
-                .ok_or("missing CHANNEL_ID output timings")?;
+            let config = next.channel_id_config.as_ref().ok_or_else(|| {
+                PortViolation::unsupported(
+                    "CHANNEL_ID output timing",
+                    "JESD238B.01 Table 134",
+                    "missing CHANNEL_ID output timings",
+                )
+            })?;
             let delay = if requested_high {
                 config.drive_high_max.value
             } else {
@@ -599,14 +765,31 @@ impl PortState {
             next.channel_id_output = ChannelIdOutput {
                 requested_high,
                 drive_high: self.channel_id_output.drive_high,
-                deadline: Some(at.checked_add(crate::types::SimDuration(delay))?),
+                deadline: Some(
+                    at.checked_add(crate::types::SimDuration(delay))
+                        .map_err(|e| {
+                            PortViolation::unsupported(
+                                "CHANNEL_ID output deadline",
+                                "JESD238B.01 Table 134",
+                                e,
+                            )
+                        })?,
+                ),
             };
         }
         let functional_reset = (self.hbm_reset != next.hbm_reset).then_some(next.hbm_reset);
-        *self = next;
+        // An event without visible effect keeps the fact that explains the
+        // current state; only a real transition becomes the new causal origin.
+        next.origin = self.origin.clone();
+        if next != *self {
+            next.origin = Some(crate::contracts::FactRef {
+                operation: id.into(),
+                fact: crate::contracts::FactKey::TestPortAction,
+            });
+        }
         Ok(PortReport {
             event: event.clone(),
-            state: self.clone(),
+            state: next,
             destructive,
             functional_reset,
             source:

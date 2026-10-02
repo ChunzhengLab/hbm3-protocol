@@ -420,6 +420,7 @@ fn shared_operator_uses_time_order_and_handles_future_peer_references_without_wr
         scope,
     };
     let rule = Rule {
+        parameters: vec![],
         id: "minimum".into(),
         source: "generic interval operator; synthetic".into(),
         operator: Operator::MinimumInterval {

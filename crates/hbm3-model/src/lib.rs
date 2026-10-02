@@ -24,6 +24,7 @@ pub mod refresh;
 pub mod registers;
 pub mod response;
 pub mod rfm;
+pub mod stack;
 pub mod timing;
 mod timing_bindings;
 mod transaction;

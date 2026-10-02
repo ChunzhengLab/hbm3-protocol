@@ -299,10 +299,9 @@ impl Simulator {
         }
         if matches!(
             self.test_port.instruction,
-            crate::ieee1500::Instruction::ChannelId {
-                channel_select: 0 | 0x1f
-            }
-        ) {
+            crate::ieee1500::Instruction::ChannelId { .. }
+        ) && self.test_port.selected()
+        {
             gate(
                 &mut out,
                 S::NeedsAction,

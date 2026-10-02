@@ -41,6 +41,8 @@ pub enum FactKey {
     SelfRefreshReady,
     AutoPrechargeStart,
     AutoPrechargeDone,
+    /// A fact recorded by the stack container (SPEC 4.7), not by a channel.
+    StackFact,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactRef {
@@ -160,11 +162,14 @@ pub enum Scope {
     Bank(BankKey),
     SameGroup(BankKey),
     OtherGroupInPc(BankKey),
+    /// Shared by every channel of the stack (SPEC 4.7): reset, power, the
+    /// IEEE1500 port, CATTRIP and the ARFM level agreement.
+    Device,
 }
 impl Scope {
     fn matches(self, target: Option<BankKey>) -> bool {
         match (self, target) {
-            (Self::Channel, _) => true,
+            (Self::Channel | Self::Device, _) => true,
             (Self::Dword(pc), Some(b)) => pc == b.pc,
             (Self::Bank(a), Some(b)) => a == b,
             (Self::SameGroup(a), Some(b)) => {

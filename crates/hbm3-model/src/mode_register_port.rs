@@ -17,12 +17,8 @@ impl Simulator {
             port.set_mode_registers(self.registers.wrapper_bits(&self.config));
         }
         if port.reset_asserted
-            || !matches!(
-                port.instruction,
-                Instruction::ModeRegisterDumpSet {
-                    channel_select: 0 | 0x1f
-                }
-            )
+            || !matches!(port.instruction, Instruction::ModeRegisterDumpSet { .. })
+            || !port.selected()
         {
             return Ok(None);
         }

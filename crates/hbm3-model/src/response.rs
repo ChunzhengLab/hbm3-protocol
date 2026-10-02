@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.33";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.34";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -31,6 +31,8 @@ pub enum DiagnosticKind {
     DataUncertainty,
     DataParity,
     EcsSupply,
+    /// A cross-channel coupling of the stack (SPEC 4.7).
+    DeviceCoupling,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObligationRef {
@@ -60,6 +62,11 @@ pub enum Cause {
     RefreshManagement(crate::rfm::RaaViolation),
     RefreshManagementLevelChange(crate::rfm::RaaLevelChangeViolation),
     EcsInput(crate::ecs::Cycle),
+    /// A fact recorded in one channel's ledger, cited by a stack diagnostic.
+    ChannelFact {
+        channel: u8,
+        fact: FactRef,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataRegion {
@@ -109,6 +116,13 @@ pub enum DeviceConsequence {
     InputEvidenceRejected,
     NoRecoveryContract,
     InternalFailure,
+    /// Channels' known ARFM levels disagreed when a level-dependent command
+    /// executed (section 6.3.2.8). The command executed with its own level.
+    ArfmLevelMismatch {
+        channel: u8,
+        operation: String,
+        levels: Vec<(u8, u8)>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {

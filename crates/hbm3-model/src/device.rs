@@ -541,6 +541,26 @@ impl Simulator {
         }
         simulator
     }
+    /// One channel of a stack: its IEEE1500 wrapper acts only on instructions
+    /// that select this channel (Table 108, section 13.2.3).
+    pub fn with_channel(config: ValidatedConfig, channel: u8) -> Self {
+        let mut simulator = Self::new(config);
+        simulator.test_port.set_channel(channel);
+        simulator
+    }
+    pub fn test_port(&self) -> &crate::ieee1500::PortState {
+        &self.test_port
+    }
+    /// The fact that last set mode register `address` (MRS, reset or the
+    /// configuration root), for causes cited outside this channel.
+    pub fn mode_source(&self, address: u8) -> crate::contracts::FactRef {
+        self.contracts
+            .state_source(crate::contracts::StateSubject::Mode(address))
+    }
+    /// Whether `reference` is recorded in this channel's ledger.
+    pub fn has_fact(&self, reference: &crate::contracts::FactRef) -> bool {
+        self.contracts.contains_fact(reference)
+    }
     pub fn initialization_state(&self) -> crate::lifecycle::InitState {
         self.lifecycle.state()
     }
@@ -596,10 +616,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-10\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-11\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-10\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-11\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -2696,17 +2716,17 @@ impl Simulator {
         }
         if matches!(
             self.test_port.instruction,
-            crate::ieee1500::Instruction::EcsErrorLog {
-                channel_select: 0 | 0x1f
-            }
-        ) && matches!(
-            event,
-            crate::ieee1500::PortEvent::Rising {
-                select_wir: false,
-                capture: true,
-                ..
-            }
-        ) && self.registers.read(8)?.is_some_and(|v| v & 4 != 0)
+            crate::ieee1500::Instruction::EcsErrorLog { .. }
+        ) && self.test_port.selected()
+            && matches!(
+                event,
+                crate::ieee1500::PortEvent::Rising {
+                    select_wir: false,
+                    capture: true,
+                    ..
+                }
+            )
+            && self.registers.read(8)?.is_some_and(|v| v & 4 != 0)
             && !self.test_port.reset_asserted
         {
             self.ecs.clear_captured(self.test_port.captured_ecs_valid());

@@ -454,10 +454,12 @@ impl ModeRegisters {
                 }
             }
             7 | 11 if value == 0 => {} // Defined disabled / no-DCA states, also for CA MRS.
+            // Table 18: OP7 forces CATTRIP HIGH; the stack ORs it over channels.
+            7 if value & 0x7f == 0 => {}
             7 | 11 => {
                 return issue(
                     UnsupportedMode,
-                    "DWORD loopback/CATTRIP programming and WDQS DCA are not implemented",
+                    "DWORD loopback programming and WDQS DCA are not implemented",
                     None,
                 );
             }

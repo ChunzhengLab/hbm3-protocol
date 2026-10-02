@@ -1,0 +1,711 @@
+//! Stack container, SPEC section 4.7. One channel Simulator per available
+//! channel plus the device-scoped facts that couple them. Channels never read
+//! each other's state: cross-channel consequences come only from broadcast
+//! inputs (power, RESET_n, the IEEE1500 port) and from stack facts derived
+//! from channel facts (CATTRIP, ARFM level agreement). No cross-channel timing
+//! is invented (Table 93 note 1, Table 134 note 1).
+use crate::{
+    Result,
+    config::{Config, Startup},
+    contracts::{FactKey, FactRef, RuleRef, Scope},
+    device::{Command, CommandInput, InputBatch, Observation, Simulator},
+    ieee1500::PortEvent,
+    lifecycle::InitAction,
+    pins::Logic,
+    response::{
+        Cause, DIAGNOSTIC_SCHEMA, DeviceConsequence, Diagnostic, DiagnosticKind, EvidenceLimit,
+        HostAction,
+    },
+    types::SimTime,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Table 7: precharged power-down time after RESET_n deassertion.
+pub const T_INIT3_FS: u64 = 4_000_000_000_000;
+/// Table 7: CATTRIP driven LOW at most tINIT6 after RESET_n assertion.
+pub const T_INIT6_FS: u64 = 100_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackEvent {
+    /// External assertion that supplies are stable (section 4.1 steps 1-2).
+    PowerStable { reset_low: bool, wrst_low: bool },
+    /// Supplies removed: every channel loses its state and CATTRIP clears
+    /// (section 6.6.2). Voltage ramps are not modeled.
+    PowerOff,
+    /// The shared RESET_n level.
+    ResetN { low: bool },
+    /// An IEEE1500 port input; every channel's wrapper receives it (13.2).
+    Port(PortEvent),
+    /// External evidence that a die exceeded the catastrophic trip point.
+    /// The model does not compute temperatures.
+    CattripSensorTrip,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackInput {
+    pub id: String,
+    pub event: StackEvent,
+}
+/// All inputs of one timestamp: stack-wide inputs and per-channel batches
+/// (whose `at` must equal the stack batch's).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackBatch {
+    pub at: SimTime,
+    pub stack: Vec<StackInput>,
+    pub channels: BTreeMap<u8, InputBatch>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackFactEvent {
+    Power { stable: bool },
+    ResetN { low: bool },
+    HbmReset { asserted: bool },
+    Port,
+    CattripSensorTrip,
+    CattripForce { channel: u8, forced: Option<bool> },
+    ArfmLevel { channel: u8, level: Option<u8> },
+}
+/// A device-scoped fact. `sources` are channel facts it derives from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackFact {
+    pub reference: FactRef,
+    pub at: SimTime,
+    pub scope: Scope,
+    pub event: StackFactEvent,
+    pub sources: Vec<(u8, FactRef)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDiagnostic {
+    /// The channel the diagnostic belongs to, if any.
+    pub channel: Option<u8>,
+    pub diagnostic: Diagnostic,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum CattripPhase {
+    Unpowered,
+    /// Power-up: undefined until tINIT6 after reset assertion, then LOW
+    /// until tINIT3 after release (section 4.1 steps 2/4).
+    PowerUp {
+        reset_at: u64,
+        released: Option<u64>,
+    },
+    /// Functional reset: the pre-reset value is kept until tINIT3 after
+    /// release (Figure 5 footnote 1); the sensor latch is not cleared (4.3).
+    Hold {
+        value: Logic,
+        released: Option<u64>,
+    },
+    Valid,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Cattrip {
+    phase: CattripPhase,
+    /// Sticky until power-off (section 6.6.2).
+    sensor: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stack {
+    configs: BTreeMap<u8, Config>,
+    channels: BTreeMap<u8, Simulator>,
+    pending: BTreeMap<u64, StackBatch>,
+    now: u64,
+    closed: Option<u64>,
+    stopped: bool,
+    reset_n_low: bool,
+    wrst_low: bool,
+    hbm_reset: bool,
+    cattrip: Cattrip,
+    forced: BTreeMap<u8, Option<bool>>,
+    levels: BTreeMap<u8, Option<u8>>,
+    fed: BTreeMap<(u8, String), Command>,
+    facts: Vec<StackFact>,
+    diagnostics: Vec<StackDiagnostic>,
+    observations: Vec<(u8, Observation)>,
+}
+/// Level-dependent commands for the ARFM agreement check (SPEC 4.7 choice):
+/// ACT increments RAA against the level's thresholds; RFM services them.
+fn arfm_dependent(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Activate { .. }
+            | Command::RefreshManagementAll { .. }
+            | Command::RefreshManagementBank { .. }
+    )
+}
+impl Stack {
+    /// `channels` maps available channel indices (a = 0 .. p = 15) to their
+    /// profiles; CK may differ per channel. Stack-level fields must agree.
+    pub fn new(channels: BTreeMap<u8, Config>) -> Result<Self> {
+        let first = channels.values().next().ok_or("stack needs a channel")?;
+        let identity = serde_json::to_value(&first.device_identity).map_err(|e| e.to_string())?;
+        for (&channel, config) in &channels {
+            if channel > 15 {
+                return Err("channel index beyond p; section 3".into());
+            }
+            if config.density_code != first.density_code
+                || config.startup != first.startup
+                || serde_json::to_value(&config.device_identity).map_err(|e| e.to_string())?
+                    != identity
+            {
+                return Err(
+                    "channels of one stack disagree on density, startup or DEVICE_ID".into(),
+                );
+            }
+        }
+        let mut sims = BTreeMap::new();
+        for (&channel, config) in &channels {
+            sims.insert(
+                channel,
+                Simulator::with_channel(config.clone().validate()?, channel),
+            );
+        }
+        let powered = first.startup == Startup::Preinitialized;
+        let mut stack = Self {
+            configs: channels,
+            channels: sims,
+            pending: BTreeMap::new(),
+            now: 0,
+            closed: None,
+            stopped: false,
+            reset_n_low: false,
+            wrst_low: false,
+            hbm_reset: false,
+            cattrip: Cattrip {
+                phase: if powered {
+                    CattripPhase::Valid
+                } else {
+                    CattripPhase::Unpowered
+                },
+                sensor: false,
+            },
+            forced: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            fed: BTreeMap::new(),
+            facts: vec![],
+            diagnostics: vec![],
+            observations: vec![],
+        };
+        stack.derive_facts(SimTime(0));
+        Ok(stack)
+    }
+    pub fn channel(&self, channel: u8) -> Option<&Simulator> {
+        self.channels.get(&channel)
+    }
+    pub fn channels(&self) -> impl Iterator<Item = (u8, &Simulator)> {
+        self.channels.iter().map(|(c, s)| (*c, s))
+    }
+    pub fn facts(&self) -> &[StackFact] {
+        &self.facts
+    }
+    pub fn diagnostics(&self) -> &[StackDiagnostic] {
+        &self.diagnostics
+    }
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub fn drain_observations(&mut self) -> Vec<(u8, Observation)> {
+        std::mem::take(&mut self.observations)
+    }
+    /// Per-channel WSO (section 13.2.3): an unavailable channel drives LOW.
+    pub fn wso(&self, channel: u8) -> Logic {
+        self.channels
+            .get(&channel)
+            .map_or(Logic::Zero, |s| s.test_port().serial_head())
+    }
+    /// The CATTRIP pin at the current frontier.
+    pub fn cattrip(&self) -> Logic {
+        self.cattrip_at(self.now)
+    }
+    fn live_cattrip(&self) -> Logic {
+        if self.cattrip.sensor || self.forced.values().any(|f| *f == Some(true)) {
+            Logic::One
+        } else if self.forced.values().any(Option::is_none) {
+            Logic::X
+        } else {
+            Logic::Zero
+        }
+    }
+    fn cattrip_at(&self, at: u64) -> Logic {
+        let settled = |released: Option<u64>| released.is_some_and(|r| at >= r + T_INIT3_FS);
+        match self.cattrip.phase {
+            CattripPhase::Unpowered => Logic::X,
+            CattripPhase::PowerUp { reset_at, released } => {
+                if settled(released) {
+                    self.live_cattrip()
+                } else if at < reset_at + T_INIT6_FS {
+                    Logic::X
+                } else {
+                    Logic::Zero
+                }
+            }
+            CattripPhase::Hold { value, released } => {
+                if settled(released) {
+                    self.live_cattrip()
+                } else {
+                    value
+                }
+            }
+            CattripPhase::Valid => self.live_cattrip(),
+        }
+    }
+    pub fn enqueue(&mut self, batch: StackBatch) -> Result<()> {
+        if self.stopped
+            || self.closed.is_some_and(|c| batch.at.0 <= c)
+            || self.pending.contains_key(&batch.at.0)
+        {
+            return Err("closed, duplicate timestamp or stopped stack".into());
+        }
+        for (channel, input) in &batch.channels {
+            if !self.channels.contains_key(channel) {
+                return Err(format!("channel {channel} is not available in this stack"));
+            }
+            if input.at != batch.at {
+                return Err("channel batch time differs from the stack batch".into());
+            }
+        }
+        self.pending.insert(batch.at.0, batch);
+        Ok(())
+    }
+    fn next_time(&self) -> Option<u64> {
+        self.pending
+            .keys()
+            .next()
+            .copied()
+            .into_iter()
+            .chain(
+                self.channels
+                    .values()
+                    .filter_map(|s| s.next_event_at().map(|t| t.0)),
+            )
+            .min()
+    }
+    pub fn run_until(&mut self, at: SimTime) -> Result<()> {
+        if self.stopped {
+            return Err("stack stopped after a failure".into());
+        }
+        if at.0 < self.now || self.closed.is_some_and(|c| at.0 < c) {
+            return Err("cannot run backwards".into());
+        }
+        while let Some(next) = self.next_time().filter(|t| *t <= at.0) {
+            self.step(next)?;
+        }
+        // Channels advance only on global steps. Moving idle channels to the
+        // caller's boundary would stamp later forwarded inputs with a receipt
+        // time that depends on how the caller partitioned the run.
+        self.now = at.0;
+        self.closed = Some(at.0);
+        self.settle_cattrip();
+        Ok(())
+    }
+    fn stack_fact(
+        &mut self,
+        id: &str,
+        at: u64,
+        event: StackFactEvent,
+        sources: Vec<(u8, FactRef)>,
+    ) {
+        let operation = if id.is_empty() {
+            format!("$stack:{at}:{}", self.facts.len())
+        } else {
+            id.to_string()
+        };
+        self.facts.push(StackFact {
+            reference: FactRef {
+                operation,
+                fact: FactKey::StackFact,
+            },
+            at: SimTime(at),
+            scope: Scope::Device,
+            event,
+            sources,
+        });
+    }
+    fn settle_cattrip(&mut self) {
+        let at = self.now;
+        if let CattripPhase::PowerUp { released, .. } | CattripPhase::Hold { released, .. } =
+            self.cattrip.phase
+            && released.is_some_and(|r| at >= r + T_INIT3_FS)
+        {
+            self.cattrip.phase = CattripPhase::Valid;
+        }
+    }
+    fn reset_edge(&mut self, at: u64, asserted_before: bool) {
+        let asserted = self.reset_n_low || self.hbm_reset;
+        if asserted == asserted_before {
+            return;
+        }
+        self.now = at;
+        if asserted {
+            let value = self.cattrip_at(at);
+            self.cattrip.phase = match self.cattrip.phase {
+                CattripPhase::Unpowered => CattripPhase::Unpowered,
+                CattripPhase::PowerUp { reset_at, .. } => CattripPhase::PowerUp {
+                    reset_at,
+                    released: None,
+                },
+                CattripPhase::Hold { value, .. } => CattripPhase::Hold {
+                    value,
+                    released: None,
+                },
+                CattripPhase::Valid => CattripPhase::Hold {
+                    value,
+                    released: None,
+                },
+            };
+        } else {
+            match &mut self.cattrip.phase {
+                CattripPhase::PowerUp { released, .. } | CattripPhase::Hold { released, .. } => {
+                    *released = Some(at)
+                }
+                _ => {}
+            }
+        }
+    }
+    fn power_off(&mut self, at: u64) -> Result<()> {
+        let mut channels = BTreeMap::new();
+        for (&channel, config) in &self.configs {
+            let mut config = config.clone();
+            config.startup = Startup::Reset;
+            channels.insert(
+                channel,
+                Simulator::with_channel(config.validate()?, channel),
+            );
+        }
+        self.channels = channels;
+        self.fed.clear();
+        self.cattrip = Cattrip {
+            phase: CattripPhase::Unpowered,
+            sensor: false,
+        };
+        self.reset_n_low = false;
+        self.hbm_reset = false;
+        self.now = at;
+        Ok(())
+    }
+    /// One global timestamp. Stack checks read the pre-step snapshot; a step
+    /// with stack-wide inputs is a transaction over all channels.
+    fn step(&mut self, at: u64) -> Result<()> {
+        let backup = self.clone();
+        let batch = self.pending.remove(&at);
+        let broadcast = batch.as_ref().is_some_and(|b| !b.stack.is_empty());
+        let levels = self.level_snapshot();
+        let mut channel_inputs: BTreeMap<u8, InputBatch> = BTreeMap::new();
+        if let Some(batch) = batch {
+            for input in &batch.stack {
+                let command = match &input.event {
+                    StackEvent::PowerOff => {
+                        self.power_off(at)?;
+                        self.stack_fact(
+                            &input.id,
+                            at,
+                            StackFactEvent::Power { stable: false },
+                            vec![],
+                        );
+                        continue;
+                    }
+                    StackEvent::CattripSensorTrip => {
+                        if self.cattrip.phase != CattripPhase::Unpowered {
+                            self.cattrip.sensor = true;
+                        }
+                        self.stack_fact(&input.id, at, StackFactEvent::CattripSensorTrip, vec![]);
+                        continue;
+                    }
+                    StackEvent::PowerStable {
+                        reset_low,
+                        wrst_low,
+                    } => {
+                        self.reset_n_low = *reset_low;
+                        self.wrst_low = *wrst_low;
+                        self.cattrip.phase = CattripPhase::PowerUp {
+                            reset_at: at,
+                            released: None,
+                        };
+                        self.stack_fact(
+                            &input.id,
+                            at,
+                            StackFactEvent::Power { stable: true },
+                            vec![],
+                        );
+                        Command::Initialize {
+                            action: InitAction::PowerStable {
+                                reset_low: *reset_low,
+                                wrst_low: *wrst_low,
+                            },
+                        }
+                    }
+                    StackEvent::ResetN { low } => {
+                        let before = self.reset_n_low || self.hbm_reset;
+                        self.reset_n_low = *low;
+                        self.reset_edge(at, before);
+                        self.stack_fact(
+                            &input.id,
+                            at,
+                            StackFactEvent::ResetN { low: *low },
+                            vec![],
+                        );
+                        Command::Initialize {
+                            action: if *low {
+                                InitAction::FunctionalReset {
+                                    wrst_low: self.wrst_low,
+                                }
+                            } else {
+                                InitAction::ReleaseReset
+                            },
+                        }
+                    }
+                    StackEvent::Port(event) => {
+                        match event {
+                            PortEvent::Reset => self.wrst_low = true,
+                            PortEvent::ReleaseReset => self.wrst_low = false,
+                            _ => {}
+                        }
+                        self.stack_fact(&input.id, at, StackFactEvent::Port, vec![]);
+                        Command::TestPort {
+                            event: event.clone(),
+                        }
+                    }
+                };
+                for &channel in self.channels.keys() {
+                    channel_inputs
+                        .entry(channel)
+                        .or_insert_with(|| empty(at))
+                        .commands
+                        .push(CommandInput {
+                            id: input.id.clone(),
+                            command: command.clone(),
+                        });
+                }
+            }
+            for (channel, input) in batch.channels {
+                let merged = channel_inputs.entry(channel).or_insert_with(|| empty(at));
+                merged.commands.extend(input.commands);
+                merged.writes.extend(input.writes);
+                merged.parities.extend(input.parities);
+                merged.ecc_reads.extend(input.ecc_reads);
+                merged.ecs_cycles.extend(input.ecs_cycles);
+            }
+        }
+        let mut failures = vec![];
+        let first_observation = self.observations.len();
+        for (&channel, sim) in &mut self.channels {
+            if let Some(input) = channel_inputs.remove(&channel) {
+                for command in &input.commands {
+                    self.fed
+                        .insert((channel, command.id.clone()), command.command.clone());
+                }
+                if let Err(error) = sim.enqueue_batch(input) {
+                    failures.push((channel, error, None));
+                    continue;
+                }
+            }
+            if let Err(error) = sim.run_until(SimTime(at)) {
+                failures.push((channel, error, sim.diagnostics().last().cloned()));
+            }
+            for observation in sim.drain_observations() {
+                self.observations.push((channel, observation));
+            }
+        }
+        if !failures.is_empty() {
+            if broadcast {
+                // Stack-wide inputs take effect in every channel or none.
+                let observations = std::mem::take(&mut self.observations);
+                *self = backup;
+                self.observations = observations;
+                self.pending.remove(&at);
+            }
+            self.stopped = true;
+            let mut message = vec![];
+            for (channel, error, diagnostic) in failures {
+                message.push(format!("channel {channel}: {error}"));
+                let diagnostic = diagnostic.unwrap_or_else(|| Diagnostic {
+                    schema: DIAGNOSTIC_SCHEMA.into(),
+                    id: 0,
+                    at: SimTime(at),
+                    kind: DiagnosticKind::InputError,
+                    causes: vec![],
+                    rules: vec![RuleRef::new(
+                        "model.input-evidence",
+                        "SPEC sections 4.2/9/10: rejected input evidence never becomes a ledger fact; the input item is the cause",
+                    )],
+                    evidence_complete: false,
+                    evidence_limit: Some(EvidenceLimit::InputEvidence),
+                    consequence: DeviceConsequence::InputEvidenceRejected,
+                    host_action: HostAction::Stop,
+                    message: error.clone(),
+                    timing: vec![],
+                    decision: None,
+                });
+                self.record(Some(channel), diagnostic);
+            }
+            return Err(message.join("; "));
+        }
+        self.now = at;
+        let hbm_reset = self
+            .channels
+            .values()
+            .next()
+            .is_some_and(|s| s.test_port().hbm_reset);
+        if hbm_reset != self.hbm_reset {
+            let before = self.reset_n_low || self.hbm_reset;
+            self.hbm_reset = hbm_reset;
+            self.reset_edge(at, before);
+            self.stack_fact(
+                "",
+                at,
+                StackFactEvent::HbmReset {
+                    asserted: hbm_reset,
+                },
+                vec![],
+            );
+        }
+        self.check_arfm(at, &levels, first_observation);
+        self.derive_facts(SimTime(at));
+        self.settle_cattrip();
+        Ok(())
+    }
+    fn record(&mut self, channel: Option<u8>, mut diagnostic: Diagnostic) {
+        diagnostic.id = self.diagnostics.len() as u64;
+        self.diagnostics.push(StackDiagnostic {
+            channel,
+            diagnostic,
+        });
+    }
+    fn level_snapshot(&self) -> BTreeMap<u8, (Option<u8>, FactRef)> {
+        self.channels
+            .iter()
+            .map(|(&c, s)| {
+                let level = s.mode_register(8).ok().flatten().map(|v| (v >> 4) & 3);
+                (c, (level, s.mode_source(8)))
+            })
+            .collect()
+    }
+    /// SPEC 4.7 choice for section 6.3.2.8: a level-dependent command that
+    /// executes while known levels disagree is reported, not rejected.
+    fn check_arfm(
+        &mut self,
+        at: u64,
+        levels: &BTreeMap<u8, (Option<u8>, FactRef)>,
+        first_observation: usize,
+    ) {
+        let known: Vec<(u8, u8)> = levels
+            .iter()
+            .filter_map(|(c, (l, _))| l.map(|l| (*c, l)))
+            .collect();
+        let disagree = known.windows(2).any(|w| w[0].1 != w[1].1);
+        let committed: Vec<(u8, String)> = self.observations[first_observation..]
+            .iter()
+            .filter(|(_, o)| o.kind == "CommandCommitted")
+            .filter_map(|(c, o)| {
+                let command = self.fed.get(&(*c, o.id.clone()))?;
+                arfm_dependent(command).then(|| (*c, o.id.clone()))
+            })
+            .collect();
+        for (channel, id) in &committed {
+            self.fed.remove(&(*channel, id.clone()));
+        }
+        if !disagree {
+            return;
+        }
+        for (channel, operation) in committed {
+            let execution = FactRef {
+                operation: operation.clone(),
+                fact: FactKey::CommandExecution,
+            };
+            let mut causes = vec![Cause::ChannelFact {
+                channel,
+                fact: execution,
+            }];
+            for (&c, (level, source)) in levels {
+                if level.is_some() {
+                    causes.push(Cause::ChannelFact {
+                        channel: c,
+                        fact: source.clone(),
+                    });
+                }
+            }
+            let resolved = causes.iter().all(|cause| match cause {
+                Cause::ChannelFact { channel, fact } => {
+                    self.channels.get(channel).is_some_and(|s| s.has_fact(fact))
+                }
+                _ => true,
+            });
+            let diagnostic = Diagnostic {
+                schema: DIAGNOSTIC_SCHEMA.into(),
+                id: 0,
+                at: SimTime(at),
+                kind: DiagnosticKind::DeviceCoupling,
+                causes,
+                rules: vec![RuleRef::new(
+                    "ARFM level agreement",
+                    "JESD238B.01 section 6.3.2.8 (same RFM level on all channels); SPEC 4.7 report choice",
+                )],
+                evidence_complete: resolved,
+                evidence_limit: (!resolved).then_some(EvidenceLimit::UnstructuredRule),
+                consequence: DeviceConsequence::ArfmLevelMismatch {
+                    channel,
+                    operation: operation.clone(),
+                    levels: known.clone(),
+                },
+                host_action: HostAction::Continue,
+                message: format!(
+                    "channel {channel} {operation} executed while known ARFM levels disagree: {known:?}"
+                ),
+                timing: vec![],
+                decision: None,
+            };
+            self.record(Some(channel), diagnostic);
+        }
+    }
+    /// Record changes of channel-derived stack facts (CATTRIP force bits and
+    /// ARFM levels) with the channel facts they come from.
+    fn derive_facts(&mut self, at: SimTime) {
+        let channels: Vec<(u8, Option<bool>, Option<u8>, FactRef, FactRef)> = self
+            .channels
+            .iter()
+            .map(|(&c, s)| {
+                let mr7 = s.mode_register(7).ok().flatten().map(|v| v & 0x80 != 0);
+                let level = s.mode_register(8).ok().flatten().map(|v| (v >> 4) & 3);
+                (c, mr7, level, s.mode_source(7), s.mode_source(8))
+            })
+            .collect();
+        for (channel, forced, level, mr7, mr8) in channels {
+            if self.forced.get(&channel) != Some(&forced) {
+                self.forced.insert(channel, forced);
+                self.stack_fact(
+                    "",
+                    at.0,
+                    StackFactEvent::CattripForce { channel, forced },
+                    vec![(channel, mr7)],
+                );
+            }
+            if self.levels.get(&channel) != Some(&level) {
+                self.levels.insert(channel, level);
+                self.stack_fact(
+                    "",
+                    at.0,
+                    StackFactEvent::ArfmLevel { channel, level },
+                    vec![(channel, mr8)],
+                );
+            }
+        }
+    }
+    pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
+        crate::snapshot::encode(b"HBM3-STACK-01\0", self, compatibility)
+    }
+    pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-01\0", bytes, compatibility)?;
+        for sim in stack.channels.values() {
+            sim.validate_snapshot_frontier()?;
+        }
+        Ok(stack)
+    }
+}
+fn empty(at: u64) -> InputBatch {
+    InputBatch {
+        at: SimTime(at),
+        commands: vec![],
+        writes: vec![],
+        parities: vec![],
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+    }
+}

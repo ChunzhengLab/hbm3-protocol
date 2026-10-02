@@ -950,7 +950,24 @@ impl Simulator {
     ) -> Result<()> {
         self.contracts.confirm_physical_edge(pc, at, edge)
     }
+    /// Whether accepted physical WRITE obligations remain unresolved on a PC.
+    pub(crate) fn physical_write_pending(&self, pc: u8) -> bool {
+        self.contracts.physical_write_pending(pc)
+    }
+    /// Adjudicate a physical WRITE fault against common facts. Returns false
+    /// when the fault is superseded by an earlier cancellation and therefore
+    /// has no effect; otherwise the fault is applied and execution stops.
     pub(crate) fn fail_physical_write(
+        &mut self,
+        fault: crate::write_strobe::PhysicalWriteFault,
+    ) -> Result<bool> {
+        if self.contracts.physical_fault_superseded(&fault)? {
+            return Ok(false);
+        }
+        self.apply_physical_write_fault(fault)?;
+        Ok(true)
+    }
+    fn apply_physical_write_fault(
         &mut self,
         fault: crate::write_strobe::PhysicalWriteFault,
     ) -> Result<()> {

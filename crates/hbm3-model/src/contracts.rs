@@ -721,6 +721,49 @@ impl Ledger {
     pub fn physical_edges(&self) -> impl Iterator<Item = &PhysicalEdgeObligation> {
         self.physical_edges.values()
     }
+    /// Authoritative physical WRITE activity for one PC: an edge still owed
+    /// by the controller, or a declared sample window whose beat obligation is
+    /// unresolved. Pin receivers buffer evidence; they do not decide this.
+    pub fn physical_write_pending(&self, pc: u8) -> bool {
+        self.physical_edges
+            .values()
+            .any(|e| e.pc == pc && e.status == Status::Planned)
+            || self.physical_samples.values().any(|w| {
+                w.pc == pc
+                    && self.operations[&w.operation].obligations[w.index as usize].status
+                        == Status::Planned
+            })
+    }
+    /// The boundary at which a physical WRITE fault took effect: the owed
+    /// edge for a missing edge, otherwise the observed discovery time.
+    pub fn physical_fault_boundary(fault: &crate::write_strobe::PhysicalWriteFault) -> SimTime {
+        if fault.kind == crate::write_strobe::StrobeFaultKind::MissingEdge {
+            fault.expected_at.unwrap_or(fault.detected_at)
+        } else {
+            fault.detected_at
+        }
+    }
+    /// A deferred fault is inert when every operation it scopes was already
+    /// cancelled strictly before the fault boundary (a stale event never
+    /// resurrects cancelled work). Cancellation at or after the boundary
+    /// keeps the fault: the earlier physical failure stands.
+    pub fn physical_fault_superseded(
+        &self,
+        fault: &crate::write_strobe::PhysicalWriteFault,
+    ) -> Result<bool> {
+        let boundary = Self::physical_fault_boundary(fault);
+        if fault.operations.is_empty() {
+            return Err("internal: physical fault has no operation scope".into());
+        }
+        let mut superseded = true;
+        for id in &fault.operations {
+            match &self.get(id)?.cancellation {
+                Some((at, _)) if *at < boundary => {}
+                _ => superseded = false,
+            }
+        }
+        Ok(superseded)
+    }
     pub fn declare_physical_edges(
         &mut self,
         pc: u8,
@@ -2454,5 +2497,47 @@ mod physical_tests {
         );
         let (at, edge) = declaration.edges[1];
         assert!(ledger.confirm_physical_edge(0, at, edge).is_err());
+    }
+    #[test]
+    fn common_facts_own_write_activity_and_deferred_fault_adjudication() {
+        let (mut ledger, declaration) = accepted_write();
+        assert!(!ledger.physical_write_pending(0));
+        ledger
+            .declare_physical_edges(0, declaration.clone())
+            .unwrap();
+        // Activity is scoped: PC1 is independent of PC0's WRITE train.
+        assert!(ledger.physical_write_pending(0));
+        assert!(!ledger.physical_write_pending(1));
+        let (owed, edge) = declaration.edges[1];
+        let fault = |kind, detected: SimTime| crate::write_strobe::PhysicalWriteFault {
+            kind,
+            operations: vec!["write".into()],
+            expected_at: Some(owed),
+            expected_edge: Some(edge),
+            actual_edge: None,
+            detected_at: detected,
+            ck_fs: 1_000_000,
+            wl_cycles: 4,
+            dqss_fs: 0,
+            source: "unit".into(),
+        };
+        use crate::write_strobe::StrobeFaultKind as K;
+        let missing = fault(K::MissingEdge, SimTime(owed.0 + 5_000));
+        // A missing edge takes effect at the owed edge, not at discovery.
+        assert_eq!(Ledger::physical_fault_boundary(&missing), owed);
+        assert!(!ledger.physical_fault_superseded(&missing).unwrap());
+        // Cancellation at the boundary keeps the earlier physical failure.
+        let mut same_time = ledger.clone();
+        same_time.cancel_pending(owed, "reset");
+        assert!(!same_time.physical_fault_superseded(&missing).unwrap());
+        // Cancellation strictly before the boundary makes the stale fault inert,
+        // and cancelled obligations no longer count as WRITE activity.
+        ledger.cancel_pending(SimTime(owed.0 - 1), "reset");
+        assert!(ledger.physical_fault_superseded(&missing).unwrap());
+        assert!(!ledger.physical_write_pending(0));
+        // Non-missing faults are bounded by their observed discovery time.
+        let late = fault(K::UnexpectedPhase, SimTime(owed.0 - 2));
+        assert_eq!(Ledger::physical_fault_boundary(&late), SimTime(owed.0 - 2));
+        assert!(!ledger.physical_fault_superseded(&late).unwrap());
     }
 }

@@ -1108,3 +1108,70 @@ fn common_physical_deadline_wakes_without_further_controller_input() {
             .is_empty()
     );
 }
+fn strobe_session() -> ActPinSession {
+    let c: Config = serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+    ActPinSession::with_data_strobes(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic strobe permission fixture".into(),
+    )
+    .unwrap()
+}
+fn set_column(events: &mut BTreeMap<u64, Vec<PinDrive>>, half: u64, bits: [bool; 8]) {
+    let updates = events.entry(half * CK / 2 - 20_000).or_default();
+    updates.retain(|d| !d.pin.starts_with('C') || d.pin.starts_with("CK"));
+    updates.extend(
+        bits.into_iter()
+            .enumerate()
+            .map(|(i, b)| drive(format!("C{i}"), b)),
+    );
+}
+fn first_error(s: &mut ActPinSession, events: &BTreeMap<u64, Vec<PinDrive>>) -> String {
+    for (at, drives) in events {
+        if let Err(error) = s.advance(SimTime(*at), drives) {
+            return error;
+        }
+    }
+    panic!("expected the strobe permission to reject the command")
+}
+// JESD238B.01 6.1/6.3.3: a READ needs the host WDQS train of its PC. While the
+// common ledger still owes PC0 WRITE strobe edges, a PC0 READ is rejected by
+// that shared fact, not by the life of a pin receiver.
+#[test]
+fn read_during_owed_write_strobes_is_rejected_from_common_facts() {
+    let mut events = events(false, false);
+    set_column(
+        &mut events,
+        30,
+        [true, false, true, false, false, false, false, false],
+    );
+    set_column(
+        &mut events,
+        31,
+        [false, false, false, true, true, false, false, false],
+    );
+    let mut s = strobe_session();
+    let error = first_error(&mut s, &events);
+    assert!(error.contains("overlapping READ strobe train"), "{error}");
+    assert!(
+        s.inspect_core()
+            .physical_edges
+            .iter()
+            .any(|e| e.pc == 0 && e.status == hbm3_model::contracts::Status::Planned)
+    );
+}
+// MRS may not reconfigure strobe or latency state while either PC still owes
+// WRITE strobe edges; the decision reads the common physical obligations.
+#[test]
+fn mrs_during_owed_write_strobes_is_rejected_from_common_facts() {
+    let mut events = events(false, false);
+    set_column(&mut events, 30, [false; 8]);
+    set_column(&mut events, 31, [false; 8]);
+    let mut s = strobe_session();
+    let error = first_error(&mut s, &events);
+    assert!(
+        error.contains("MRS requires completed strobe trains"),
+        "{error}"
+    );
+}

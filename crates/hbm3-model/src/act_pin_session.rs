@@ -639,13 +639,6 @@ impl ActPinSession {
         }
         Ok(())
     }
-    fn write_fault_boundary(fault: &crate::write_strobe::PhysicalWriteFault) -> SimTime {
-        if fault.kind == crate::write_strobe::StrobeFaultKind::MissingEdge {
-            fault.expected_at.unwrap_or(fault.detected_at)
-        } else {
-            fault.detected_at
-        }
-    }
     fn resolve_wrapper_faults(&mut self, at: SimTime) -> Result<()> {
         let mut message = None;
         let mut pending = vec![];
@@ -654,14 +647,13 @@ impl ActPinSession {
                 pending.push(fault);
                 continue;
             }
-            if self
-                .mission_invalidated
-                .is_some_and(|reset| reset < Self::write_fault_boundary(&fault))
-            {
-                continue;
+            // The pin only withholds evidence until every earlier input is
+            // confirmed; the core decides whether a prior cancellation has
+            // superseded the fault.
+            let text = fault.message();
+            if self.core.fail_physical_write(fault)? {
+                message.get_or_insert(text);
             }
-            message.get_or_insert_with(|| fault.message());
-            self.core.fail_physical_write(fault)?;
         }
         self.pending_wsp_faults = pending;
         let mut pending = vec![];
@@ -1429,7 +1421,7 @@ impl ActPinSession {
                             crate::device::Command::ModeRegisterSet { .. }
                         ) {
                             if self.read_receivers.iter().any(Option::is_some)
-                                || self.write_receivers.iter().any(Option::is_some)
+                                || (0..2).any(|pc| self.core.physical_write_pending(pc))
                             {
                                 return Err(
                                     "MRS requires completed strobe trains on both PCs".into()
@@ -1497,7 +1489,7 @@ impl ActPinSession {
                                         .any(|f| f == "on_die_ecc")
                                         && self.core.mode_register(9)?.is_some_and(|m| m & 2 != 0),
                                 ));
-                            if self.write_receivers[pc].is_some() {
+                            if self.core.physical_write_pending(pc as u8) {
                                 return Err(
                                     "overlapping READ strobe train or data direction change".into(),
                                 );
@@ -1674,7 +1666,7 @@ impl ActPinSession {
                 for boundary in self
                     .pending_wsp_faults
                     .iter()
-                    .map(Self::write_fault_boundary)
+                    .map(crate::contracts::Ledger::physical_fault_boundary)
                     .chain(self.pending_wsp_read_faults.iter().map(|(at, _)| *at))
                 {
                     if confirmed >= boundary.0 {
@@ -2048,11 +2040,13 @@ impl ActPinSession {
                 }
             }
             self.resolve_wrapper_faults(at)?;
-            if !physical_faults.is_empty() {
-                let message = physical_faults[0].1.clone();
-                for (fault, _, _) in physical_faults {
-                    self.core.fail_physical_write(fault)?;
+            let mut applied = None;
+            for (fault, message, _) in physical_faults {
+                if self.core.fail_physical_write(fault)? {
+                    applied.get_or_insert(message);
                 }
+            }
+            if let Some(message) = applied {
                 return Err(message);
             }
             Ok(())

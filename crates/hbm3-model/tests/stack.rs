@@ -11,7 +11,7 @@ use hbm3_model::{
     memory::Beat,
     pins::Logic,
     response::{Cause, DeviceConsequence, DiagnosticKind},
-    stack::{Stack, StackBatch, StackEvent, StackInput, T_INIT3_FS, T_INIT6_FS},
+    stack::{ArfmAgreement, Stack, StackBatch, StackEvent, StackInput, T_INIT3_FS, T_INIT6_FS},
     types::SimTime,
 };
 use std::collections::BTreeMap;
@@ -467,11 +467,16 @@ fn arfm_disagreement_is_reported_without_rejecting_and_same_time_order_is_irrele
     };
     // Disagreement: channel 0 moves to level A, channel 1 activates.
     let mut s = stack(&[0, 1], config.clone());
+    assert_eq!(s.arfm_agreement(), ArfmAgreement::Consistent(0));
     Plan::default()
         .cmd(20 * CK, 0, "level-a", mrs(8, 0x10))
         .cmd(40 * CK, 1, "act1", act(0))
         .submit(&mut s);
     s.run_until(SimTime(60 * CK)).unwrap();
+    assert_eq!(
+        s.arfm_agreement(),
+        ArfmAgreement::Inconsistent(vec![(0, 1), (1, 0)])
+    );
     assert_eq!(
         s.channel(1).unwrap().bank(bank(0, 0)),
         BankState::Active { row: 1 }
@@ -504,6 +509,7 @@ fn arfm_disagreement_is_reported_without_rejecting_and_same_time_order_is_irrele
         .submit(&mut s);
     s.run_until(SimTime(60 * CK)).unwrap();
     assert!(s.diagnostics().is_empty());
+    assert_eq!(s.arfm_agreement(), ArfmAgreement::Consistent(1));
     // Same commit time on independent clocks: MRS commits half a cycle of a
     // 2 ns CK after its start, ACT on its second rising edge of a 1 ns CK.
     // Both see the same pre-step snapshot, whichever channel runs first.
@@ -692,5 +698,67 @@ fn hbm_reset_is_ored_with_reset_n_and_every_channel_recovers() {
                 .count(),
             8
         );
+    }
+}
+
+/// A rolled-back broadcast step leaves no trace of the withdrawn work: the
+/// committed trace shows nothing from that step, the attempt is kept apart
+/// and marked withdrawn.
+#[test]
+fn withdrawn_broadcast_step_leaves_no_committed_trace() {
+    let with_port = profile(include_str!(
+        "../../../profiles/synthetic-mode-register-port.json"
+    ));
+    let mut without = with_port.clone();
+    without.mode_register_port = None;
+    let mut s = Stack::new(BTreeMap::from([(0, with_port), (1, without)])).unwrap();
+    let mut plan = Plan::default();
+    // WRCK runs half a CK off the mission clock (a normalized port event may
+    // not share a channel's timestamp batch with a mission command).
+    let update = plan.load(10 * CK + CK / 2, 0x10 | (0x1f << 8)) - CK;
+    // Channel 0's MRS commits half a CK after its start: in the same step as
+    // the WIR update that channel 1 rejects.
+    plan.cmd(update - CK / 2, 0, "force", mrs(7, 0x80));
+    plan.submit(&mut s);
+    assert!(s.run_until(SimTime(update + 10 * CK)).is_err());
+    let d = s.diagnostics().last().unwrap().clone();
+    assert_eq!(d.channel, Some(1), "{}", d.diagnostic.message);
+    assert!(d.withdrawn);
+    assert!(
+        d.attempt
+            .iter()
+            .any(|(c, o)| *c == 0 && o.id == "force" && o.kind == "CommandCommitted")
+    );
+    assert_eq!(s.channel(0).unwrap().mode_register(7), Ok(Some(0)));
+    assert_eq!(s.cattrip(), Logic::Zero);
+    let trace = s.drain_observations();
+    assert!(
+        !trace.iter().any(|(_, o)| o.at.0 >= update),
+        "withdrawn step must not appear in the committed trace"
+    );
+}
+
+/// Table 108: ECS_ERROR_LOG (18h) selects a single channel (0Fh-00h); 1Fh is
+/// reserved for it, unlike DEVICE_ID or MODE_REGISTER_DUMP_SET.
+#[test]
+fn ecs_error_log_cannot_select_all_channels() {
+    let config = profile(include_str!("../../../profiles/synthetic-ecs.json"));
+    for (select, accepted) in [(0x1fu16, false), (1, true)] {
+        let mut s = stack(&[0, 1], config.clone());
+        let mut plan = Plan::default();
+        let at = plan.load(10 * CK, 0x18 | (select << 8));
+        plan.submit(&mut s);
+        assert_eq!(s.run_until(SimTime(at)).is_ok(), accepted, "{select:#x}");
+        if !accepted {
+            assert!(
+                s.diagnostics()
+                    .iter()
+                    .any(|d| d.diagnostic.message.contains("ECS log channel selection"))
+            );
+            assert!(
+                s.channels()
+                    .all(|(_, c)| c.test_port().instruction == Instruction::Bypass)
+            );
+        }
     }
 }

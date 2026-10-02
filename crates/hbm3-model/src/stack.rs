@@ -78,6 +78,25 @@ pub struct StackDiagnostic {
     /// The channel the diagnostic belongs to, if any.
     pub channel: Option<u8>,
     pub diagnostic: Diagnostic,
+    /// The step was rolled back in every channel (SPEC 4.7). The diagnostic
+    /// and its causes describe the withdrawn attempt, which no ledger holds.
+    pub withdrawn: bool,
+    /// Observations of the withdrawn attempt, kept out of the committed trace.
+    pub attempt: Vec<(u8, Observation)>,
+}
+/// What the stack knows about section 6.3.2.8's same-RFM-level requirement.
+/// No diagnostic is not evidence of agreement: ask for this explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArfmAgreement {
+    /// Every available channel's level is known and equal.
+    Consistent(u8),
+    /// At least two known levels differ; `(channel, level)` per known channel.
+    Inconsistent(Vec<(u8, u8)>),
+    /// Known levels agree but some channels' levels are unknown.
+    Unknown {
+        known: Vec<(u8, u8)>,
+        unknown: Vec<u8>,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum CattripPhase {
@@ -507,11 +526,12 @@ impl Stack {
             }
         }
         if !failures.is_empty() {
+            let mut attempt = vec![];
             if broadcast {
-                // Stack-wide inputs take effect in every channel or none.
-                let observations = std::mem::take(&mut self.observations);
+                // Stack-wide inputs take effect in every channel or none. The
+                // trace keeps only committed work; the attempt is kept apart.
+                attempt = self.observations.split_off(first_observation);
                 *self = backup;
-                self.observations = observations;
                 self.pending.remove(&at);
             }
             self.stopped = true;
@@ -536,7 +556,12 @@ impl Stack {
                     timing: vec![],
                     decision: None,
                 });
-                self.record(Some(channel), diagnostic);
+                self.diagnostics.push(StackDiagnostic {
+                    channel: Some(channel),
+                    diagnostic,
+                    withdrawn: broadcast,
+                    attempt: attempt.clone(),
+                });
             }
             return Err(message.join("; "));
         }
@@ -569,7 +594,28 @@ impl Stack {
         self.diagnostics.push(StackDiagnostic {
             channel,
             diagnostic,
+            withdrawn: false,
+            attempt: vec![],
         });
+    }
+    pub fn arfm_agreement(&self) -> ArfmAgreement {
+        let levels = self.level_snapshot();
+        let known: Vec<(u8, u8)> = levels
+            .iter()
+            .filter_map(|(c, (l, _))| l.map(|l| (*c, l)))
+            .collect();
+        let unknown: Vec<u8> = levels
+            .iter()
+            .filter(|(_, (l, _))| l.is_none())
+            .map(|(c, _)| *c)
+            .collect();
+        if known.windows(2).any(|w| w[0].1 != w[1].1) {
+            ArfmAgreement::Inconsistent(known)
+        } else if !unknown.is_empty() || known.is_empty() {
+            ArfmAgreement::Unknown { known, unknown }
+        } else {
+            ArfmAgreement::Consistent(known[0].1)
+        }
     }
     fn level_snapshot(&self) -> BTreeMap<u8, (Option<u8>, FactRef)> {
         self.channels
@@ -691,10 +737,10 @@ impl Stack {
         }
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-01\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-02\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-01\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-02\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

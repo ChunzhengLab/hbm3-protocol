@@ -651,7 +651,9 @@ impl PortState {
                                 "reserved MODE_REGISTER_DUMP_SET selection; Table 108",
                             ));
                         }
-                        0x18 if channel <= 0x0f || channel == 0x1f => {
+                        // Table 108: ECS_ERROR_LOG selects one channel only;
+                        // 1Fh is reserved for it.
+                        0x18 if channel <= 0x0f => {
                             if chosen(channel) && next.ecs_log.is_none() {
                                 return Err(PortViolation::unsupported(
                                     "ECS log support",

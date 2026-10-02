@@ -19,9 +19,12 @@
 //! synthetic mechanism values, not device timing.
 use hbm3_model::{
     config::{Config, Timing},
-    device::{BankKey, BankState, Command, CommandInput, InputBatch, Simulator, WriteInput},
+    device::{
+        BankKey, BankState, Command, CommandInput, InputBatch, Observation, Simulator, WriteInput,
+    },
     memory::{Beat, BurstAddress},
-    response::{Cause, DeviceConsequence, DiagnosticKind},
+    response::{Cause, DeviceConsequence, Diagnostic, DiagnosticKind},
+    stack::{Stack, StackBatch},
     types::SimTime,
 };
 use std::collections::BTreeMap;
@@ -49,31 +52,60 @@ const MRS_GAP: u64 = 5;
 const BANKS: [u8; 4] = [0, 1, 5, 10];
 
 fn config() -> Config {
+    config_ck(CK)
+}
+/// The same nCK behaviour on another clock: CK-derived values scale with it.
+fn config_ck(ck: u64) -> Config {
     let mut c: Config =
         serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
+    // Every fs-valued parameter keeps its nCK value on the new clock.
+    let scale = |p: &mut hbm3_model::config::Parameter| {
+        if p.unit == hbm3_model::config::Unit::Fs {
+            p.value = p.value / CK * ck;
+        }
+    };
+    c.timings.values_mut().for_each(scale);
     for (timing, value) in [
-        (Timing::RcdRead, RCD * CK),
-        (Timing::RcdWrite, RCD * CK),
-        (Timing::Ras, RAS * CK),
-        (Timing::Rp, RP * CK),
-        (Timing::Rc, RC * CK),
-        (Timing::Wr, TWR * CK),
+        (Timing::RcdRead, RCD * ck),
+        (Timing::RcdWrite, RCD * ck),
+        (Timing::Ras, RAS * ck),
+        (Timing::Rp, RP * ck),
+        (Timing::Rc, RC * ck),
+        (Timing::Wr, TWR * ck),
         (Timing::Rtp, RTP),
         (Timing::WtrLong, WTR_L),
         (Timing::WtrShort, 4),
     ] {
         c.timings.get_mut(&timing).unwrap().value = value;
     }
+    c.ck_period_fs = ck;
     c.write_latency.value = WL;
     let ap = c.auto_precharge.as_mut().unwrap();
     (ap.ras_cycles, ap.rtp_cycles, ap.wr_cycles) = (RAS, RTP, WR);
     let pd: Config =
         serde_json::from_str(include_str!("../../../profiles/synthetic-power-down.json")).unwrap();
     c.power_down = pd.power_down;
+    let p = c.power_down.as_mut().unwrap();
+    for p in [
+        &mut p.command_disable,
+        &mut p.minimum_stay,
+        &mut p.exit_delay,
+    ] {
+        scale(p);
+    }
     c.features.push("power_down".into());
     let mrs: Config =
         serde_json::from_str(include_str!("../../../profiles/synthetic-mrs.json")).unwrap();
     c.mrs = mrs.mrs;
+    let m = c.mrs.as_mut().unwrap();
+    for p in [
+        &mut m.mrd,
+        &mut m.mode_delay,
+        &mut m.read_to_mrs,
+        &mut m.write_to_mrs,
+    ] {
+        scale(p);
+    }
     c.features.push("mrs".into());
     c
 }
@@ -595,6 +627,9 @@ fn name_of(id: &str, flip: bool) -> Option<u32> {
     Some(if flip { 99_999 - n } else { n })
 }
 fn batches(s: &Scenario, flip: bool) -> Vec<InputBatch> {
+    batches_ck(s, flip, CK)
+}
+fn batches_ck(s: &Scenario, flip: bool, ck: u64) -> Vec<InputBatch> {
     let mut map: BTreeMap<u64, InputBatch> = BTreeMap::new();
     fn entry(map: &mut BTreeMap<u64, InputBatch>, at: u64) -> &mut InputBatch {
         map.entry(at).or_insert_with(|| InputBatch {
@@ -607,14 +642,14 @@ fn batches(s: &Scenario, flip: bool) -> Vec<InputBatch> {
         })
     }
     for c in s {
-        entry(&mut map, c.at * CK).commands.push(CommandInput {
+        entry(&mut map, c.at * ck).commands.push(CommandInput {
             id: id(c.name, flip),
             command: command(c),
         });
         if c.op.write() {
-            let first = (c.at + wl_at(s, c.at)) * CK;
+            let first = (c.at + wl_at(s, c.at)) * ck;
             for index in 0..8u8 {
-                entry(&mut map, first + u64::from(index) * CK / 4)
+                entry(&mut map, first + u64::from(index) * ck / 4)
                     .writes
                     .push(WriteInput {
                         transfer: id(c.name, flip),
@@ -681,17 +716,34 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
             .unwrap();
         }
     }
-    let failure = failed.then(|| {
-        let d = sim
-            .diagnostics()
+    let stop = failed.then(|| {
+        sim.diagnostics()
             .last()
-            .expect("a stop carries a diagnostic");
+            .cloned()
+            .expect("a stop carries a diagnostic")
+    });
+    let outcome = project(&sim, s, &observations, stop.as_ref(), run.flip, rename);
+    let bytes = sim.snapshot_bytes("generated").unwrap();
+    let message = sim
+        .diagnostics()
+        .last()
+        .map(|d| d.message.clone())
+        .unwrap_or_default();
+    (outcome, bytes, message)
+}
+/// The canonical, ID- and address-independent projection of one channel.
+fn project(
+    sim: &Simulator,
+    s: &Scenario,
+    observations: &[Observation],
+    stop: Option<&Diagnostic>,
+    flip: bool,
+    rename: Rename,
+) -> Outcome {
+    let failure = stop.map(|d| {
         let names = match &d.consequence {
             DeviceConsequence::CandidatesRejected { operations } => {
-                let mut v: Vec<_> = operations
-                    .iter()
-                    .filter_map(|o| name_of(o, run.flip))
-                    .collect();
+                let mut v: Vec<_> = operations.iter().filter_map(|o| name_of(o, flip)).collect();
                 v.sort_unstable();
                 v
             }
@@ -702,7 +754,7 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
     let mut committed: Vec<_> = observations
         .iter()
         .filter(|o| o.kind == "CommandCommitted")
-        .filter_map(|o| Some((o.at.0, name_of(&o.id, run.flip)?)))
+        .filter_map(|o| Some((o.at.0, name_of(&o.id, flip)?)))
         .collect();
     committed.sort_unstable();
     let mut reads: Vec<_> = observations
@@ -711,7 +763,7 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
         .filter_map(|o| {
             let beat = o.beat?;
             Some((
-                name_of(&o.id, run.flip)?,
+                name_of(&o.id, flip)?,
                 o.index?,
                 beat.value & beat.known_mask,
                 beat.known_mask,
@@ -776,24 +828,14 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
             && (!d.evidence_complete || resolved && d.rules.iter().all(|r| !r.source.is_empty()))
             && (d.kind != DiagnosticKind::CandidateRejected || d.evidence_complete)
     });
-    let bytes = sim.snapshot_bytes("generated").unwrap();
-    let message = sim
-        .diagnostics()
-        .last()
-        .map(|d| d.message.clone())
-        .unwrap_or_default();
-    (
-        Outcome {
-            failure,
-            committed,
-            reads,
-            banks,
-            memory,
-            explained,
-        },
-        bytes,
-        message,
-    )
+    Outcome {
+        failure,
+        committed,
+        reads,
+        banks,
+        memory,
+        explained,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1366,4 +1408,156 @@ fn shrinker_reduces_to_a_minimal_counterexample() {
         return;
     }
     panic!("no generated scenario exercised the shrinker");
+}
+
+// ---------------------------------------------------------------------------
+// Stack (SPEC 4.7): channels share no timing and no state. Each channel of a
+// stack must behave exactly like the same sequence on a lone Simulator, also
+// on a different CK, whichever channel index (and so processing order) it has.
+
+/// A second clock with no integer relation to CK: same-time events across
+/// channels still occur at common multiples.
+const CK2: u64 = 1_250_000;
+type Lane<'a> = (u8, &'a Scenario, u64);
+fn lone(s: &Scenario, ck: u64) -> Outcome {
+    let mut sim = Simulator::new(config_ck(ck).validate().unwrap());
+    for b in batches_ck(s, false, ck) {
+        sim.enqueue_batch(b).unwrap();
+    }
+    let failed = sim
+        .run_until(SimTime((s.last().map_or(0, |c| c.at) + 120) * ck))
+        .is_err();
+    let observations = sim.drain_observations();
+    let stop = failed.then(|| sim.diagnostics().last().cloned().unwrap());
+    project(
+        &sim,
+        s,
+        &observations,
+        stop.as_ref(),
+        false,
+        Rename::identity(),
+    )
+}
+fn run_stack(lanes: &[Lane], cuts: &[u64], restore: bool) -> (Stack, BTreeMap<u8, Outcome>) {
+    let mut stack = Stack::new(
+        lanes
+            .iter()
+            .map(|(c, _, ck)| (*c, config_ck(*ck)))
+            .collect(),
+    )
+    .unwrap();
+    let mut plan: BTreeMap<u64, StackBatch> = BTreeMap::new();
+    for (channel, s, ck) in lanes {
+        for b in batches_ck(s, false, *ck) {
+            plan.entry(b.at.0)
+                .or_insert_with(|| StackBatch {
+                    at: b.at,
+                    stack: vec![],
+                    channels: BTreeMap::new(),
+                })
+                .channels
+                .insert(*channel, b);
+        }
+    }
+    for b in plan.into_values() {
+        stack.enqueue(b).unwrap();
+    }
+    let end = lanes
+        .iter()
+        .map(|(_, s, ck)| (s.last().map_or(0, |c| c.at) + 120) * ck)
+        .max()
+        .unwrap();
+    let mut stops: Vec<u64> = cuts.iter().copied().filter(|t| *t < end).collect();
+    stops.sort_unstable();
+    stops.dedup();
+    stops.push(end);
+    let mut observations: BTreeMap<u8, Vec<Observation>> = BTreeMap::new();
+    for stop in stops {
+        let result = stack.run_until(SimTime(stop));
+        for (channel, o) in stack.drain_observations() {
+            observations.entry(channel).or_default().push(o);
+        }
+        if result.is_err() {
+            break;
+        }
+        if restore {
+            stack = Stack::from_snapshot_bytes(&stack.snapshot_bytes("stack").unwrap(), "stack")
+                .unwrap();
+        }
+    }
+    let outcomes = lanes
+        .iter()
+        .map(|(channel, s, _)| {
+            let stop = stack
+                .diagnostics()
+                .iter()
+                .rev()
+                .find(|d| d.channel == Some(*channel))
+                .map(|d| d.diagnostic.clone());
+            let empty = vec![];
+            let outcome = project(
+                stack.channel(*channel).unwrap(),
+                s,
+                observations.get(channel).unwrap_or(&empty),
+                stop.as_ref(),
+                false,
+                Rename::identity(),
+            );
+            (*channel, outcome)
+        })
+        .collect();
+    (stack, outcomes)
+}
+
+#[test]
+fn stack_channels_match_lone_runs_on_any_clock_index_and_partition_part_0() {
+    stack_seeds(0..4);
+}
+#[test]
+fn stack_channels_match_lone_runs_on_any_clock_index_and_partition_part_1() {
+    stack_seeds(4..8);
+}
+fn stack_seeds(seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let (a, boundary) = generate(seed, 30);
+        let (b, _) = generate(seed + 1000, 30);
+        let (lone_a, lone_b) = (lone(&a, CK), lone(&b, CK2));
+        // Independence, and the processing order of channels is irrelevant.
+        for lanes in [[(0, &a, CK), (1, &b, CK2)], [(1, &a, CK), (0, &b, CK2)]] {
+            let (stack, outcomes) = run_stack(&lanes, &[], false);
+            let (ia, ib) = (lanes[0].0, lanes[1].0);
+            assert_eq!(outcomes[&ia], lone_a, "seed {seed}: channel {ia}");
+            assert_eq!(outcomes[&ib], lone_b, "seed {seed}: channel {ib}");
+            assert!(stack.diagnostics().is_empty() && !stack.stopped());
+        }
+        // Partitioned run_until and snapshot/restore at arbitrary points.
+        let lanes = [(0, &a, CK), (1, &b, CK2)];
+        let (whole, _) = run_stack(&lanes, &[], false);
+        let bytes = whole.snapshot_bytes("stack").unwrap();
+        let mut rng = Rng(seed | 1);
+        let cuts: Vec<u64> = (0..8)
+            .map(|_| (70 + rng.below(300)) * CK + rng.below(8) * CK / 8)
+            .collect();
+        for restore in [false, true] {
+            let (parts, _) = run_stack(&lanes, &cuts, restore);
+            assert!(
+                parts.snapshot_bytes("stack").unwrap() == bytes,
+                "seed {seed}: restore {restore} cuts {cuts:?}"
+            );
+        }
+        // A violation in one channel: that channel matches its lone run; the
+        // stack stops there and the other channel keeps exactly its own
+        // commits up to that time (no cross-channel effect, no rollback).
+        if let Some(&name) = boundary.first() {
+            let bad = inject(&a, name);
+            let lone_bad = lone(&bad, CK);
+            let at = lone_bad.failure.as_ref().unwrap().0;
+            let (stack, outcomes) = run_stack(&[(0, &bad, CK), (1, &b, CK2)], &[], false);
+            assert!(stack.stopped());
+            assert_eq!(outcomes[&0], lone_bad, "seed {seed}");
+            let kept: Vec<_> = lone_b.committed.iter().filter(|(t, _)| *t <= at).collect();
+            let got: Vec<_> = outcomes[&1].committed.iter().collect();
+            assert_eq!(got, kept, "seed {seed}");
+        }
+    }
 }

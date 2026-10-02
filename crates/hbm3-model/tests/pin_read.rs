@@ -33,6 +33,22 @@ fn run_columns(
     auto: bool,
     columns: &[(u64, [bool; 8])],
 ) -> (ActPinSession, Option<(u64, String)>) {
+    let (mut s, events) = fixture(with_wdqs, contention, auto, columns, false);
+    for (at, drives) in events {
+        if let Err(e) = s.advance(SimTime(at), &drives) {
+            return (s, Some((at, e)));
+        }
+    }
+    (s, None)
+}
+type Events = BTreeMap<u64, Vec<PinDrive>>;
+fn fixture(
+    with_wdqs: bool,
+    contention: bool,
+    auto: bool,
+    columns: &[(u64, [bool; 8])],
+    resettable: bool,
+) -> (ActPinSession, Events) {
     let mut c: Config = serde_json::from_str(if auto {
         include_str!("../../../profiles/synthetic-ap.json")
     } else {
@@ -45,7 +61,16 @@ fn run_columns(
         c.features.push("refresh".into());
         c.refresh = refresh.refresh;
     }
-    let mut s = ActPinSession::with_data_strobes(
+    if resettable {
+        // Functional reset needs the MRS parameters of re-initialization.
+        let init: Config = serde_json::from_str(include_str!(
+            "../../../profiles/synthetic-pin-initialization.json"
+        ))
+        .unwrap();
+        c.mrs = init.mrs;
+        c.features.push("mrs".into());
+    }
+    let s = ActPinSession::with_data_strobes(
         c.validate().unwrap(),
         SimDuration(10_000),
         SimDuration(10_000),
@@ -122,12 +147,13 @@ fn run_columns(
     if contention {
         events.get_mut(&0).unwrap().push(drive("DQ32".into(), true));
     }
-    for (at, drives) in events {
-        if let Err(e) = s.advance(SimTime(at), &drives) {
-            return (s, Some((at, e)));
-        }
+    if resettable {
+        events
+            .get_mut(&0)
+            .unwrap()
+            .push(drive("RESET_n".into(), true));
     }
-    (s, None)
+    (s, events)
 }
 #[test]
 fn read_requires_wdqs_and_emits_strobe_events_before_core_beats() {
@@ -291,4 +317,140 @@ fn write_during_read_activity_is_rejected_from_common_facts() {
         "{error}"
     );
     assert!(at < 21 * CK);
+}
+
+/// A4 (SPEC §13.1): each of the 20 WDQS edges a READ owes the device
+/// (§6.1/§6.3.3, Figure 40) is its own obligation. Deleting any one fails at
+/// that edge's deadline with no later controller input (CK continues); before
+/// it the edge is pending; the READ's outputs fail and the array is untouched.
+#[test]
+fn deleting_any_read_wdqs_edge_fails_at_its_own_deadline() {
+    use hbm3_model::contracts::Status;
+    use hbm3_model::response::DeviceConsequence;
+    use hbm3_model::write_strobe::{StrobeDirection, StrobeFaultKind};
+    for edge in 0..20u64 {
+        let due = 16 * CK + edge * CK / 4;
+        let (mut s, mut input) = fixture(true, false, false, &[], false);
+        input
+            .get_mut(&due)
+            .unwrap()
+            .retain(|d| !d.pin.starts_with("WDQS1_"));
+        for (at, drives) in input.range(..due) {
+            s.advance(SimTime(*at), drives).unwrap();
+        }
+        let state = s.inspect_core();
+        let read = state
+            .operations
+            .iter()
+            .find(|p| !p.is_write())
+            .unwrap()
+            .clone();
+        let array = s.read_memory(read.address);
+        let pending = state
+            .physical_edges
+            .iter()
+            .find(|e| e.pc == 1 && e.at == SimTime(due))
+            .unwrap();
+        assert_eq!(pending.status, Status::Planned, "edge {edge}");
+        assert!(!s.stopped() && read.physical_failures.is_empty());
+        assert_eq!(s.next_completion(), Some(SimTime(due)), "edge {edge}");
+        assert!(
+            s.advance(SimTime(due), &input[&due]).is_err(),
+            "edge {edge}"
+        );
+        let state = s.inspect_core();
+        let plan = state.operations.iter().find(|p| p.id == read.id).unwrap();
+        assert_eq!(plan.physical_failures.len(), 1, "edge {edge}");
+        let fault = &plan.physical_failures[0];
+        assert_eq!(fault.direction, StrobeDirection::Read);
+        assert_eq!(fault.kind, StrobeFaultKind::MissingEdge);
+        assert_eq!(fault.expected_at, Some(SimTime(due)));
+        assert_eq!(fault.detected_at, SimTime(due));
+        assert!(state.physical_edges.iter().any(|e| e.pc == 1
+            && e.at == SimTime(due)
+            && matches!(e.status, Status::Failed { .. })));
+        let failed = state
+            .diagnostics
+            .iter()
+            .rev()
+            .find_map(|d| match &d.consequence {
+                DeviceConsequence::PhysicalWriteFailed {
+                    failed_obligations,
+                    invalidated_data,
+                    ..
+                } => Some((failed_obligations.len(), invalidated_data.len())),
+                _ => None,
+            });
+        let (outputs, invalidated) = failed.expect("typed READ strobe failure");
+        assert_eq!(invalidated, 0);
+        // Outputs still owed at the deadline fail; outputs already driven
+        // stay confirmed (a postamble edge may follow the last of them).
+        let owed = read
+            .obligations
+            .iter()
+            .filter(|o| o.status == Status::Planned)
+            .count();
+        assert_eq!(outputs, owed, "edge {edge}");
+        for (old, new) in read.obligations.iter().zip(&plan.obligations) {
+            match old.status {
+                Status::Planned => assert!(matches!(new.status, Status::Failed { .. })),
+                _ => assert_eq!(old.status, new.status, "edge {edge}"),
+            }
+        }
+        assert_eq!(s.read_memory(read.address), array, "edge {edge}");
+    }
+}
+
+/// A4 cancellation: RESET_n before a deleted READ WDQS edge cancels the READ
+/// and its pending edges at the reset time; no ghost fault follows.
+#[test]
+fn reset_before_a_deleted_read_wdqs_edge_leaves_no_ghost_fault() {
+    use hbm3_model::contracts::Status;
+    let x = |pin: &str| PinDrive {
+        pin: pin.into(),
+        driver: Driver::Controller,
+        value: Logic::X,
+    };
+    for edge in 0..20u64 {
+        let due = 16 * CK + edge * CK / 4;
+        let reset = due - CK / 8;
+        let (mut s, mut input) = fixture(true, false, false, &[], true);
+        input
+            .get_mut(&due)
+            .unwrap()
+            .retain(|d| !d.pin.starts_with("WDQS1_"));
+        for (at, drives) in input.range(..reset) {
+            s.advance(SimTime(*at), drives).unwrap();
+        }
+        s.advance(
+            SimTime(reset),
+            &[drive("RESET_n".into(), false), x("CK_t"), x("CK_c")],
+        )
+        .unwrap();
+        for (at, drives) in input.range(reset + 1..) {
+            let strobes: Vec<_> = drives
+                .iter()
+                .filter(|d| d.pin.starts_with("WDQS"))
+                .cloned()
+                .collect();
+            s.advance(SimTime(*at), &strobes)
+                .unwrap_or_else(|e| panic!("edge {edge}: ghost failure {e}"));
+        }
+        let state = s.inspect_core();
+        assert!(!s.stopped());
+        for plan in &state.operations {
+            assert!(plan.physical_failures.is_empty(), "edge {edge}");
+            assert_eq!(
+                plan.cancellation.as_ref().map(|c| c.0),
+                Some(SimTime(reset))
+            );
+        }
+        for e in &state.physical_edges {
+            match &e.status {
+                Status::Confirmed => assert!(e.at.0 < reset),
+                Status::Cancelled { at, .. } => assert_eq!(*at, SimTime(reset)),
+                other => panic!("edge {edge}: {other:?} at {}", e.at.0),
+            }
+        }
+    }
 }

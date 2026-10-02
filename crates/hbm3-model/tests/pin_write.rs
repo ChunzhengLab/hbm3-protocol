@@ -1175,3 +1175,174 @@ fn mrs_during_owed_write_strobes_is_rejected_from_common_facts() {
         "{error}"
     );
 }
+
+/// A4 (SPEC §13.1): every required WDQS edge of a WRITE train (Figures 31/40:
+/// preamble 0-3, data 4-11, postamble 12-15) is an obligation of its own.
+/// Deleting any one fails at that edge's deadline with no later controller
+/// input (CK continues); before the deadline the edge is pending; no beat
+/// from the missing edge onward reaches the array.
+#[test]
+fn deleting_any_write_wdqs_edge_fails_at_its_own_deadline() {
+    use hbm3_model::contracts::Status;
+    use hbm3_model::write_strobe::{StrobeDirection, StrobeFaultKind};
+    let all = events(false, false);
+    for pc in 0..2u8 {
+        for edge in 0..16u64 {
+            let due = (16 + u64::from(pc)) * CK + edge * CK / 4;
+            let mut input = all.clone();
+            input
+                .get_mut(&due)
+                .unwrap()
+                .retain(|d| !d.pin.starts_with(&format!("WDQS{pc}_")));
+            let mut s = session();
+            for (at, drives) in input.range(..due) {
+                s.advance(SimTime(*at), drives).unwrap();
+            }
+            let state = s.inspect_core();
+            let pending = state
+                .physical_edges
+                .iter()
+                .find(|e| e.pc == pc && e.at == SimTime(due))
+                .unwrap();
+            assert_eq!(pending.status, Status::Planned, "pc{pc} edge {edge}");
+            assert!(!s.stopped());
+            assert!(
+                state
+                    .operations
+                    .iter()
+                    .all(|p| p.physical_failures.is_empty())
+            );
+            // The deadline wakes the host by itself.
+            assert_eq!(
+                s.next_completion(),
+                Some(SimTime(due)),
+                "pc{pc} edge {edge}"
+            );
+            // CK keeps running; only the WDQS edge never arrives.
+            assert!(
+                s.advance(SimTime(due), &input[&due]).is_err(),
+                "pc{pc} edge {edge}"
+            );
+            assert!(s.stopped());
+            let state = s.inspect_core();
+            let failures: Vec<_> = state
+                .operations
+                .iter()
+                .flat_map(|p| p.physical_failures.iter().map(move |f| (p.address.pc, f)))
+                .collect();
+            assert_eq!(failures.len(), 1, "pc{pc} edge {edge}: {failures:?}");
+            let (owner, fault) = failures[0];
+            assert_eq!(owner, pc);
+            assert_eq!(fault.direction, StrobeDirection::Write);
+            assert_eq!(fault.kind, StrobeFaultKind::MissingEdge);
+            assert_eq!(fault.expected_at, Some(SimTime(due)));
+            assert_eq!(fault.detected_at, SimTime(due));
+            assert!(state.physical_edges.iter().any(|e| e.pc == pc
+                && e.at == SimTime(due)
+                && matches!(e.status, Status::Failed { .. })));
+            // SPEC §10: beats confirmed before the missing edge keep their
+            // values; no beat from the missing edge onward is written.
+            let confirmed = edge.saturating_sub(4).min(8) as usize;
+            for (i, beat) in s.read_memory(address(pc)).iter().enumerate() {
+                if i < confirmed {
+                    assert_eq!(beat.known_mask, u32::MAX, "pc{pc} edge {edge} beat {i}");
+                    assert_eq!(beat.value, 100 + u32::from(pc) * 100 + i as u32);
+                } else {
+                    assert_eq!(beat.known_mask, 0, "pc{pc} edge {edge} beat {i}");
+                }
+            }
+        }
+    }
+}
+
+/// A4 cancellation: RESET_n asserted before a deleted edge's deadline cancels
+/// the pending edges and both WRITE plans at the reset time; the missing edge
+/// never surfaces as a fault afterwards, and edges confirmed earlier stay so.
+#[test]
+fn reset_before_a_deleted_wdqs_edge_leaves_no_ghost_fault() {
+    use hbm3_model::contracts::Status;
+    let mut c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+    let init: Config = serde_json::from_str(include_str!(
+        "../../../profiles/synthetic-pin-initialization.json"
+    ))
+    .unwrap();
+    // Functional reset needs the MRS parameters of re-initialization.
+    c.mrs = init.mrs;
+    c.features.push("mrs".into());
+    let x = |pin: &str| PinDrive {
+        pin: pin.into(),
+        driver: Driver::Controller,
+        value: Logic::X,
+    };
+    for pc in 0..2u8 {
+        for edge in 0..16u64 {
+            let due = (16 + u64::from(pc)) * CK + edge * CK / 4;
+            let reset = due - CK / 8;
+            let mut input = events(false, false);
+            input
+                .get_mut(&due)
+                .unwrap()
+                .retain(|d| !d.pin.starts_with(&format!("WDQS{pc}_")));
+            input
+                .get_mut(&0)
+                .unwrap()
+                .push(drive("RESET_n".into(), true));
+            let mut s = ActPinSession::with_write_data(
+                c.clone().validate().unwrap(),
+                SimDuration(10_000),
+                SimDuration(10_000),
+                "synthetic reset-cancel fixture".into(),
+            )
+            .unwrap();
+            for (at, drives) in input.range(..reset) {
+                s.advance(SimTime(*at), drives).unwrap();
+            }
+            let before = s.inspect_core().physical_edges;
+            // Asynchronous reset; the mission clock is no longer valid.
+            s.advance(
+                SimTime(reset),
+                &[drive("RESET_n".into(), false), x("CK_t"), x("CK_c")],
+            )
+            .unwrap();
+            // The controller keeps toggling the rest of the old train.
+            for (at, drives) in input.range(reset + 1..) {
+                let strobes: Vec<_> = drives
+                    .iter()
+                    .filter(|d| d.pin.starts_with("WDQS") || d.pin.starts_with("DQ"))
+                    .cloned()
+                    .collect();
+                s.advance(SimTime(*at), &strobes)
+                    .unwrap_or_else(|e| panic!("pc{pc} edge {edge}: ghost failure {e}"));
+            }
+            let state = s.inspect_core();
+            assert!(!s.stopped());
+            for plan in &state.operations {
+                assert!(plan.physical_failures.is_empty(), "pc{pc} edge {edge}");
+                assert_eq!(
+                    plan.cancellation.as_ref().map(|c| c.0),
+                    Some(SimTime(reset))
+                );
+            }
+            for e in &state.physical_edges {
+                match &e.status {
+                    Status::Confirmed => assert!(e.at.0 < reset),
+                    Status::Cancelled { at, .. } => {
+                        assert_eq!(*at, SimTime(reset));
+                        assert!(e.at.0 >= reset);
+                    }
+                    other => panic!("pc{pc} edge {edge}: {other:?} at {}", e.at.0),
+                }
+                if let Some(old) = before.iter().find(|b| b.pc == e.pc && b.at == e.at) {
+                    if old.status == Status::Confirmed {
+                        assert_eq!(e.status, Status::Confirmed);
+                    }
+                }
+            }
+            assert!(state.diagnostics.iter().all(|d| !matches!(
+                d.consequence,
+                hbm3_model::response::DeviceConsequence::PhysicalWriteFailed { .. }
+            )));
+        }
+    }
+}

@@ -30,9 +30,13 @@ pub enum PortEvent {
 pub enum Instruction {
     Bypass,
     HbmReset,
+    ChannelId { channel_select: u8 },
     Mbist { channel_select: u8 },
     Temperature,
     ChannelTemperature { channel_select: u8 },
+    DeviceId { channel_select: u8 },
+    EcsErrorLog { channel_select: u8 },
+    ModeRegisterDumpSet { channel_select: u8 },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemperatureReading {
@@ -66,6 +70,14 @@ pub enum MbistState {
 pub struct DestructiveAccess {
     pub operation: String,
     pub at: SimTime,
+    pub instruction: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelIdOutput {
+    /// DWORD bidirectional outputs; RDQS/DERR remain in default mode.
+    pub requested_high: bool,
+    pub drive_high: bool,
+    pub deadline: Option<SimTime>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortState {
@@ -83,6 +95,12 @@ pub struct PortState {
     pub sensors: SensorReadings,
     /// Table 4 geometry; reserved SID values are excluded.
     pub supported_sids: u8,
+    device_identity: Vec<Logic>,
+    device_id_shift: Vec<Logic>,
+    ecs_log: Option<Vec<Logic>>,
+    mode_registers: Option<Vec<Logic>>,
+    mode_register_shift: Vec<Logic>,
+    ecs_log_shift: Vec<Logic>,
     temperature_shift: u64,
     temperature_known: u64,
     channel_temperature_shift: u64,
@@ -90,6 +108,10 @@ pub struct PortState {
     select_wir: bool,
     bypass: Logic,
     reset_shift: Logic,
+    channel_id_shift: Logic,
+    channel_id_enable: bool,
+    pub channel_id_output: ChannelIdOutput,
+    channel_id_config: Option<crate::config::ChannelIdConfig>,
 }
 impl Default for PortState {
     fn default() -> Self {
@@ -104,6 +126,12 @@ impl Default for PortState {
             reset_required: None,
             sensors: SensorReadings::default(),
             supported_sids: 1,
+            device_identity: crate::device_id::bits(0, None),
+            device_id_shift: vec![Logic::X; 160],
+            ecs_log: None,
+            mode_registers: None,
+            mode_register_shift: vec![Logic::X; 128],
+            ecs_log_shift: vec![Logic::X; 216],
             temperature_shift: 0,
             temperature_known: 0,
             channel_temperature_shift: 0,
@@ -111,6 +139,10 @@ impl Default for PortState {
             select_wir: false,
             bypass: Logic::X,
             reset_shift: Logic::Zero,
+            channel_id_shift: Logic::X,
+            channel_id_enable: false,
+            channel_id_output: ChannelIdOutput::default(),
+            channel_id_config: None,
         }
     }
 }
@@ -122,17 +154,92 @@ pub struct PortReport {
     pub functional_reset: Option<bool>,
     pub source: String,
     pub ac_timing_checked: bool,
+    #[serde(default)]
+    pub initialization_timing_checked: bool,
 }
 impl PortState {
-    pub(crate) fn with_supported_sids(supported_sids: u8) -> Self {
+    /// The physical WSO is the current head after capture/shift, not the
+    /// logical previous bit returned by a ShiftWR event (Figure 106).
+    pub(crate) fn serial_head(&self) -> Logic {
+        if self.select_wir {
+            return if self.wir_known_mask & 1 == 0 {
+                Logic::X
+            } else if self.wir_value & 1 == 0 {
+                Logic::Zero
+            } else {
+                Logic::One
+            };
+        }
+        match self.instruction {
+            Instruction::Bypass => self.bypass,
+            Instruction::HbmReset => self.reset_shift,
+            Instruction::ChannelId { .. } => Logic::X,
+            Instruction::Mbist { .. } => Logic::X,
+            Instruction::DeviceId { .. } => self.device_id_shift[0],
+            Instruction::ModeRegisterDumpSet { .. } => self.mode_register_shift[0],
+            Instruction::EcsErrorLog { .. } => self.ecs_log_shift[0],
+            Instruction::Temperature => {
+                if self.temperature_known & 1 == 0 {
+                    Logic::X
+                } else if self.temperature_shift & 1 == 0 {
+                    Logic::Zero
+                } else {
+                    Logic::One
+                }
+            }
+            Instruction::ChannelTemperature { .. } => {
+                if self.channel_temperature_known & 1 == 0 {
+                    Logic::X
+                } else if self.channel_temperature_shift & 1 == 0 {
+                    Logic::Zero
+                } else {
+                    Logic::One
+                }
+            }
+        }
+    }
+    pub(crate) fn configured(
+        supported_sids: u8,
+        density: u8,
+        identity: Option<&crate::device_id::DeviceIdentity>,
+    ) -> Self {
         Self {
             supported_sids,
+            device_identity: crate::device_id::bits(density, identity),
             ..Self::default()
         }
     }
+    pub(crate) fn set_mode_registers(&mut self, bits: Vec<Logic>) {
+        self.mode_registers = Some(bits);
+    }
+    pub(crate) fn shifted_mode_registers(&self) -> &[Logic] {
+        &self.mode_register_shift
+    }
+    pub(crate) fn set_ecs_log(&mut self, bits: Vec<Logic>) {
+        self.ecs_log = Some(bits);
+    }
+    pub(crate) fn captured_ecs_valid(&self) -> [bool; 8] {
+        std::array::from_fn(|i| self.ecs_log_shift[i * 27] == Logic::One)
+    }
+    pub(crate) fn configure_channel_id(&mut self, config: Option<crate::config::ChannelIdConfig>) {
+        self.channel_id_config = config;
+    }
+    pub(crate) fn confirm_channel_id_output(&mut self, at: SimTime) -> bool {
+        let output = &mut self.channel_id_output;
+        if output.deadline != Some(at) {
+            return false;
+        }
+        output.drive_high = output.requested_high;
+        output.deadline = None;
+        true
+    }
     pub fn wrapper_reset(&mut self, at: SimTime) {
+        let config = self.channel_id_config.clone();
+        let ecs_log = self.ecs_log.clone();
+        let mode_registers = self.mode_registers.clone();
         let sensors = self.sensors.clone();
         let supported_sids = self.supported_sids;
+        let identity = self.device_identity.clone();
         let required = self.reset_required.clone();
         let mbist = if self.mbist == MbistState::VendorSpecific {
             MbistState::Terminated { at }
@@ -140,11 +247,15 @@ impl PortState {
             self.mbist.clone()
         };
         *self = Self::default();
+        self.channel_id_config = config;
+        self.ecs_log = ecs_log;
+        self.mode_registers = mode_registers;
         self.reset_asserted = true;
         self.reset_required = required;
         self.mbist = mbist;
         self.sensors = sensors;
         self.supported_sids = supported_sids;
+        self.device_identity = identity;
     }
     pub(crate) fn functional_reset(&mut self, at: SimTime) {
         self.wrapper_reset(at);
@@ -156,6 +267,13 @@ impl PortState {
         }
         self.select_wir = select;
         Ok(())
+    }
+    /// The physical receiver already checks SelectWIR's asynchronous change
+    /// against inactive controls. Its next sample need not be an idle cycle.
+    pub(crate) fn confirm_sampled_select(&mut self, event: &PortEvent) {
+        if let PortEvent::Rising { select_wir, .. } = event {
+            self.select_wir = *select_wir;
+        }
     }
     /// Atomic control event. Indeterminate or unimplemented defined instructions
     /// are rejected before altering the active instruction. RFU selects BYPASS.
@@ -220,6 +338,16 @@ impl PortState {
                                 Logic::X
                             };
                         }
+                        Instruction::ChannelId {
+                            channel_select: 0 | 0x1f,
+                        } if shift => {
+                            next.serial_out = Logic::X; // Table 118 is write-only.
+                            next.channel_id_shift = if input.known().is_some() {
+                                input
+                            } else {
+                                Logic::X
+                            };
+                        }
                         Instruction::HbmReset if shift => {
                             next.serial_out = next.reset_shift;
                             next.reset_shift = if input.known().is_some() {
@@ -233,6 +361,44 @@ impl PortState {
                         {
                             if capture || shift {
                                 next.serial_out = Logic::X;
+                            }
+                        }
+                        Instruction::ModeRegisterDumpSet {
+                            channel_select: 0 | 0x1f,
+                        } => {
+                            if capture {
+                                next.mode_register_shift = next
+                                    .mode_registers
+                                    .clone()
+                                    .ok_or("MODE_REGISTER_DUMP_SET not configured")?;
+                            } else if shift {
+                                next.serial_out = next.mode_register_shift.remove(0);
+                                next.mode_register_shift.push(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
+                        Instruction::EcsErrorLog {
+                            channel_select: 0 | 0x1f,
+                        } => {
+                            if capture {
+                                next.ecs_log_shift =
+                                    next.ecs_log.clone().ok_or("ECS_ERROR_LOG not enabled")?;
+                            } else if shift {
+                                next.serial_out = next.ecs_log_shift.remove(0);
+                                next.ecs_log_shift.push(Logic::X); // Read-only: WSI is ignored (§13.3.1).
+                            }
+                        }
+                        Instruction::DeviceId {
+                            channel_select: 0 | 0x1f,
+                        } => {
+                            if capture {
+                                next.device_id_shift = next.device_identity.clone();
+                            } else if shift {
+                                next.serial_out = next.device_id_shift.remove(0);
+                                next.device_id_shift.push(Logic::X); // Read-only: WSI is ignored (§13.3.1).
                             }
                         }
                         Instruction::Temperature
@@ -282,10 +448,7 @@ impl PortState {
                                 };
                                 *value >>= 1;
                                 *known >>= 1;
-                                if let Some(bit) = input.known() {
-                                    *value |= u64::from(bit) << (width - 1);
-                                    *known |= 1 << (width - 1);
-                                }
+                                // Read-only fields discard serial input (§13.3.1).
                             }
                         }
                         _ => {}
@@ -303,7 +466,9 @@ impl PortState {
                     }
                     let opcode = next.wir_value as u8;
                     let channel = (next.wir_value >> 8) as u8;
-                    if matches!(opcode, 6 | 0x15) && next.wir_known_mask & 0x1f00 != 0x1f00 {
+                    if matches!(opcode, 6 | 0x0b | 0x0e | 0x10 | 0x15 | 0x18)
+                        && next.wir_known_mask & 0x1f00 != 0x1f00
+                    {
                         return Err(
                             "IEEE1500 channel selection is indeterminate; JESD238B.01 Table 108"
                                 .into(),
@@ -312,7 +477,28 @@ impl PortState {
                     next.instruction = match opcode {
                         0 => Instruction::Bypass,
                         5 => Instruction::HbmReset,
+                        0x0b if channel <= 0x0f || channel == 0x1f => {
+                            if matches!(channel,0|0x1f) && next.channel_id_config.is_none() {
+                                return Err("CHANNEL_ID needs declared tOVCHN/tOZCHN; Tables 118/134".into());
+                            }
+                            Instruction::ChannelId { channel_select: channel }
+                        },
+                        0x0b => return Err("reserved CHANNEL_ID selection; Tables 107/108".into()),
+                        0x10 if channel <= 0x0f || channel == 0x1f => {
+                            if matches!(channel,0|0x1f) && next.mode_registers.is_none() {
+                                return Err("MODE_REGISTER_DUMP_SET requires explicit tUPDMRS".into());
+                            }
+                            Instruction::ModeRegisterDumpSet {channel_select: channel}
+                        },
+                        0x10 => return Err("reserved MODE_REGISTER_DUMP_SET selection; Table 108".into()),
+                        0x18 if channel <= 0x0f || channel == 0x1f => {
+                            if matches!(channel,0|0x1f) && next.ecs_log.is_none() {return Err("ECS_ERROR_LOG requires ECS support".into());}
+                            Instruction::EcsErrorLog {channel_select:channel}
+                        },
+                        0x18 => return Err("reserved ECS_ERROR_LOG channel selection; Table 108".into()),
                         0x0f => Instruction::Temperature,
+                        0x0e if channel <= 0x0f || channel == 0x1f => Instruction::DeviceId { channel_select: channel },
+                        0x0e => return Err("reserved DEVICE_ID channel selection; JESD238B.01 Tables 107/108".into()),
                         0x15 if channel <= 0x0f || channel == 0x1f => Instruction::ChannelTemperature { channel_select: channel },
                         0x15 => return Err("reserved CHANNEL_TEMPERATURE channel selection; JESD238B.01 Tables 107/108".into()),
                         // Table 108 note 1: unsupported standard encodings
@@ -339,15 +525,37 @@ impl PortState {
                         next.instruction,
                         Instruction::Mbist {
                             channel_select: 0 | 0x1f
+                        } | Instruction::ChannelId {
+                            channel_select: 0 | 0x1f
                         }
                     ) {
                         destructive = true;
-                        next.mbist = MbistState::VendorSpecific;
+                        if matches!(next.instruction, Instruction::Mbist { .. }) {
+                            next.mbist = MbistState::VendorSpecific;
+                        }
                         next.reset_required = Some(DestructiveAccess {
                             operation: id.into(),
                             at,
+                            instruction: if matches!(next.instruction, Instruction::Mbist { .. }) {
+                                "MBIST"
+                            } else {
+                                "CHANNEL_ID"
+                            }
+                            .into(),
                         });
                     }
+                } else if update
+                    && matches!(
+                        next.instruction,
+                        Instruction::ChannelId {
+                            channel_select: 0 | 0x1f
+                        }
+                    )
+                {
+                    next.channel_id_enable = next
+                        .channel_id_shift
+                        .known()
+                        .ok_or("CHANNEL_ID enable bit unknown; Table 118")?;
                 } else if update && next.instruction == Instruction::HbmReset {
                     next.hbm_reset = next.reset_shift.known().ok_or(
                         "HBM_RESET update is indeterminate: WDR bit unknown; JESD238B.01 Table 111",
@@ -366,6 +574,34 @@ impl PortState {
                 }
             }
         }
+        let requested_high = next.channel_id_enable
+            && matches!(
+                next.instruction,
+                Instruction::ChannelId {
+                    channel_select: 0 | 0x1f
+                }
+            );
+        // Section 13.3.4 makes WRST_n asynchronous: wrapper_reset already
+        // returned the pins to functional mode and cleared pending requests.
+        if !matches!(event, PortEvent::Reset)
+            && requested_high != self.channel_id_output.requested_high
+        {
+            let config = next
+                .channel_id_config
+                .as_ref()
+                .ok_or("missing CHANNEL_ID output timings")?;
+            let delay = if requested_high {
+                config.drive_high_max.value
+            } else {
+                config.return_default_max.value
+            };
+            // Deterministic realization at the declared maximum, not a universal device delay.
+            next.channel_id_output = ChannelIdOutput {
+                requested_high,
+                drive_high: self.channel_id_output.drive_high,
+                deadline: Some(at.checked_add(crate::types::SimDuration(delay))?),
+            };
+        }
         let functional_reset = (self.hbm_reset != next.hbm_reset).then_some(next.hbm_reset);
         *self = next;
         Ok(PortReport {
@@ -374,9 +610,10 @@ impl PortState {
             destructive,
             functional_reset,
             source:
-                "JESD238B.01 sections 13.2.3,13.3.4,13.4,13.5.3,13.5.4,13.5.12,13.5.17; Tables 108,111,112,113,121,126,133; Figure 100; Sensors events are explicit host observations"
+                "JESD238B.01 sections 13.2.3,13.3.4,13.4,13.5.3,13.5.4,13.5.9,13.5.11,13.5.12,13.5.13,13.5.17,13.5.19; Tables 108,111,112,113,118,120,121,122,126,129,133,134; Figure 100; Sensors events are explicit host observations"
                     .into(),
             ac_timing_checked: false,
+            initialization_timing_checked: false,
         })
     }
 }

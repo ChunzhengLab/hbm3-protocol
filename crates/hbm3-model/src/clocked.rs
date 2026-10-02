@@ -70,6 +70,9 @@ impl ClockedSampler {
     pub fn next_completion(&self) -> Option<SimTime> {
         self.sampler.next_completion()
     }
+    pub(crate) fn inspect(&self, pin: &str) -> Result<&crate::pins::ResolvedPin> {
+        self.sampler.bus().inspect(pin)
+    }
     pub fn advance(&mut self, at: SimTime, drives: &[PinDrive]) -> Result<ClockBatch> {
         let mut staged = self.clone();
         let output = staged.apply(at, drives)?;

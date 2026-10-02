@@ -19,7 +19,8 @@ pub fn run(
     let first: Value = serde_json::from_str(input_text.lines().next().ok_or("empty replay input")?)
         .map_err(|e| format!("invalid replay input header: {e}"))?;
     let pins = first.get("schema").is_some();
-    if pins && first["schema"] != "hbm3-pin-input-0.1" {
+    let wsp = first["schema"] == "hbm3-wsp-input-0.1";
+    if pins && !wsp && first["schema"] != "hbm3-pin-input-0.1" {
         return Err("unsupported replay input schema".into());
     }
     let mut reference = expected
@@ -38,8 +39,10 @@ pub fn run(
         reference.read_line(&mut line).map_err(|e| e.to_string())?;
         let header: Value = serde_json::from_str(&line)
             .map_err(|e| format!("invalid reference trace header: {e}"))?;
-        let schema = if pins {
-            "hbm3-pin-trace-0.5"
+        let schema = if wsp {
+            "hbm3-wsp-trace-0.1"
+        } else if pins {
+            "hbm3-pin-trace-0.18"
         } else {
             "hbm3-command-0.4"
         };
@@ -73,7 +76,13 @@ pub fn run(
     // stderr is inherited to avoid a full pipe deadlocking a long failed run.
     let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
     command
-        .arg(if pins { "run-pins" } else { "run" })
+        .arg(if wsp {
+            "run-wsp"
+        } else if pins {
+            "run-pins"
+        } else {
+            "run"
+        })
         .arg(input)
         .arg("--profile")
         .arg(profile);

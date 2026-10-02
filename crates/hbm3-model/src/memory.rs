@@ -12,7 +12,35 @@ pub struct BurstAddress {
     pub column: u8,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metadata {
+    pub value: u8,
+    pub known_mask: u8,
+}
+impl Metadata {
+    pub fn validate(self) -> Result<()> {
+        if self.value > 3 || self.known_mask > 3 {
+            return Err("metadata requires exactly two bits per UI".into());
+        }
+        Ok(())
+    }
+    pub fn logic(self) -> [crate::pins::Logic; 2] {
+        std::array::from_fn(|i| {
+            if self.known_mask & (1 << i) == 0 {
+                crate::pins::Logic::X
+            } else if self.value & (1 << i) != 0 {
+                crate::pins::Logic::One
+            } else {
+                crate::pins::Logic::Zero
+            }
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Beat {
+    /// User metadata on ECC pins, not on-die check bits (§6.9.2).
+    /// None represents an observation with the MD interface disabled.
+    #[serde(default)]
+    pub metadata: Option<Metadata>,
     pub value: u32,
     pub known_mask: u32,
 }
@@ -60,12 +88,14 @@ impl SparseMemory {
             .unwrap_or_default()
     }
     pub fn write_beat(&mut self, addr: BurstAddress, index: u8, beat: Beat) -> Result<()> {
-        self.write_with_evidence(
-            addr,
-            index,
-            beat,
-            DataEvidence::input(!beat.known_mask, None, vec![]),
-        )
+        let mut evidence = DataEvidence::input(!beat.known_mask, None, vec![]);
+        if let Some(md) = beat.metadata {
+            evidence.set_metadata_unknown(
+                u32::from(!md.known_mask & 3),
+                crate::data_trust::UnknownCause::InputUnknown { obligation: None },
+            );
+        }
+        self.write_with_evidence(addr, index, beat, evidence)
     }
     pub fn read_evidence(&self, addr: BurstAddress) -> [DataEvidence; 8] {
         std::array::from_fn(|i| {
@@ -91,6 +121,18 @@ impl SparseMemory {
         if index >= 8 {
             return Err("BL8 beat index outside 0..8".into());
         }
+        if let Some(md) = beat.metadata {
+            md.validate()?;
+        }
+        let metadata_unknown = evidence
+            .metadata_unknown
+            .iter()
+            .fold(0, |mask, cause| mask | cause.mask);
+        if !evidence.metadata_unknown.is_empty()
+            && metadata_unknown != u32::from(beat.metadata.map_or(3, |m| !m.known_mask & 3))
+        {
+            return Err("metadata evidence disagrees with known mask".into());
+        }
         let unknown_mask = evidence
             .unknown
             .iter()
@@ -110,13 +152,42 @@ impl SparseMemory {
             beat: Beat {
                 value: beat.value & beat.known_mask,
                 known_mask: beat.known_mask,
+                metadata: beat.metadata.map(|m| Metadata {
+                    value: m.value & m.known_mask,
+                    known_mask: m.known_mask,
+                }),
             },
             evidence,
         };
         Ok(())
     }
+    pub(crate) fn contains(&self, addr: BurstAddress) -> bool {
+        self.bursts.contains_key(&addr)
+    }
     pub fn allocated_bursts(&self) -> usize {
         self.bursts.len()
+    }
+    pub(crate) fn invalidate_for_ieee1500(
+        &mut self,
+        instruction: &str,
+        operation: &str,
+        at: crate::types::SimTime,
+    ) {
+        self.bursts.clear();
+        self.default_evidence = Some(DataEvidence::ieee1500(instruction, operation, at));
+    }
+    pub(crate) fn invalidate_for_ecc_test(&mut self, operation: &str, at: crate::types::SimTime) {
+        self.bursts.clear();
+        self.default_evidence = Some(DataEvidence {
+            unknown: vec![crate::data_trust::UnknownBits {
+                mask: u32::MAX,
+                cause: crate::data_trust::UnknownCause::EccEngineTest {
+                    operation: operation.into(),
+                    at,
+                },
+            }],
+            ..Default::default()
+        });
     }
     pub(crate) fn invalidate_for_mbist(&mut self, operation: &str, at: crate::types::SimTime) {
         self.bursts.clear();

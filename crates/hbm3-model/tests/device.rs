@@ -22,6 +22,9 @@ fn bank(pc: u8, b: u8) -> BankKey {
 }
 fn command(s: &mut Simulator, t: u64, id: &str, c: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(t),
         commands: vec![CommandInput {
             id: id.into(),
@@ -34,6 +37,9 @@ fn command(s: &mut Simulator, t: u64, id: &str, c: Command) {
 fn writes(s: &mut Simulator, t: u64, id: &str) {
     for i in 0..8 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(t + u64::from(i) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -42,6 +48,7 @@ fn writes(s: &mut Simulator, t: u64, id: &str) {
                 beat: Beat {
                     value: u32::from(i) + 100,
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })
@@ -256,6 +263,9 @@ fn repeated_precharge_replaces_completion() {
 fn bus_conflict_rejects_whole_input_batch() {
     let mut s = sim();
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(0),
         commands: vec![
             CommandInput {
@@ -297,6 +307,9 @@ fn simultaneous_row_column_conflict_is_atomic() {
         },
     );
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(30 * CK),
         commands: vec![
             CommandInput {
@@ -577,6 +590,9 @@ fn precharge_all_and_same_pc_column_batch_is_atomic() {
         },
     );
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(30 * CK),
         commands: vec![
             CommandInput {

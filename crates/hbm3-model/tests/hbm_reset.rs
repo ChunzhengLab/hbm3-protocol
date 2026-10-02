@@ -48,6 +48,9 @@ fn update() -> PortEvent {
 }
 fn issue(s: &mut Simulator, at: u64, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: format!("event-{at}"),
@@ -333,6 +336,9 @@ fn mbist_then_hbm_reset_initialization_and_write_read_survive_snapshot() {
     );
     for index in 0..8 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(write + 4 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -341,6 +347,7 @@ fn mbist_then_hbm_reset_initialization_and_write_read_survive_snapshot() {
                 beat: Beat {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })
@@ -410,6 +417,9 @@ fn hbm_reset_cancels_only_pending_write_obligations_and_preserves_confirmed_hist
         },
     );
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(104 * CK),
         commands: vec![],
         writes: vec![WriteInput {
@@ -418,6 +428,7 @@ fn hbm_reset_cancels_only_pending_write_obligations_and_preserves_confirmed_hist
             beat: Beat {
                 value: 123,
                 known_mask: u32::MAX,
+                ..Default::default()
             },
         }],
     })

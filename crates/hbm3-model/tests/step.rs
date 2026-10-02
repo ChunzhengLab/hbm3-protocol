@@ -60,6 +60,9 @@ fn step_and_read_only_inspection_preserve_continuous_execution() {
     assert!(
         stepped
             .enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(60_000_000),
                 commands: vec![],
                 writes: vec![]
@@ -162,6 +165,11 @@ fn snapshots_preserve_partial_write_and_reject_corruption_or_wrong_build() {
     let mut restored = Simulator::from_snapshot_bytes(&bytes, "test-build").unwrap();
     assert_eq!(restored.inspect(), model.inspect());
     assert!(Simulator::from_snapshot_bytes(&bytes, "other-build").is_err());
+    for magic in [b"HBM3-SNAPSHOT-01\0", b"HBM3-SNAPSHOT-02\0"] {
+        let mut previous_layout = bytes.clone();
+        previous_layout[..magic.len()].copy_from_slice(magic);
+        assert!(Simulator::from_snapshot_bytes(&previous_layout, "test-build").is_err());
+    }
     for cut in [0, 12, bytes.len() - 1] {
         assert!(Simulator::from_snapshot_bytes(&bytes[..cut], "test-build").is_err());
     }

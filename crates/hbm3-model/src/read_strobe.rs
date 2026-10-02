@@ -22,6 +22,9 @@ pub enum ReadOutput {
     PreconditionEven,
     Data(u8),
     Release,
+    ParityPrecondition,
+    Parity(u8),
+    ParityRelease,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadOutputEvent {
@@ -38,6 +41,7 @@ pub struct ReadStrobeBatch {
 struct Span {
     odd: SimTime,
     release: SimTime,
+    parity: Option<(SimTime, SimTime)>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Planned {
@@ -49,6 +53,8 @@ pub struct ReadStrobeReceiver {
     bus: PinBus,
     receiver: DifferentialReceiver,
     config: ReadStrobeConfig,
+    parity_latency: Option<u8>,
+    parity_data: BTreeSet<SimTime>,
     first: SimTime,
     expected: BTreeMap<SimTime, Edge>,
     triggers: BTreeMap<SimTime, Vec<Planned>>,
@@ -62,19 +68,33 @@ pub struct ReadStrobeReceiver {
 }
 impl ReadStrobeReceiver {
     pub fn new(command_at: SimTime, config: ReadStrobeConfig) -> Result<Self> {
-        Self::build(None, command_at, config)
+        Self::build(None, command_at, config, None)
     }
     pub fn named(transfer: String, command_at: SimTime, config: ReadStrobeConfig) -> Result<Self> {
+        Self::named_with_parity(transfer, command_at, config, None)
+    }
+    /// §6.4.2/Figures 64–65: DPAR has its own shifted burst; shared
+    /// WDQS/RDQS edges are emitted once across the continuous train.
+    pub fn named_with_parity(
+        transfer: String,
+        command_at: SimTime,
+        config: ReadStrobeConfig,
+        parity_latency: Option<u8>,
+    ) -> Result<Self> {
         if transfer.trim().is_empty() {
             return Err("READ transfer ID is empty".into());
         }
-        Self::build(Some(transfer), command_at, config)
+        Self::build(Some(transfer), command_at, config, parity_latency)
     }
     fn build(
         transfer: Option<String>,
         command_at: SimTime,
         config: ReadStrobeConfig,
+        parity_latency: Option<u8>,
     ) -> Result<Self> {
+        if parity_latency.is_some_and(|pl| pl > 4) {
+            return Err("reserved READ parity latency".into());
+        }
         if config.ck.0 == 0
             || !config.ck.0.is_multiple_of(4)
             || !(4..=90).contains(&config.rl)
@@ -102,18 +122,29 @@ impl ReadStrobeReceiver {
         }
         let ui = config.ck.0 / 4;
         first
-            .checked_add(ui.checked_mul(20).ok_or("READ duration overflow")?)
+            .checked_add(
+                ui.checked_mul(20 + u64::from(parity_latency.unwrap_or(0)) * 4)
+                    .ok_or("READ duration overflow")?,
+            )
             .and_then(|v| v.checked_add(config.output_delay.0))
             .and_then(|v| v.checked_add(config.data_skew.0))
             .and_then(|v| v.checked_add(config.release_delay.0))
             .ok_or("READ output time overflow")?;
         let odd = SimTime(first + 4 * ui + config.output_delay.0);
         let release = SimTime(first + 16 * ui + config.output_delay.0 + config.release_delay.0);
+        let parity_shift = u64::from(parity_latency.unwrap_or(0)) * 4;
+        let parity = parity_latency.map(|_| {
+            (
+                SimTime(first + (6 + parity_shift) * ui + config.output_delay.0),
+                SimTime(release.0 + parity_shift * ui),
+            )
+        });
+        let mut parity_data = BTreeSet::new();
         let mut expected = BTreeMap::new();
         let mut triggers = BTreeMap::<SimTime, Vec<Planned>>::new();
         let mut data = BTreeSet::new();
-        for i in 0..20u8 {
-            let at = SimTime(first + u64::from(i) * ui);
+        for i in 0..20 + parity_shift {
+            let at = SimTime(first + i * ui);
             let edge = if i.is_multiple_of(2) {
                 Edge::Rising
             } else {
@@ -140,10 +171,23 @@ impl ReadStrobeReceiver {
                 8..=15 => {
                     let time = SimTime(output_at.0 + config.data_skew.0);
                     data.insert(time);
-                    push(time, ReadOutput::Data(i - 8));
+                    push(time, ReadOutput::Data((i - 8) as u8));
                 }
                 16 => push(release, ReadOutput::Release),
                 _ => {}
+            }
+            if let Some((precondition, parity_release)) = parity {
+                if i == 6 + parity_shift {
+                    push(precondition, ReadOutput::ParityPrecondition);
+                }
+                if (8 + parity_shift..16 + parity_shift).contains(&i) {
+                    let time = SimTime(output_at.0 + config.data_skew.0);
+                    parity_data.insert(time);
+                    push(time, ReadOutput::Parity((i - 8 - parity_shift) as u8));
+                }
+                if i == 16 + parity_shift {
+                    push(parity_release, ReadOutput::ParityRelease);
+                }
             }
         }
         Ok(Self {
@@ -153,12 +197,18 @@ impl ReadStrobeReceiver {
             ])?,
             receiver: DifferentialReceiver::default(),
             config,
+            parity_latency,
+            parity_data,
             first: SimTime(first),
             expected,
             triggers,
             outputs: BTreeMap::new(),
             data,
-            spans: vec![Span { odd, release }],
+            spans: vec![Span {
+                odd,
+                release,
+                parity,
+            }],
             ids: transfer.into_iter().collect(),
             frontier: None,
             completed: false,
@@ -169,7 +219,12 @@ impl ReadStrobeReceiver {
         if self.stopped || self.completed || self.ids.contains(&transfer) {
             return Err("closed READ train or duplicate transfer".into());
         }
-        let candidate = Self::named(transfer.clone(), command_at, self.config.clone())?;
+        let candidate = Self::named_with_parity(
+            transfer.clone(),
+            command_at,
+            self.config.clone(),
+            self.parity_latency,
+        )?;
         if self.frontier.is_some_and(|t| candidate.first <= t)
             || !candidate
                 .first
@@ -189,9 +244,17 @@ impl ReadStrobeReceiver {
         {
             return Err("READ strobe polarity conflict".into());
         }
+        if candidate
+            .parity_data
+            .iter()
+            .any(|t| self.parity_data.contains(t))
+        {
+            return Err("overlapping READ parity windows".into());
+        }
         let index = self.spans.len();
         self.expected.extend(candidate.expected);
         self.data.extend(candidate.data);
+        self.parity_data.extend(candidate.parity_data);
         self.spans.extend(candidate.spans);
         self.ids.insert(transfer);
         for (at, plans) in candidate.triggers {
@@ -242,6 +305,9 @@ impl ReadStrobeReceiver {
                             ReadOutput::PreconditionEven => 2,
                             ReadOutput::Data(_) => 3,
                             ReadOutput::Release => 4,
+                            ReadOutput::ParityPrecondition => 5,
+                            ReadOutput::Parity(_) => 6,
+                            ReadOutput::ParityRelease => 7,
                         };
                         self.outputs
                             .entry((plan.event.at, priority))
@@ -271,6 +337,18 @@ impl ReadStrobeReceiver {
                         .iter()
                         .enumerate()
                         .any(|(i, s)| i != plan.burst && s.odd <= t && t < s.release),
+                    ReadOutput::ParityPrecondition => {
+                        self.spans.iter().enumerate().any(|(i, s)| {
+                            i != plan.burst
+                                && s.parity.is_some_and(|(begin, end)| {
+                                    begin < span.parity.unwrap().0 && begin <= t && t < end
+                                })
+                        })
+                    }
+                    ReadOutput::ParityRelease => self.spans.iter().enumerate().any(|(i, s)| {
+                        i != plan.burst
+                            && s.parity.is_some_and(|(begin, end)| begin <= t && t < end)
+                    }),
                     _ => false,
                 };
                 if !suppressed {

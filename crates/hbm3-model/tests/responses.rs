@@ -26,6 +26,9 @@ fn config(policy: ViolationPolicy) -> Config {
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: id.into(),
@@ -60,6 +63,9 @@ fn setup(policy: ViolationPolicy, unknown: Option<u8>, missing: Option<u8>) -> S
             continue;
         }
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(104 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -72,6 +78,7 @@ fn setup(policy: ViolationPolicy, unknown: Option<u8>, missing: Option<u8>) -> S
                     } else {
                         u32::MAX
                     },
+                    ..Default::default()
                 },
             }],
         })
@@ -150,7 +157,8 @@ fn report_executes_data_and_preserves_future_ap_independently_of_host_policy() {
                 s.read_memory(plan.address)[3],
                 Beat {
                     value: 0x1237 & !0x84,
-                    known_mask: !0x84
+                    known_mask: !0x84,
+                    ..Default::default()
                 }
             );
             assert_eq!(
@@ -282,12 +290,16 @@ fn report_pause_retains_other_pc_evidence_and_same_time_deadline() {
                     beat: Beat {
                         value: 0x1000 + u32::from(pc) * 0x100 + u32::from(index),
                         known_mask: if pc == 0 && index == 4 { !1 } else { u32::MAX },
+                        ..Default::default()
                     },
                 });
         }
     }
     for (at, writes) in inputs {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(at),
             commands: vec![],
             writes,
@@ -312,7 +324,8 @@ fn report_pause_retains_other_pc_evidence_and_same_time_deadline() {
         other.obligations[0].supplied,
         Some(Beat {
             value: 0x1100,
-            known_mask: u32::MAX
+            known_mask: u32::MAX,
+            ..Default::default()
         })
     );
     let mut restored = Simulator::from_snapshot_bytes(

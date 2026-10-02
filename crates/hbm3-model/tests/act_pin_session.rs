@@ -76,6 +76,9 @@ fn pin_and_command_paths_share_state_and_actual_activation_time() {
     let mut commands = Simulator::new(config().validate().unwrap());
     commands
         .enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(CK),
             commands: vec![CommandInput {
                 id: "pin-act-0".into(),

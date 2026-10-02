@@ -41,6 +41,9 @@ fn config() -> Config {
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: id.into(),
@@ -57,6 +60,7 @@ fn payload(id: &str, index: u8) -> WriteInput {
         beat: Beat {
             value: 100 + u32::from(index),
             known_mask: u32::MAX,
+            ..Default::default()
         },
     }
 }
@@ -66,6 +70,9 @@ fn data(s: &mut Simulator, id: &str, start: u64, omit: Option<u8>) {
             continue;
         }
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(start + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![payload(id, index)],
@@ -267,6 +274,7 @@ fn duplicate_slot_does_not_erase_independent_data_or_fail_again_at_its_audit() {
             beat: Beat {
                 value: 999,
                 known_mask: u32::MAX,
+                ..Default::default()
             },
             ..payload("write0", 4)
         });
@@ -275,6 +283,9 @@ fn duplicate_slot_does_not_erase_independent_data_or_fail_again_at_its_audit() {
                 writes.reverse();
             }
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(at),
                 writes,
                 commands: if at == 105 * CK {
@@ -337,6 +348,9 @@ fn early_invalid_evidence_cannot_be_repaired_by_late_payload_or_waiting() {
     );
     data(&mut s, "write", 104 * CK, None);
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(103 * CK + CK / 2),
         commands: vec![],
         writes: vec![payload("write", 4)],
@@ -382,6 +396,9 @@ fn accepted_future_close_fails_through_prior_write_but_unrelated_beats_continue(
     );
     for index in 0..7 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(104 * CK + u64::from(index) * CK / 4),
             commands: if index == 0 {
                 vec![CommandInput {
@@ -519,6 +536,9 @@ fn read_with_ap_carries_value_causes_at_the_bound_row_after_precharge() {
             input.beat.known_mask = !0x84;
         }
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(104 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![input],
@@ -575,6 +595,9 @@ fn unbound_fault_stops_digital_continue_without_inventing_a_local_target() {
     c.violation_policy = ViolationPolicy::RejectAndContinue;
     let mut s = active(c);
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(100 * CK),
         commands: vec![],
         writes: vec![payload("nonexistent", 0)],
@@ -620,6 +643,9 @@ fn fatal_fault_is_sticky_when_a_batch_also_contains_nonfatal_terminal_evidence()
     );
     for index in 0..4 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(103 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![payload("write1", index)],
@@ -627,6 +653,9 @@ fn fatal_fault_is_sticky_when_a_batch_also_contains_nonfatal_terminal_evidence()
         .unwrap();
     }
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(104 * CK),
         commands: vec![],
         writes: vec![

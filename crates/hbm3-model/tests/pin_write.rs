@@ -47,6 +47,9 @@ fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
                 batches
                     .entry(at)
                     .or_insert(InputBatch {
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                        parities: vec![],
                         at: SimTime(at),
                         commands: vec![],
                         writes: vec![],
@@ -59,6 +62,9 @@ fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
                 batches
                     .entry(at)
                     .or_insert(InputBatch {
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                        parities: vec![],
                         at: SimTime(at),
                         commands: vec![],
                         writes: vec![],
@@ -70,6 +76,7 @@ fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
                         beat: Beat {
                             value: 100 + u32::from(lane) * 100 + u32::from(index),
                             known_mask: u32::MAX,
+                            ..Default::default()
                         },
                     });
             }
@@ -82,6 +89,11 @@ fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
             plans.sort_by_key(|p| p.address);
             for plan in &mut plans {
                 plan.id.clear();
+                for fact in plan.facts.values_mut() {
+                    fact.dependencies.retain(|d| {
+                        !matches!(d, hbm3_model::contracts::Dependency::PhysicalEdges { .. })
+                    });
+                }
             }
             plans
         };

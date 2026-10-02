@@ -1,0 +1,15 @@
+{"at": 0, "commands": [{"id": "a0", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 7}}}], "writes": []}
+{"at": 13000000, "commands": [{"id": "w", "command": {"Write": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "column": 3}}}], "writes": []}
+{"at": 17000000, "commands": [], "writes": [{"transfer": "w", "index": 0, "beat": {"value": 305419776, "known_mask": 4294967295}}]}
+{"at": 17250000, "commands": [], "writes": [{"transfer": "w", "index": 1, "beat": {"value": 305419777, "known_mask": 4294967295}}]}
+{"at": 17500000, "commands": [], "writes": [{"transfer": "w", "index": 2, "beat": {"value": 305419778, "known_mask": 4294967295}}]}
+{"at": 17750000, "commands": [], "writes": [{"transfer": "w", "index": 3, "beat": {"value": 305419779, "known_mask": 4294967295}}]}
+{"at": 18000000, "commands": [], "writes": [{"transfer": "w", "index": 4, "beat": {"value": 305419780, "known_mask": 4294967295}}]}
+{"at": 18250000, "commands": [], "writes": [{"transfer": "w", "index": 5, "beat": {"value": 305419781, "known_mask": 4294967295}}]}
+{"at": 18500000, "commands": [], "writes": [{"transfer": "w", "index": 6, "beat": {"value": 305419782, "known_mask": 4294967295}}]}
+{"at": 18750000, "commands": [], "writes": [{"transfer": "w", "index": 7, "beat": {"value": 305419783, "known_mask": 4294967295}}]}
+{"at": 30000000, "commands": [{"id": "p0", "command": {"Precharge": {"bank": {"pc": 0, "sid": 0, "bank": 0}}}}], "writes": []}
+{"at": 40000000, "commands": [{"id": "rfm", "command": {"RefreshManagementBank": {"bank": {"pc": 0, "sid": 0, "bank": 0}}}}], "writes": []}
+{"at": 49000000, "commands": [{"id": "a1", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 7}}}], "writes": []}
+{"at": 62000000, "commands": [{"id": "r", "command": {"Read": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "column": 3}}}], "writes": []}
+{"at": 80000000, "commands": [{"id": "p1", "command": {"Precharge": {"bank": {"pc": 0, "sid": 0, "bank": 0}}}}], "writes": []}

@@ -34,6 +34,190 @@ impl Simulator {
         out.blockers.last_mut().unwrap().evidence = Evidence::Initialization(readiness);
     }
 
+    // Shared mode semantics; the caller supplies CA or wrapper timing/admission.
+    pub(in crate::device) fn assess_mode_write(
+        &self,
+        address: u8,
+        value: u8,
+        issued: &Issued,
+        out: &mut CommandDecision,
+        proposed: &mut PreparedCommand,
+    ) -> Result<()> {
+        out.coverage.evaluated_domains.push(Domain::ModeRegisters);
+        let (mut registers, violation) = proposed
+            .registers
+            .as_ref()
+            .unwrap_or(&self.registers)
+            .prepare_write(address, value, &self.config)?;
+        if let Some(v) = violation {
+            use crate::registers::RegisterFailure as K;
+            let unsupported = matches!(v.kind, K::UnsupportedMode | K::UnimplementedRegister);
+            out.coverage.unsupported_command |= unsupported;
+            gate(
+                out,
+                if unsupported {
+                    S::Unsupported
+                } else {
+                    S::NeedsAction
+                },
+                "mode register encoding/range",
+                "JESD238B.01 Tables 10-27; configured AC minimum",
+                None,
+                &v.detail,
+                vec![],
+            );
+            out.blockers.last_mut().unwrap().evidence = Evidence::ModeRegister(v);
+        } else {
+            if address == 8 && self.registers.read(8)?.map(|v| v & 0x30) != Some(value & 0x30) {
+                for (bank, count) in self.raa.nonzero_banks() {
+                    gate(
+                        out,
+                        S::NeedsAction,
+                        "ARFM level change requires zero RAA",
+                        "JESD238B.01 section 6.3.2.8; Table 36",
+                        None,
+                        "reduce every bank's RAA count to zero before changing ARFM level",
+                        vec![],
+                    );
+                    let blocker = out.blockers.last_mut().unwrap();
+                    blocker.scope = Scope::Bank(bank);
+                    blocker.evidence = Evidence::RefreshManagementLevelChange(
+                        crate::rfm::RaaLevelChangeViolation {
+                            bank,
+                            count,
+                            previous_level: self.rfm_level(),
+                            requested_level: value >> 4 & 3,
+                        },
+                    );
+                }
+            }
+            if address == 9 && self.config.raw().ecs.is_some() {
+                if self.ecs.modes_locked
+                    && value & 0x70 != issued.mr9.unwrap_or(0) & 0x70
+                    && value & 0x80 == 0
+                {
+                    gate(
+                        out,
+                        S::NeedsAction,
+                        "ECS mode change requires reset",
+                        "JESD238B.01 section 6.9.4; Table 55",
+                        None,
+                        "ECS mode changes after the first operation require ECS reset",
+                        vec![],
+                    );
+                }
+                if value & 0x20 != 0 && self.config.raw().self_refresh.is_none() {
+                    gate(
+                        out,
+                        S::Unsupported,
+                        "ECSSRF requires self refresh support",
+                        "JESD238B.01 Table 55",
+                        None,
+                        "enable self refresh support",
+                        vec![],
+                    );
+                    out.coverage.unsupported_command = true;
+                }
+                proposed.ecs_reset = value & 0x80 != 0;
+            }
+            if address == 9 && value & 4 != 0 && !crate::ecc_test::enabled(issued.mr9) {
+                if value & 2 == 0 {
+                    gate(
+                        out,
+                        S::NeedsAction,
+                        "ECC test requires SEVR",
+                        "JESD238B.01 section 6.9.6; Figure 77 note 11",
+                        None,
+                        "enable SEVR when entering ECCTM",
+                        vec![],
+                    );
+                }
+                proposed.ecc_test_entry = Some(issued.id.clone());
+                if self.self_refresh_entered.is_some() || self.power_down_entered.is_some() {
+                    gate(
+                        out,
+                        S::NeedsAction,
+                        "ECC test requires mission mode",
+                        "JESD238B.01 section 6.9.6; Figure 77",
+                        None,
+                        "exit low power before entering ECCTM",
+                        vec![],
+                    );
+                } else if let Some(mut ledger) = self.refresh_accounting.clone() {
+                    ledger.freeze_for_ecc_test(issued.start)?;
+                    proposed.refresh_accounting = Some(ledger);
+                    proposed.discard_refresh_audits = true;
+                }
+            }
+            if address == 9
+                && value & 4 == 0
+                && crate::ecc_test::enabled(issued.mr9)
+                && let Some(mut ledger) = self.refresh_accounting.clone()
+            {
+                ledger.resume(issued.start)?;
+                if let Some(next) = ledger.next_deadline() {
+                    proposed.events.push((next, 4, Event::RefreshAudit));
+                }
+                proposed.refresh_accounting = Some(ledger);
+            }
+            registers.bind_programming(address, &issued.id, issued.start, self.now);
+            proposed.registers = Some(registers);
+            let mut lifecycle = proposed
+                .lifecycle
+                .clone()
+                .unwrap_or_else(|| self.lifecycle.clone());
+            lifecycle.record_mrs(address, issued.start);
+            proposed.lifecycle = Some(lifecycle);
+        }
+        Ok(())
+    }
+
+    pub(in crate::device) fn assess_mode_composition(
+        &self,
+        registers: &crate::registers::ModeRegisters,
+        out: &mut CommandDecision,
+    ) -> Result<()> {
+        if registers.read(8)?.is_some_and(|v| v & 10 == 10) {
+            gate(
+                out,
+                S::Unsupported,
+                "DCM/alignment simultaneous DERR selection",
+                "SPEC digital training scope; JESD238B.01 sections 6.1.1/6.11.2",
+                None,
+                "simultaneous DCM and phase-detector output selection is not modeled",
+                vec![],
+            );
+            out.coverage.unsupported_command = true;
+        }
+        if registers.read(8)?.is_some_and(|v| v & 2 != 0)
+            && crate::ecc_test::enabled(registers.read(9)?)
+        {
+            gate(
+                out,
+                S::NeedsAction,
+                "DCM/ECC test incompatible command sets",
+                "JESD238B.01 sections 6.9.6/6.11.2",
+                None,
+                "exit ECC test before enabling DCM",
+                vec![],
+            );
+        }
+        if registers.read(8)?.is_some_and(|v| v & 8 != 0)
+            && crate::ecc_test::enabled(registers.read(9)?)
+        {
+            gate(
+                out,
+                S::NeedsAction,
+                "incompatible training modes",
+                "JESD238B.01 sections 6.1.1/6.9.6",
+                None,
+                "WDQS alignment and ECC engine test have incompatible command sets",
+                vec![],
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn assess_control(
         &self,
         issued: &Issued,
@@ -41,37 +225,57 @@ impl Simulator {
         proposed: &mut PreparedCommand,
     ) -> Result<()> {
         match issued.command {
-            Command::ModeRegisterSet { address, value } => {
-                out.coverage.evaluated_domains.push(Domain::ModeRegisters);
-                let (registers, violation) =
-                    self.registers.prepare_write(address, value, &self.config)?;
-                if let Some(v) = violation {
-                    use crate::registers::RegisterFailure as K;
-                    let unsupported =
-                        matches!(v.kind, K::UnsupportedMode | K::UnimplementedRegister);
-                    out.coverage.unsupported_command |= unsupported;
-                    gate(
-                        out,
-                        if unsupported {
-                            S::Unsupported
-                        } else {
-                            S::NeedsAction
-                        },
-                        "mode register encoding/range",
-                        "JESD238B.01 Tables 10-17; configured AC minimum",
-                        None,
-                        &v.detail,
-                        vec![],
-                    );
-                    out.blockers.last_mut().unwrap().evidence = Evidence::ModeRegister(v);
-                } else {
-                    proposed.registers = Some(registers);
-                    let mut lifecycle = self.lifecycle.clone();
-                    lifecycle.record_mrs(address, issued.start);
-                    proposed.lifecycle = Some(lifecycle);
+            Command::Activate { bank, .. } => {
+                if let Some(parameters) = self.rfm_parameters() {
+                    out.coverage
+                        .evaluated_domains
+                        .push(Domain::RefreshManagement);
+                    if self.registers.read(8)?.is_none() {
+                        gate(
+                            out,
+                            S::NeedsAction,
+                            "RFM mode initialization",
+                            "JESD238B.01 sections 5,6.3.2.7; Table 20",
+                            None,
+                            "initialize MR8 default RFM level before ACT",
+                            vec![],
+                        );
+                    }
+                    if let Some(v) = self.raa.assess_activate(bank, parameters) {
+                        gate(
+                            out,
+                            S::NeedsAction,
+                            "RAAMMT",
+                            "JESD238B.01 section 6.3.2.7; Table 120",
+                            None,
+                            "RAA maximum reached; REF or RFM must reduce this bank's count",
+                            vec![],
+                        );
+                        let b = out.blockers.last_mut().unwrap();
+                        b.scope = Scope::Bank(bank);
+                        b.rule = self.rfm_rule();
+                        b.evidence = Evidence::RefreshManagement(v);
+                    } else {
+                        let mut raa = self.raa.clone();
+                        raa.increment(bank);
+                        proposed.raa = Some(raa);
+                    }
                 }
             }
-            Command::RefreshAll { .. } | Command::RefreshBank { .. } => {
+            Command::ModeRegisterSet { address, value } => {
+                self.assess_mode_write(address, value, issued, out, proposed)?;
+                if let Some(registers) = &proposed.registers {
+                    self.assess_mode_composition(registers, out)?;
+                }
+            }
+            Command::RefreshAll { .. }
+            | Command::RefreshBank { .. }
+            | Command::RefreshManagementAll { .. }
+            | Command::RefreshManagementBank { .. } => {
+                let management = matches!(
+                    issued.command,
+                    Command::RefreshManagementAll { .. } | Command::RefreshManagementBank { .. }
+                );
                 out.coverage
                     .evaluated_domains
                     .extend([Domain::RefreshRounds, Domain::RefreshAccounting]);
@@ -81,7 +285,10 @@ impl Simulator {
                     .refresh
                     .as_ref()
                     .ok_or("refresh not enabled")?;
-                let recovery = if matches!(issued.command, Command::RefreshAll { .. }) {
+                let recovery = if matches!(
+                    issued.command,
+                    Command::RefreshAll { .. } | Command::RefreshManagementAll { .. }
+                ) {
                     config.rfc_ab.value
                 } else {
                     config.rfc_pb.value
@@ -113,9 +320,49 @@ impl Simulator {
                     let mut rounds = self.refresh_rounds.clone();
                     rounds.synchronize_pc(pc);
                     proposed.refresh_rounds = Some(rounds);
+                } else if let Command::RefreshManagementBank { bank } = issued.command
+                    && let Some(v) = self.refresh_rounds.assess_barrier(bank, issued.start)
+                {
+                    gate(
+                        out,
+                        S::BlockedUntil,
+                        "REFpb round barrier before RFMpb",
+                        "JESD238B.01 section 6.3.2.7; Table 35 note 4",
+                        Some(v.barrier),
+                        v.message(),
+                        vec![],
+                    );
+                    let b = out.blockers.last_mut().unwrap();
+                    b.scope = Scope::Bank(bank);
+                    b.evidence = Evidence::RefreshRound(v);
                 }
                 let targets = self.affected_banks(&issued.command)?;
-                if let Some(ledger) = &self.refresh_accounting {
+                if let Some(parameters) = self.rfm_parameters() {
+                    out.coverage
+                        .evaluated_domains
+                        .push(Domain::RefreshManagement);
+                    if management && self.registers.read(8)?.is_none() {
+                        gate(
+                            out,
+                            S::NeedsAction,
+                            "RFM mode initialization",
+                            "JESD238B.01 sections 5,6.3.2.7; Table 20",
+                            None,
+                            "initialize MR8 default RFM level before RFM",
+                            vec![],
+                        );
+                    }
+                    let amount = u64::from(parameters.initial_threshold)
+                        / if !management && parameters.decrement_half {
+                            2
+                        } else {
+                            1
+                        };
+                    let mut raa = self.raa.clone();
+                    raa.decrement(&targets, amount);
+                    proposed.raa = Some(raa);
+                }
+                if !management && let Some(ledger) = &self.refresh_accounting {
                     let (accounting, violations) =
                         ledger.prepare_service(issued.start, &targets)?;
                     proposed.refresh_accounting = Some(accounting);
@@ -135,6 +382,7 @@ impl Simulator {
                         );
                         let b = out.blockers.last_mut().unwrap();
                         b.scope = v.bank.map_or(Scope::Channel, Scope::Bank);
+                        b.rule = self.refresh_obligation_rule();
                         b.evidence = Evidence::RefreshAccounting(v);
                     }
                 }
@@ -161,17 +409,26 @@ impl Simulator {
                         vec![],
                     );
                 } else if let Some(mut ledger) = self.refresh_accounting.clone() {
-                    match ledger.pause(issued.start) {
-                        Ok(()) => proposed.refresh_accounting = Some(ledger),
-                        Err(message) => gate(
-                            out,
-                            S::NeedsAction,
-                            "self refresh debt",
-                            "JESD238B.01 sections 6.3.2.5,6.3.4.2",
-                            None,
-                            message,
-                            vec![],
-                        ),
+                    let violations = ledger.assess_deadlines(issued.start)?;
+                    if violations.is_empty() {
+                        ledger.pause(issued.start)?;
+                        proposed.refresh_accounting = Some(ledger);
+                    } else {
+                        for v in violations {
+                            gate(
+                                out,
+                                S::NeedsAction,
+                                "self refresh debt",
+                                "JESD238B.01 sections 6.3.2.5,6.3.4.2",
+                                None,
+                                v.message(),
+                                vec![],
+                            );
+                            let b = out.blockers.last_mut().unwrap();
+                            b.scope = v.bank.map_or(Scope::Channel, Scope::Bank);
+                            b.rule = self.refresh_obligation_rule();
+                            b.evidence = Evidence::RefreshAccounting(v);
+                        }
                     }
                 }
                 proposed.discard_refresh_audits = true;
@@ -225,6 +482,19 @@ impl Simulator {
                         proposed.refresh_accounting = Some(ledger);
                     }
                     proposed.self_refresh = Some((None, Some(issued.start)));
+                    if self.rfm_required()
+                        && let Some(reset) = self
+                            .config
+                            .raw()
+                            .rfm
+                            .as_ref()
+                            .and_then(|r| r.self_refresh_reset.as_ref())
+                        && issued.start - entry >= reset.value
+                    {
+                        let mut raa = self.raa.clone();
+                        raa.clear();
+                        proposed.raa = Some(raa);
+                    }
                 } else {
                     gate(
                         out,

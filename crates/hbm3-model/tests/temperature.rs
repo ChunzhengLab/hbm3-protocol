@@ -109,7 +109,8 @@ fn global_capture_encoding_update_and_shift_input() {
                 },
             );
             assert_eq!(shift(&mut port, 9), bits((code << 1) | u64::from(valid), 9));
-            assert_eq!(shift(&mut port, 9), vec![Logic::One; 9]);
+            // Read-only WSI is ignored (§13.3.1); exhausted bits are unknown.
+            assert_eq!(shift(&mut port, 9), vec![Logic::X; 9]);
             capture(&mut port);
             assert_eq!(shift(&mut port, 9), bits(165, 9));
             assert_eq!(port.sensors.global, reading(42));
@@ -170,7 +171,7 @@ fn global_and_channel_registers_keep_independent_captured_samples() {
     apply(&mut port, &sensors(None, [None; 4]));
     load(&mut port, 0x0f);
     assert_eq!(shift(&mut port, 9), bits(131, 9));
-    // Unknown serial input emerges only after the complete 9-bit register.
+    // Further shifts cannot make an exhausted read-only register known.
     for _ in 0..9 {
         apply(&mut port, &rising(false, false, true, Logic::X));
     }
@@ -213,6 +214,9 @@ fn config() -> Config {
 }
 fn issue(s: &mut Simulator, at: u64, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: format!("event-{at}"),
@@ -290,6 +294,9 @@ fn mid_write_temperature_capture_and_snapshot_preserve_future_read() {
     issue(&mut s, 12_000_000, Command::Write { bank, column: 3 });
     for index in 0..8 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(16_000_000 + u64::from(index) * 250_000),
             commands: vec![],
             writes: vec![WriteInput {
@@ -298,6 +305,7 @@ fn mid_write_temperature_capture_and_snapshot_preserve_future_read() {
                 beat: Beat {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })
@@ -349,7 +357,8 @@ fn mid_write_temperature_capture_and_snapshot_preserve_future_read() {
             core.read_memory(address),
             std::array::from_fn(|i| Beat {
                 value: 100 + i as u32,
-                known_mask: u32::MAX
+                known_mask: u32::MAX,
+                ..Default::default()
             })
         );
         let observations = core.drain_observations();
@@ -363,7 +372,8 @@ fn mid_write_temperature_capture_and_snapshot_preserve_future_read() {
                 read.beat,
                 Some(Beat {
                     value: 100 + index as u32,
-                    known_mask: u32::MAX
+                    known_mask: u32::MAX,
+                    ..Default::default()
                 })
             );
         }

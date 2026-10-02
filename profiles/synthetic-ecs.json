@@ -1,0 +1,391 @@
+{
+  "schema": "hbm3-profile-0.1",
+  "standard": "JESD238B.01",
+  "source_sha256": "0466bf0da37abff8c82e25cbdfff4ff9e1b5e61a4a1fd16fac010a3ff3aae4c7",
+  "kind": "Synthetic",
+  "density_code": "0000",
+  "ck_period_fs": 1000000,
+  "read_latency": {
+    "value": 6,
+    "unit": "CkCycles",
+    "evidence": {
+      "kind": "Synthetic",
+      "document": "mechanism-test",
+      "locator": "explicit synthetic value; not device timing"
+    }
+  },
+  "write_latency": {
+    "value": 4,
+    "unit": "CkCycles",
+    "evidence": {
+      "kind": "Synthetic",
+      "document": "mechanism-test",
+      "locator": "explicit synthetic value; not device timing"
+    }
+  },
+  "timings": {
+    "Rc": {
+      "value": 30000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Ras": {
+      "value": 20000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RcdRead": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RcdWrite": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RrdLong": {
+      "value": 4000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RrdShort": {
+      "value": 2000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Faw": {
+      "value": 16000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Rp": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Wr": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Rtw": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Rtp": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Ppd": {
+      "value": 2,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "CcdLong": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "CcdShort": {
+      "value": 2,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "WtrLong": {
+      "value": 8,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "WtrShort": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    }
+  },
+  "features": [
+    "auto_precharge",
+    "mrs",
+    "data_parity",
+    "write_dbi",
+    "read_dbi",
+    "metadata",
+    "on_die_ecc",
+    "mbist",
+    "refresh",
+    "self_refresh"
+  ],
+  "input_mode": "Command",
+  "startup": "Preinitialized",
+  "violation_policy": "StrictStop",
+  "auto_precharge": {
+    "ras_cycles": 20,
+    "rtp_cycles": 4,
+    "wr_cycles": 10
+  },
+  "mrs": {
+    "mrd": {
+      "value": 4000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    },
+    "mode_delay": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    },
+    "read_to_mrs": {
+      "value": 12000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    },
+    "write_to_mrs": {
+      "value": 20000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    }
+  },
+  "data_parity": {
+    "latency": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "PL fixture; not vendor values"
+      }
+    },
+    "latency_min": {
+      "value": 0,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "PL support minimum fixture; not vendor values"
+      }
+    },
+    "latency_max": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "PL support maximum fixture; not vendor values"
+      }
+    },
+    "report_delay": {
+      "value": 2000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "tPARDQ fixture; not vendor values"
+      }
+    },
+    "read_tail_cycles": {
+      "value": 2,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "rounded tRDMRS output tail fixture; not vendor values"
+      }
+    }
+  },
+  "ecs": {
+    "completion_max": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "period": {
+      "value": 1000000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "threshold": {
+      "value": 1,
+      "unit": "Encoding",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "initial_modes": {
+      "value": 112,
+      "unit": "Encoding",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "initial MR9 OP[6:4] for preinitialized synthetic ECS; section 6.9.4 Table 55"
+      }
+    }
+  },
+  "refresh": {
+    "rfc_ab": {
+      "value": 40000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "refresh fixture; not device timing"
+      }
+    },
+    "rfc_pb": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "refresh fixture; not device timing"
+      }
+    },
+    "rrefd": {
+      "value": 4000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "refresh fixture; not device timing"
+      }
+    }
+  },
+  "self_refresh": {
+    "minimum_stay": {
+      "value": 16000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "exit_delay": {
+      "value": 50000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "exit_mrs_delay": {
+      "value": 15000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "read_to_entry": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    },
+    "command_disable": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit ECS wrapper realization; not device timing or scan coverage"
+      }
+    }
+  }
+}

@@ -150,6 +150,7 @@ fn dword_unknown_and_contention_masks_propagate_to_storage() {
     let input = Beat {
         value: 0x12345678,
         known_mask: 0xfffffffe,
+        ..Default::default()
     };
     let drives: Vec<_> = drive_dword(input)
         .into_iter()

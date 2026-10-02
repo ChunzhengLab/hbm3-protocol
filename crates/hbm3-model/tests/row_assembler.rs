@@ -118,7 +118,7 @@ fn precharge_sid_width_and_forbidden_combinations_follow_geometry() {
 }
 
 #[test]
-fn refresh_encodings_are_rising_only_and_rfm_is_not_silently_accepted() {
+fn refresh_and_management_encodings_are_distinct_and_rising_only() {
     let pb = [false; 10];
     assert_eq!(
         decode("0000", pb, Edge::Rising),
@@ -146,10 +146,28 @@ fn refresh_encodings_are_rising_only_and_rfm_is_not_silently_accepted() {
         );
     }
     ab[8] = true;
-    assert!(
-        RowAssembler::new("0000", SimDuration(5))
-            .unwrap()
-            .push(frame(ab, Edge::Rising))
-            .is_err()
+    let mut management_pb = pb;
+    management_pb[2] = true;
+    assert_eq!(
+        decode("0000", ab, Edge::Rising),
+        Command::RefreshManagementAll { pc: 1 }
     );
+    assert_eq!(
+        decode("0000", management_pb, Edge::Rising),
+        Command::RefreshManagementBank {
+            bank: BankKey {
+                pc: 0,
+                sid: 0,
+                bank: 0
+            }
+        }
+    );
+    for bits in [ab, management_pb] {
+        assert!(
+            RowAssembler::new("0000", SimDuration(5))
+                .unwrap()
+                .push(frame(bits, Edge::Falling))
+                .is_err()
+        );
+    }
 }

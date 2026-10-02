@@ -119,3 +119,25 @@ fn unknown_contention_and_overflow_cannot_create_valid_sample() {
     );
     assert!(s.advance(SimTime(14), &[], &[]).is_ok());
 }
+
+#[test]
+fn explicit_zero_windows_confirm_resolved_batch_without_hiding_unknowns() {
+    let mut s = bus();
+    let zero = |id: &str| SampleRequest {
+        setup: SimDuration(0),
+        hold: SimDuration(0),
+        ..request(id)
+    };
+    let r = s
+        .advance(SimTime(0), &[drive(Logic::One)], &[zero("a")])
+        .unwrap();
+    assert_eq!(r[0].value, Some(true));
+    assert!(r[0].faults.is_empty());
+    assert_eq!(r[0].finalized_at, SimTime(0));
+    assert_eq!(s.next_completion(), None);
+    let r = s
+        .advance(SimTime(1), &[drive(Logic::X)], &[zero("b")])
+        .unwrap();
+    assert_eq!(r[0].value, None);
+    assert_eq!(r[0].faults, vec![SampleFault::UnknownOrContended]);
+}

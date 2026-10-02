@@ -73,6 +73,7 @@ fn sparse_bl8_isolation_masks_and_addressing() {
             Beat {
                 value: u32::MAX,
                 known_mask: 0xff << i,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -81,7 +82,8 @@ fn sparse_bl8_isolation_masks_and_addressing() {
         mem.read(a)[7],
         Beat {
             value: 0x7f80,
-            known_mask: 0x7f80
+            known_mask: 0x7f80,
+            ..Default::default()
         }
     );
     assert_eq!(mem.read(BurstAddress { pc: 1, ..a }), [Beat::default(); 8]);

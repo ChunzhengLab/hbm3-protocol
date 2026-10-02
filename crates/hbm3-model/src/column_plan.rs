@@ -1,4 +1,4 @@
-//! JESD238B.01 bindings for the fixed CK, PL=0 logical data contract.
+//! JESD238B.01 bindings for the fixed CK logical data and delayed parity contract.
 //! A column operation is compiled once; consumers never reconstruct WL/WR.
 use crate::{
     Result,
@@ -18,6 +18,7 @@ pub(crate) struct ColumnInput {
     pub write: bool,
     pub automatic: bool,
     pub activation: Option<u64>,
+    pub activation_origin: Option<(String, SimTime)>,
     pub mode: ModeSnapshot,
 }
 fn add(a: u64, b: u64) -> Result<u64> {
@@ -79,6 +80,171 @@ pub(crate) fn self_refresh_requirement(at: u64) -> Requirement {
 
 pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<OperationPlan> {
     let ck = input.mode.ck_fs;
+    let test_mode = crate::ecc_test::enabled(input.mode.mr9);
+    let profile_binding =
+        |name: &str,
+         field: &str,
+         value: u64,
+         unit: crate::config::Unit,
+         evidence: Option<crate::config::Evidence>| ParameterBinding {
+            name: name.into(),
+            value,
+            unit,
+            origin: ParameterOrigin::Profile {
+                field: field.into(),
+                evidence,
+            },
+        };
+    let ck_binding = profile_binding("CK", "ck_period_fs", ck, crate::config::Unit::Fs, None);
+    let timing_binding = |timing: Timing| {
+        let p = &config.raw().timings[&timing];
+        profile_binding(
+            &format!("{timing:?}"),
+            &format!("timings.{timing:?}"),
+            p.value,
+            p.unit,
+            Some(p.evidence.clone()),
+        )
+    };
+    let mode_binding = |name: &str| {
+        let parameter = input
+            .mode
+            .parameters
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .ok_or_else(|| format!("internal: missing bound {name} register parameter"))?;
+        let expected = match name {
+            "WL" => input.mode.wl_cycles,
+            "PL" => input.mode.pl_cycles,
+            "MR0" => u64::from(input.mode.mr0),
+            "MD" => u64::from(input.mode.mr9.unwrap_or(0) & 1),
+            "SEVR" => u64::from((input.mode.mr9.unwrap_or(0) >> 1) & 1),
+            "ECCTM" => u64::from((input.mode.mr9.unwrap_or(0) >> 2) & 1),
+            "ECCVEC" => u64::from((input.mode.mr9.unwrap_or(0) >> 3) & 1),
+            "RL" => input.mode.rl_cycles,
+            "WR" => input.mode.wr_cycles,
+            "RAS" => input.mode.ras_cycles,
+            "RTP" => input.mode.rtp_cycles,
+            _ => return Err("internal: unsupported mode parameter".into()),
+        };
+        if parameter.value != expected
+            || parameter.unit
+                != if matches!(name, "MR0" | "MD" | "SEVR" | "ECCTM" | "ECCVEC") {
+                    crate::config::Unit::Encoding
+                } else {
+                    crate::config::Unit::CkCycles
+                }
+        {
+            return Err(format!(
+                "internal: {name} binding differs from latched mode"
+            ));
+        }
+        Ok(parameter)
+    };
+    let latency_binding = mode_binding(if input.write { "WL" } else { "RL" })?;
+    let mut fact_parameters = BTreeMap::new();
+    let burst_parameters = vec![ck_binding.clone(), latency_binding.clone()];
+    for key in [FactKey::DataStart, FactKey::DataEnd] {
+        fact_parameters.insert(key, burst_parameters.clone());
+    }
+    let mut close_parameters = vec![
+        ck_binding.clone(),
+        timing_binding(if input.write { Timing::Wr } else { Timing::Rtp }),
+    ];
+    if input.write {
+        close_parameters.push(latency_binding.clone());
+    }
+    for key in [FactKey::RowCloseReady, FactKey::RowCloseFallingReady] {
+        fact_parameters.insert(key, close_parameters.clone());
+    }
+    if input.write {
+        for (key, timing) in [
+            (FactKey::ReadSameGroupReady, Timing::WtrLong),
+            (FactKey::ReadOtherGroupReady, Timing::WtrShort),
+        ] {
+            fact_parameters.insert(
+                key,
+                vec![
+                    ck_binding.clone(),
+                    latency_binding.clone(),
+                    timing_binding(timing),
+                ],
+            );
+        }
+    }
+    if let Some(pd) = &config.raw().power_down {
+        let tail = if input.write {
+            if input.automatic {
+                mode_binding("WR")?
+            } else {
+                timing_binding(Timing::Wr)
+            }
+        } else {
+            let p = &pd.read_tail_cycles;
+            profile_binding(
+                "read_tail_cycles",
+                "power_down.read_tail_cycles",
+                p.value,
+                p.unit,
+                Some(p.evidence.clone()),
+            )
+        };
+        fact_parameters.insert(
+            FactKey::PowerDownReady,
+            vec![
+                ck_binding.clone(),
+                latency_binding.clone(),
+                mode_binding("PL")?,
+                tail,
+            ],
+        );
+    }
+    if !input.write
+        && let Some(sr) = &config.raw().self_refresh
+    {
+        let p = &sr.read_to_entry;
+        fact_parameters.insert(
+            FactKey::SelfRefreshReady,
+            vec![
+                ck_binding.clone(),
+                latency_binding.clone(),
+                mode_binding("PL")?,
+                profile_binding(
+                    "read_to_entry",
+                    "self_refresh.read_to_entry",
+                    p.value,
+                    p.unit,
+                    Some(p.evidence.clone()),
+                ),
+            ],
+        );
+    }
+    if input.automatic {
+        let (operation, start) = input
+            .activation_origin
+            .clone()
+            .ok_or("internal: missing AP activation origin")?;
+        let mut params = vec![
+            ck_binding.clone(),
+            mode_binding("RAS")?,
+            mode_binding(if input.write { "WR" } else { "RTP" })?,
+            ParameterBinding {
+                name: "activation".into(),
+                value: input.activation.ok_or("missing AP activation")?,
+                unit: crate::config::Unit::Fs,
+                origin: ParameterOrigin::Command { operation, start },
+            },
+        ];
+        if input.write {
+            params.push(latency_binding.clone());
+        }
+        fact_parameters.insert(FactKey::AutoPrechargeStart, params);
+        fact_parameters.insert(
+            FactKey::AutoPrechargeDone,
+            vec![ck_binding.clone(), timing_binding(Timing::Rp)],
+        );
+    }
     let bank = BankKey {
         pc: input.address.pc,
         sid: input.address.sid,
@@ -91,20 +257,27 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     };
     let first = add(input.start, cycles(latency, ck)?)?;
     let end = add(first, cycles(2, ck)?)?;
-    let burst_rule = rule(
+    let mut burst_rule = rule(
         "BL8",
         if input.write {
             "JESD238B.01 section 6.3.3.3.3; Figures 40-42,44"
         } else {
             "JESD238B.01 section 6.3.3.2; Figure 31"
         },
-    );
+    )
+    .with_parameters(burst_parameters);
+    if input.mode.mr9.is_some() {
+        burst_rule.parameters.push(mode_binding("MD")?);
+        burst_rule.parameters.push(mode_binding("SEVR")?);
+        burst_rule.parameters.push(mode_binding("ECCTM")?);
+        burst_rule.parameters.push(mode_binding("ECCVEC")?);
+    }
     let mut plan = OperationPlan {
         id: input.id,
         start: SimTime(input.start),
         decode_complete: SimTime(input.decode_complete),
         address: input.address,
-        mode: input.mode,
+        mode: input.mode.clone(),
         facts: BTreeMap::new(),
         resources: vec![],
         obligations: vec![],
@@ -123,6 +296,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
         burst_rule.clone(),
     );
     plan.resources.push(ResourceClaim {
+        kind: crate::contracts::ResourceKind::Dq,
         pc: bank.pc,
         start: FactKey::DataStart,
         end: FactKey::DataEnd,
@@ -130,6 +304,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     });
     for index in 0..8 {
         plan.obligations.push(Obligation {
+            parity: None,
             index,
             at: SimTime(add(first, cycles(u64::from(index), ck / 4)?)?),
             owner: if input.write {
@@ -144,6 +319,95 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             evidence: burst_rule.clone(),
         });
     }
+    let pl_delay = cycles(plan.mode.pl_cycles, ck)?;
+    let parity_enabled = crate::data_parity::enabled(plan.mode.mr0, input.write);
+    if parity_enabled {
+        let p = config
+            .raw()
+            .data_parity
+            .as_ref()
+            .ok_or("data parity mode has no declared parameters")?;
+        let mut parity_rule = rule(
+            "DPAR.BL8",
+            "JESD238B.01 section 6.4.2; Table 43; MR0/MR1 Tables 11/12",
+        )
+        .with_parameters(vec![
+            ck_binding.clone(),
+            mode_binding("PL")?,
+            mode_binding("MR0")?,
+            mode_binding("MD")?,
+            latency_binding.clone(),
+        ]);
+        if input.write {
+            parity_rule.parameters.push(profile_binding(
+                "tPARDQ",
+                "data_parity.report_delay",
+                p.report_delay.value,
+                p.report_delay.unit,
+                Some(p.report_delay.evidence.clone()),
+            ));
+        }
+        plan.add_fact(
+            FactKey::ParityStart,
+            add(first, pl_delay)?,
+            vec![],
+            parity_rule.clone(),
+        );
+        plan.add_fact(
+            FactKey::ParityEnd,
+            add(end, pl_delay)?,
+            (8..16).map(Dependency::Obligation).collect(),
+            parity_rule.clone(),
+        );
+        plan.resources.push(ResourceClaim {
+            kind: ResourceKind::Dpar,
+            pc: bank.pc,
+            start: FactKey::ParityStart,
+            end: FactKey::ParityEnd,
+            evidence: parity_rule.clone(),
+        });
+        for index in 0..8 {
+            plan.obligations.push(Obligation {
+                index: index + 8,
+                at: SimTime(add(
+                    add(first, pl_delay)?,
+                    cycles(u64::from(index), ck / 4)?,
+                )?),
+                owner: if input.write {
+                    Responsibility::Controller
+                } else {
+                    Responsibility::Device
+                },
+                parity: Some(ParityUi {
+                    data: None,
+                    received: None,
+                    dbi: None,
+                    expected: None,
+                    sampling: None,
+                }),
+                status: Status::Planned,
+                supplied: None,
+                failure: None,
+                input_evidence: None,
+                evidence: parity_rule.clone(),
+            });
+        }
+        if input.write {
+            let parameters = parity_rule.parameters.clone();
+            plan.add_fact(
+                FactKey::WriteParityDisableReady,
+                add(add(end, pl_delay)?, p.report_delay.value)?,
+                vec![Dependency::Fact(FactKey::ParityEnd)],
+                rule("WPAR.disable", "JESD238B.01 section 6.4.2").with_parameters(parameters),
+            );
+            plan.restrictions.push(Restriction {
+                capability: Capability::DisableWriteParity,
+                scope: Scope::Channel,
+                bound: FactKey::WriteParityDisableReady,
+                falling_bound: None,
+            });
+        }
+    }
     let timing = |t| config.timing(t).map(|d| d.0);
     let close_rule = rule(
         if input.write { "Wr" } else { "Rtp" },
@@ -151,31 +415,36 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     );
     let reference = if input.write { end } else { input.start };
     let delay = timing(if input.write { Timing::Wr } else { Timing::Rtp })?;
-    // Read data may still be being output when a row closes; write data must
-    // have actually arrived. These dependencies deliberately differ.
-    let close_deps = if input.write {
-        vec![Dependency::Fact(FactKey::DataEnd)]
+    if !test_mode {
+        // Read data may still be being output when a row closes; write data must
+        // have actually arrived. These dependencies deliberately differ.
+        let close_deps = if input.write {
+            vec![Dependency::Fact(FactKey::DataEnd)]
+        } else {
+            vec![]
+        };
+        plan.add_fact(
+            FactKey::RowCloseReady,
+            add(reference, delay)?,
+            close_deps.clone(),
+            close_rule.clone(),
+        );
+        plan.add_fact(
+            FactKey::RowCloseFallingReady,
+            add(reference, add(cycles(delay.div_ceil(ck), ck)?, ck / 2)?)?,
+            close_deps,
+            close_rule,
+        );
+        plan.restrictions.push(Restriction {
+            capability: Capability::CloseRow,
+            scope: Scope::Bank(bank),
+            bound: FactKey::RowCloseReady,
+            falling_bound: Some(FactKey::RowCloseFallingReady),
+        });
     } else {
-        vec![]
-    };
-    plan.add_fact(
-        FactKey::RowCloseReady,
-        add(reference, delay)?,
-        close_deps.clone(),
-        close_rule.clone(),
-    );
-    plan.add_fact(
-        FactKey::RowCloseFallingReady,
-        add(reference, add(cycles(delay.div_ceil(ck), ck)?, ck / 2)?)?,
-        close_deps,
-        close_rule,
-    );
-    plan.restrictions.push(Restriction {
-        capability: Capability::CloseRow,
-        scope: Scope::Bank(bank),
-        bound: FactKey::RowCloseReady,
-        falling_bound: Some(FactKey::RowCloseFallingReady),
-    });
+        fact_parameters.remove(&FactKey::RowCloseReady);
+        fact_parameters.remove(&FactKey::RowCloseFallingReady);
+    }
     if input.write {
         for (key, param, scope) in [
             (
@@ -193,7 +462,14 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
                 key,
                 add(end, timing(param)?)?,
                 vec![Dependency::Fact(FactKey::DataEnd)],
-                rule(&format!("{param:?}"), "JESD238B.01 Table 33; Figure 43"),
+                rule(
+                    &format!("{param:?}"),
+                    if test_mode {
+                        "JESD238B.01 Figure 77 note 8; Table 33 tWTRL"
+                    } else {
+                        "JESD238B.01 Table 33; Figure 43"
+                    },
+                ),
             );
             plan.restrictions.push(Restriction {
                 capability: Capability::ReadColumn,
@@ -220,7 +496,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
                 delay.div_ceil(ck)
             };
             (
-                add(end, cycles(add(1, wr)?, ck)?)?,
+                add(add(end, pl_delay)?, cycles(add(1, wr)?, ck)?)?,
                 rule(
                     if input.automatic { "tWRAPDE" } else { "tWRPDE" },
                     "JESD238B.01 Table 93 notes 20,21",
@@ -228,23 +504,32 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             )
         } else {
             (
-                add(end, cycles(pd.read_tail_cycles.value, ck)?)?,
+                add(add(end, pl_delay)?, cycles(pd.read_tail_cycles.value, ck)?)?,
                 rule(
                     "tRDPDE",
-                    "JESD238B.01 Table 93 tRDPDE; PL=0, configured output tail",
+                    "JESD238B.01 Table 93 tRDPDE; MR1 PL, configured output tail",
                 ),
             )
         };
         plan.add_fact(
             FactKey::PowerDownReady,
             at,
-            vec![Dependency::Fact(if input.write && !input.automatic {
-                FactKey::RowCloseReady
-            } else {
-                FactKey::DataEnd
-            })],
+            vec![Dependency::Fact(
+                if input.write && !input.automatic && !test_mode {
+                    FactKey::RowCloseReady
+                } else {
+                    FactKey::DataEnd
+                },
+            )],
             evidence,
         );
+        if parity_enabled {
+            plan.facts
+                .get_mut(&FactKey::PowerDownReady)
+                .unwrap()
+                .dependencies
+                .push(Dependency::Fact(FactKey::ParityEnd));
+        }
         plan.restrictions.push(Restriction {
             capability: Capability::PowerDown,
             scope: Scope::Channel,
@@ -257,14 +542,73 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     {
         plan.add_fact(
             FactKey::SelfRefreshReady,
-            add(input.start, sr.read_to_entry.value.max(cycles(add(plan.mode.rl_cycles, 3)?, ck)?))?,
+            add(input.start, sr.read_to_entry.value.max(cycles(add(add(plan.mode.rl_cycles, plan.mode.pl_cycles)?, 3)?, ck)?))?,
             vec![Dependency::Fact(FactKey::DataEnd)],
-            rule("tRDSRE", &format!("JESD238B.01 section 6.3.4.2; Table 93; PL=0; RL={} CK; parameter={} {:?}; {:?}: {} / {}", plan.mode.rl_cycles, sr.read_to_entry.value, sr.read_to_entry.unit, sr.read_to_entry.evidence.kind, sr.read_to_entry.evidence.document, sr.read_to_entry.evidence.locator)),
+            rule("tRDSRE", &format!("JESD238B.01 section 6.3.4.2; Table 93; MR1 PL; RL={} CK; parameter={} {:?}; {:?}: {} / {}", plan.mode.rl_cycles, sr.read_to_entry.value, sr.read_to_entry.unit, sr.read_to_entry.evidence.kind, sr.read_to_entry.evidence.document, sr.read_to_entry.evidence.locator)),
         );
         plan.restrictions.push(Restriction {
             capability: Capability::SelfRefresh,
             scope: Scope::Channel,
             bound: FactKey::SelfRefreshReady,
+            falling_bound: None,
+        });
+    }
+    if let Some(p) = &config.raw().data_parity {
+        let (at, mut parameters) = if input.write {
+            let recovery = add(timing(Timing::Wr)?, timing(Timing::Rp)?)?.div_ceil(ck);
+            let parity_recovery = add(plan.mode.pl_cycles, p.report_delay.value.div_ceil(ck))?;
+            (
+                add(end, cycles(recovery.max(parity_recovery).max(6), ck)?)?,
+                vec![
+                    timing_binding(Timing::Wr),
+                    timing_binding(Timing::Rp),
+                    profile_binding(
+                        "tPARDQ",
+                        "data_parity.report_delay",
+                        p.report_delay.value,
+                        p.report_delay.unit,
+                        Some(p.report_delay.evidence.clone()),
+                    ),
+                ],
+            )
+        } else {
+            (
+                add(
+                    end,
+                    cycles(add(plan.mode.pl_cycles, p.read_tail_cycles.value)?, ck)?,
+                )?,
+                vec![profile_binding(
+                    "read_tail_cycles",
+                    "data_parity.read_tail_cycles",
+                    p.read_tail_cycles.value,
+                    p.read_tail_cycles.unit,
+                    Some(p.read_tail_cycles.evidence.clone()),
+                )],
+            )
+        };
+        parameters.extend([
+            ck_binding.clone(),
+            latency_binding.clone(),
+            mode_binding("PL")?,
+        ]);
+        let mut dependencies = vec![Dependency::Fact(FactKey::DataEnd)];
+        if parity_enabled {
+            dependencies.push(Dependency::Fact(FactKey::ParityEnd));
+        }
+        plan.add_fact(
+            FactKey::ModeRegisterReady,
+            at,
+            dependencies,
+            rule(
+                if input.write { "tWRMRS" } else { "tRDMRS" },
+                "JESD238B.01 section 6.3.3.4; Table 93 tWRMRS/tRDMRS",
+            )
+            .with_parameters(parameters),
+        );
+        plan.restrictions.push(Restriction {
+            capability: Capability::ProgramModeRegister,
+            scope: Scope::Channel,
+            bound: FactKey::ModeRegisterReady,
             falling_bound: None,
         });
     }
@@ -321,6 +665,23 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             completion: FactKey::AutoPrechargeDone,
             dependencies: vec![],
         });
+    }
+    for (key, parameters) in fact_parameters {
+        plan.facts
+            .get_mut(&key)
+            .ok_or("internal: missing parameter-bound fact")?
+            .evidence
+            .parameters = parameters;
+    }
+    for request in &mut plan.requirements {
+        if request.evidence.rule == "AP.future_close" {
+            request.evidence.parameters = plan.facts[&FactKey::AutoPrechargeStart]
+                .evidence
+                .parameters
+                .clone();
+        } else if request.evidence.rule == "Table33.WRITE_RDA" {
+            request.evidence.parameters = vec![ck_binding.clone(), timing_binding(Timing::Rtp)];
+        }
     }
     Ok(plan)
 }

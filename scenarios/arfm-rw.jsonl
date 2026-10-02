@@ -1,0 +1,16 @@
+{"at":0,"commands":[{"id":"arfm-level-c","command":{"ModeRegisterSet":{"address":8,"value":48}}}],"writes":[]}
+{"at":20000000,"commands":[{"id":"a0","command":{"Activate":{"bank":{"pc":0,"sid":0,"bank":0},"row":7}}}],"writes":[]}
+{"at":33000000,"commands":[{"id":"w","command":{"Write":{"bank":{"pc":0,"sid":0,"bank":0},"column":3}}}],"writes":[]}
+{"at":37000000,"commands":[],"writes":[{"transfer":"w","index":0,"beat":{"value":305419776,"known_mask":4294967295}}]}
+{"at":37250000,"commands":[],"writes":[{"transfer":"w","index":1,"beat":{"value":305419777,"known_mask":4294967295}}]}
+{"at":37500000,"commands":[],"writes":[{"transfer":"w","index":2,"beat":{"value":305419778,"known_mask":4294967295}}]}
+{"at":37750000,"commands":[],"writes":[{"transfer":"w","index":3,"beat":{"value":305419779,"known_mask":4294967295}}]}
+{"at":38000000,"commands":[],"writes":[{"transfer":"w","index":4,"beat":{"value":305419780,"known_mask":4294967295}}]}
+{"at":38250000,"commands":[],"writes":[{"transfer":"w","index":5,"beat":{"value":305419781,"known_mask":4294967295}}]}
+{"at":38500000,"commands":[],"writes":[{"transfer":"w","index":6,"beat":{"value":305419782,"known_mask":4294967295}}]}
+{"at":38750000,"commands":[],"writes":[{"transfer":"w","index":7,"beat":{"value":305419783,"known_mask":4294967295}}]}
+{"at":50000000,"commands":[{"id":"p0","command":{"Precharge":{"bank":{"pc":0,"sid":0,"bank":0}}}}],"writes":[]}
+{"at":60000000,"commands":[{"id":"rfm","command":{"RefreshManagementBank":{"bank":{"pc":0,"sid":0,"bank":0}}}}],"writes":[]}
+{"at":69000000,"commands":[{"id":"a1","command":{"Activate":{"bank":{"pc":0,"sid":0,"bank":0},"row":7}}}],"writes":[]}
+{"at":82000000,"commands":[{"id":"r","command":{"Read":{"bank":{"pc":0,"sid":0,"bank":0},"column":3}}}],"writes":[]}
+{"at":100000000,"commands":[{"id":"p1","command":{"Precharge":{"bank":{"pc":0,"sid":0,"bank":0}}}}],"writes":[]}

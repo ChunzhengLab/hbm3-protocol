@@ -14,7 +14,7 @@ pub enum EvidenceKind {
     System,
     Synthetic,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub kind: EvidenceKind,
@@ -25,8 +25,9 @@ pub struct Evidence {
 pub enum Unit {
     Fs,
     CkCycles,
+    Encoding,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {
     pub value: u64,
@@ -140,6 +141,12 @@ pub struct RefreshAccountingConfig {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RfmConfig {
+    /// Vendor tRAASRF. Required when both RFM and self refresh are enabled.
+    pub self_refresh_reset: Option<Parameter>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MrsConfig {
     pub mrd: Parameter,
     pub mode_delay: Parameter,
@@ -169,9 +176,42 @@ pub struct CaParityConfig {
     /// Combined digital/analog tPARAC delay in fs (Table 93 note 25).
     pub report_delay: Parameter,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataParityConfig {
+    pub latency: Parameter,
+    pub latency_min: Parameter,
+    pub latency_max: Parameter,
+    /// Rounded tDQSS(max) + tWDQS2DQ_O(max) tail, Table 93 tRDMRS.
+    pub read_tail_cycles: Parameter,
+    /// Combined digital/analog tPARDQ, Table 93 note 26.
+    pub report_delay: Parameter,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeRegisterPortConfig {
+    /// Vendor tUPDMRS, Table 134 note 14, independently of CA tMOD.
+    pub update_delay: Parameter,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelIdConfig {
+    pub drive_high_max: Parameter,
+    pub return_default_max: Parameter,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub wsp: Option<crate::wsp::WspConfig>,
+    #[serde(default)]
+    pub ecs: Option<crate::ecs::EcsConfig>,
+    #[serde(default)]
+    pub wdqs_alignment: Option<crate::wdqs_alignment::AlignmentConfig>,
+    #[serde(default)]
+    pub duty_cycle: Option<crate::duty_cycle::DutyConfig>,
+    #[serde(default)]
+    pub device_identity: Option<crate::device_id::DeviceIdentity>,
     pub schema: String,
     pub standard: String,
     pub source_sha256: String,
@@ -189,6 +229,8 @@ pub struct Config {
     #[serde(default)]
     pub refresh_accounting: Option<RefreshAccountingConfig>,
     #[serde(default)]
+    pub rfm: Option<RfmConfig>,
+    #[serde(default)]
     pub mrs: Option<MrsConfig>,
     #[serde(default)]
     pub self_refresh: Option<SelfRefreshConfig>,
@@ -196,6 +238,12 @@ pub struct Config {
     pub power_down: Option<PowerDownConfig>,
     #[serde(default)]
     pub ca_parity: Option<CaParityConfig>,
+    #[serde(default)]
+    pub data_parity: Option<DataParityConfig>,
+    #[serde(default)]
+    pub channel_id: Option<ChannelIdConfig>,
+    #[serde(default)]
+    pub mode_register_port: Option<ModeRegisterPortConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -225,6 +273,7 @@ impl Config {
             || self.features.iter().any(|f| {
                 f != "auto_precharge"
                     && f != "refresh"
+                    && f != "rfm"
                     && f != "mrs"
                     && f != "self_refresh"
                     && f != "power_down"
@@ -232,9 +281,99 @@ impl Config {
                     && f != "read_dbi"
                     && f != "mbist"
                     && f != "ca_parity"
+                    && f != "data_parity"
+                    && f != "metadata"
+                    && f != "on_die_ecc"
+                    && f != "ecc_engine_test"
             })
         {
             return Err("requested mode/startup/features not implemented".into());
+        }
+        if let Some(duty) = &self.duty_cycle {
+            if self.mrs.is_none() {
+                return Err("DCM/DCA requires MRS timings".into());
+            }
+            duty.validate(self.kind)?;
+        }
+        if let Some(alignment) = &self.wdqs_alignment {
+            if self.mrs.is_none() {
+                return Err("WDQS alignment requires MRS timings".into());
+            }
+            validate_parameter(&alignment.detector_delay, self.kind)?;
+            if alignment.detector_delay.unit != Unit::Fs {
+                return Err("tWDQS2PD requires fs".into());
+            }
+            self.ck_period_fs
+                .checked_mul(13)
+                .ok_or("WDQS phase search range overflow")?;
+            for p in &alignment.divider_initial {
+                if p.unit != Unit::Encoding
+                    || p.value > 1
+                    || p.evidence.document.trim().is_empty()
+                    || p.evidence.locator.trim().is_empty()
+                    || self.kind == ProfileKind::Device
+                        && p.evidence.kind == EvidenceKind::Synthetic
+                {
+                    return Err("WDQS divider initial state requires sourced 0/1 Encoding".into());
+                }
+            }
+        }
+        if let Some(ecs) = &self.ecs {
+            if self.mrs.is_none()
+                || self.refresh.is_none()
+                || !self.features.iter().any(|f| f == "on_die_ecc")
+                || !self.features.iter().any(|f| f == "mbist")
+            {
+                return Err(
+                    "ECS requires MRS, refresh, on_die_ecc and IEEE1500 wrapper support".into(),
+                );
+            }
+            for p in [&ecs.completion_max, &ecs.period] {
+                validate_parameter(p, self.kind)?;
+            }
+            for p in [&ecs.threshold, &ecs.initial_modes] {
+                if p.unit != Unit::Encoding
+                    || p.evidence.document.trim().is_empty()
+                    || p.evidence.locator.trim().is_empty()
+                    || self.kind == ProfileKind::Device
+                        && p.evidence.kind == EvidenceKind::Synthetic
+                {
+                    return Err("ECS encoding requires concrete source and Encoding unit".into());
+                }
+            }
+            if ecs.initial_modes.value & !0x70 != 0
+                || ecs.initial_modes.value & 0x20 != 0 && self.self_refresh.is_none()
+            {
+                return Err("ECS initial_modes requires MR9 OP[6:4] and supported ECSSRF".into());
+            }
+            if let Some(p) = &ecs.refresh_interval {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs || p.value > ecs.period.value {
+                    return Err("ECS refresh_interval requires positive fs <= tECS".into());
+                }
+            }
+            if [&ecs.completion_max, &ecs.period]
+                .iter()
+                .any(|p| p.unit != Unit::Fs || p.value == 0)
+                || ecs.threshold.unit != Unit::Encoding
+                || ecs.completion_max.value >= ecs.period.value
+            {
+                return Err(
+                    "ECS needs positive fs timings, completion < period, and an Encoding threshold"
+                        .into(),
+                );
+            }
+        }
+        if self.features.iter().any(|f| f == "ecc_engine_test")
+            && !self.features.iter().any(|f| f == "on_die_ecc")
+        {
+            return Err("ecc_engine_test requires on_die_ecc READ/SEV support".into());
+        }
+        if self.features.iter().any(|f| f == "on_die_ecc") && self.mrs.is_none() {
+            return Err("on_die_ecc requires MR9 mode control".into());
+        }
+        if self.features.iter().any(|f| f == "metadata") && self.mrs.is_none() {
+            return Err("metadata requires MR9 mode control".into());
         }
         if self.features.iter().any(|f| f == "ca_parity") != self.ca_parity.is_some() {
             return Err("ca_parity requires explicit tPARAC configuration and feature flag".into());
@@ -249,6 +388,51 @@ impl Config {
                 || p.value.checked_add(self.ck_period_fs).is_none()
             {
                 return Err("tPARAC requires fs delay, concrete source and vendor evidence for a device profile".into());
+            }
+        }
+        if self.features.iter().any(|f| f == "data_parity") != self.data_parity.is_some() {
+            return Err("data_parity requires explicit PL range and tPARDQ configuration".into());
+        }
+        if let Some(parity) = &self.data_parity {
+            if self.mrs.is_none() {
+                return Err("data parity requires MRS mode control".into());
+            }
+            for p in [
+                &parity.latency,
+                &parity.latency_min,
+                &parity.latency_max,
+                &parity.report_delay,
+                &parity.read_tail_cycles,
+            ] {
+                if p.evidence.document.trim().is_empty()
+                    || p.evidence.locator.trim().is_empty()
+                    || (self.kind == ProfileKind::Device && p.evidence.kind != EvidenceKind::Vendor)
+                {
+                    return Err("data parity parameters require explicit source evidence".into());
+                }
+            }
+            if [&parity.latency, &parity.latency_min, &parity.latency_max]
+                .iter()
+                .any(|p| p.unit != Unit::CkCycles || p.value > 4)
+                || parity.latency_min.value > parity.latency.value
+                || parity.latency.value > parity.latency_max.value
+                || parity.read_tail_cycles.unit != Unit::CkCycles
+                || parity
+                    .read_tail_cycles
+                    .value
+                    .checked_mul(self.ck_period_fs)
+                    .is_none()
+                || parity.report_delay.unit != Unit::Fs
+                || parity
+                    .report_delay
+                    .value
+                    .checked_add(self.ck_period_fs)
+                    .is_none()
+            {
+                return Err(
+                    "data parity requires contiguous supported PL within 0..4 and tPARDQ in fs"
+                        .into(),
+                );
             }
         }
         if self.features.iter().any(|f| f == "mbist") && self.mrs.is_none() {
@@ -273,6 +457,9 @@ impl Config {
             }
         }
         let mut timings = BTreeMap::new();
+        if let Some(identity) = &self.device_identity {
+            identity.validate(self.kind)?;
+        }
         for t in Timing::ALL {
             if t == Timing::CcdReadSid && p.sid_bits == 0 && !self.timings.contains_key(&t) {
                 continue;
@@ -300,6 +487,9 @@ impl Config {
                 return Err("Rtw requires system turnaround evidence".into());
             }
             let fs = match param.unit {
+                Unit::Encoding => {
+                    return Err("timing parameter cannot use register encoding units".into());
+                }
                 Unit::Fs => param.value,
                 Unit::CkCycles => param
                     .value
@@ -375,6 +565,62 @@ impl Config {
         }
         if self.features.iter().any(|f| f == "refresh") != self.refresh.is_some() {
             return Err("refresh requires explicit timings and feature flag".into());
+        }
+        if self.features.iter().any(|f| f == "rfm") != self.rfm.is_some() {
+            return Err("RFM requires explicit configuration and feature flag".into());
+        }
+        if let Some(port) = &self.mode_register_port {
+            if self.mrs.is_none() || !self.features.iter().any(|f| f == "mbist") {
+                return Err(
+                    "MODE_REGISTER_DUMP_SET requires MRS and IEEE1500 wrapper support".into(),
+                );
+            }
+            validate_parameter(&port.update_delay, self.kind)?;
+            if port.update_delay.unit != Unit::Fs {
+                return Err("tUPDMRS requires fs".into());
+            }
+        }
+        if let Some(channel_id) = &self.channel_id {
+            if !self.features.iter().any(|f| f == "mbist") {
+                return Err("CHANNEL_ID requires IEEE1500 wrapper support (mbist feature)".into());
+            }
+            for p in [&channel_id.drive_high_max, &channel_id.return_default_max] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("tOVCHN/tOZCHN require fs".into());
+                }
+            }
+        }
+        if let Some(rfm) = &self.rfm {
+            let identity = self
+                .device_identity
+                .as_ref()
+                .ok_or("RFM needs DEVICE_ID declarations")?;
+            let required = identity.rfm.ok_or("RFM capability is unknown")?;
+            if required && (identity.rfm_levels[0].is_none() || self.refresh.is_none()) {
+                return Err(
+                    "required RFM needs default DEVICE_ID thresholds and refresh timings".into(),
+                );
+            }
+            if identity.arfm == Some(true)
+                && (identity.rfm_levels[1..].iter().any(Option::is_none) || self.refresh.is_none())
+            {
+                return Err(
+                    "ARFM needs DEVICE_ID thresholds for levels A/B/C and refresh timings".into(),
+                );
+            }
+            if (required || identity.arfm == Some(true))
+                && self.self_refresh.is_some()
+                && rfm.self_refresh_reset.is_none()
+            {
+                return Err("RFM with self refresh needs vendor tRAASRF".into());
+            }
+            if let Some(p) = &rfm.self_refresh_reset {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("tRAASRF requires fs".into());
+                }
+            }
         }
         if let Some(refresh) = &self.refresh {
             for p in [&refresh.rfc_ab, &refresh.rfc_pb, &refresh.rrefd] {
@@ -506,6 +752,12 @@ impl Config {
                 return Err("power-down timings below Table 93 minima".into());
             }
         }
+        if let Some(wsp) = &self.wsp {
+            if !self.features.iter().any(|f| f == "mbist") {
+                return Err("WSP pins require IEEE1500 wrapper support (mbist feature)".into());
+            }
+            wsp.validate(self.kind)?;
+        }
         // Device profiles remain unavailable until speed-bin/MR and system-offset validation is implemented.
         if self.kind == ProfileKind::Device {
             return Err("device profile acceptance pending speed-bin/MR and strobe-offset validation; cannot claim validated device timing".into());
@@ -514,9 +766,14 @@ impl Config {
     }
 }
 fn validate_parameter(p: &Parameter, kind: ProfileKind) -> Result<()> {
-    if p.value == 0 || p.evidence.document.trim().is_empty() || p.evidence.locator.trim().is_empty()
-    {
+    if p.value == 0 {
         return Err("parameter requires positive value and concrete source".into());
+    }
+    validate_parameter_source(p, kind)
+}
+pub(crate) fn validate_parameter_source(p: &Parameter, kind: ProfileKind) -> Result<()> {
+    if p.evidence.document.trim().is_empty() || p.evidence.locator.trim().is_empty() {
+        return Err("parameter requires concrete source".into());
     }
     if kind == ProfileKind::Device && p.evidence.kind == EvidenceKind::Synthetic {
         return Err("synthetic parameter in device profile".into());

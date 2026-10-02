@@ -6,6 +6,20 @@ use crate::{
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModeRegisters {
     values: [Option<u8>; 16],
+    programming: [Option<ProgrammingEvent>; 16],
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProgrammingEvent {
+    pub operation: String,
+    pub start: crate::types::SimTime,
+    pub applied_at: crate::types::SimTime,
+}
+/// One simultaneous IEEE1500 register update, observed by physical consumers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WrapperModeUpdate {
+    pub before: [Option<u8>; 16],
+    pub after: [Option<u8>; 16],
+    pub update_delay_fs: u64,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RegisterFailure {
@@ -23,11 +37,195 @@ pub struct RegisterViolation {
     pub detail: String,
 }
 impl ModeRegisters {
+    pub(crate) fn values(&self) -> [Option<u8>; 16] {
+        self.values
+    }
+    pub(crate) fn bind_programming(
+        &mut self,
+        address: u8,
+        operation: &str,
+        start: u64,
+        applied_at: u64,
+    ) {
+        self.programming[address as usize] = Some(ProgrammingEvent {
+            operation: operation.into(),
+            start: crate::types::SimTime(start),
+            applied_at: crate::types::SimTime(applied_at),
+        });
+    }
+    pub(crate) fn column_parameters(
+        &self,
+        config: &ValidatedConfig,
+    ) -> Vec<crate::contracts::ParameterBinding> {
+        use crate::{
+            config::Unit,
+            contracts::{ParameterBinding, ParameterOrigin},
+        };
+        let raw = config.raw();
+        [
+            (
+                "PL",
+                1,
+                "data_parity.latency",
+                raw.data_parity.as_ref().map(|p| &p.latency.evidence),
+            ),
+            ("MR0", 0, "features", None),
+            ("MD", 9, "features.metadata", None),
+            ("SEVR", 9, "features.on_die_ecc", None),
+            ("ECCTM", 9, "features.ecc_engine_test", None),
+            ("ECCVEC", 9, "features.ecc_engine_test", None),
+            (
+                "ECSREF",
+                9,
+                "ecs.initial_modes",
+                raw.ecs.as_ref().map(|ecs| &ecs.initial_modes.evidence),
+            ),
+            (
+                "ECSSRF",
+                9,
+                "ecs.initial_modes",
+                raw.ecs.as_ref().map(|ecs| &ecs.initial_modes.evidence),
+            ),
+            (
+                "ECSCEM",
+                9,
+                "ecs.initial_modes",
+                raw.ecs.as_ref().map(|ecs| &ecs.initial_modes.evidence),
+            ),
+            ("ECSRES", 9, "ecs", None),
+            ("ECSLOG", 8, "ecs", None),
+            ("WL", 1, "write_latency", Some(&raw.write_latency.evidence)),
+            ("RL", 2, "read_latency", Some(&raw.read_latency.evidence)),
+            ("WR", 3, "auto_precharge.wr_cycles", None),
+            ("RAS", 4, "auto_precharge.ras_cycles", None),
+            ("RTP", 5, "auto_precharge.rtp_cycles", None),
+        ]
+        .into_iter()
+        .filter_map(|(name, address, field, evidence)| {
+            if name.starts_with("ECS") && raw.ecs.is_none() {
+                return None;
+            }
+            let encoded = self.values[address as usize]?;
+            let programming = self.programming[address as usize].clone();
+            Some(ParameterBinding {
+                name: name.into(),
+                value: if name == "PL" {
+                    self.parity_latency().ok()?
+                } else if name == "ECCTM" {
+                    u64::from((encoded >> 2) & 1)
+                } else if name == "ECCVEC" {
+                    u64::from((encoded >> 3) & 1)
+                } else if matches!(name, "ECSREF" | "ECSSRF" | "ECSCEM" | "ECSRES" | "ECSLOG") {
+                    let bit = match name {
+                        "ECSREF" => 4,
+                        "ECSSRF" => 5,
+                        "ECSCEM" => 6,
+                        "ECSRES" => 7,
+                        _ => 2,
+                    };
+                    u64::from((encoded >> bit) & 1)
+                } else if name == "SEVR" {
+                    u64::from((encoded >> 1) & 1)
+                } else if name == "MD" {
+                    u64::from(encoded & 1)
+                } else {
+                    self.cycles(address).ok()?
+                },
+                unit: if matches!(
+                    name,
+                    "MR0"
+                        | "MD"
+                        | "SEVR"
+                        | "ECCTM"
+                        | "ECCVEC"
+                        | "ECSREF"
+                        | "ECSSRF"
+                        | "ECSCEM"
+                        | "ECSRES"
+                        | "ECSLOG"
+                ) {
+                    Unit::Encoding
+                } else {
+                    Unit::CkCycles
+                },
+                origin: ParameterOrigin::ModeRegister {
+                    address,
+                    encoded,
+                    initial_profile_field: programming.is_none().then(|| field.into()),
+                    initial_evidence: if programming.is_none() {
+                        evidence.cloned()
+                    } else {
+                        None
+                    },
+                    programming,
+                },
+            })
+        })
+        .collect()
+    }
+    /// Defined fields in Tables 10–27. Vendor MR10/12 remain unknown;
+    /// MR13 is wholly RFU. Optional ARFM bits follow declared DEVICE_ID.
+    pub(crate) fn defined_mask(address: usize, config: &ValidatedConfig) -> u8 {
+        match address {
+            0 => 0xf7,
+            1..=4 | 9 | 11 => 0xff,
+            5 => 0x0f,
+            6 => 0x3f,
+            7 => 0xbb,
+            8 => {
+                if config
+                    .raw()
+                    .device_identity
+                    .as_ref()
+                    .is_some_and(|id| id.arfm == Some(false))
+                {
+                    0x0f
+                } else {
+                    0x3f
+                }
+            }
+            14 | 15 => 0x7e,
+            _ => 0,
+        }
+    }
+    pub(crate) fn wrapper_bits(&self, config: &ValidatedConfig) -> Vec<crate::pins::Logic> {
+        use crate::pins::Logic;
+        (0..128)
+            .map(|bit| {
+                let address = bit / 8;
+                if Self::defined_mask(address, config) & (1 << (bit % 8)) == 0 {
+                    Logic::X
+                } else {
+                    match self.values[address] {
+                        None if (match address {
+                            7 => 0x81,
+                            8 => 0x0b,
+                            9 => 0xa4,
+                            _ => 0,
+                        }) & (1 << (bit % 8))
+                            != 0 =>
+                        {
+                            Logic::Zero
+                        }
+                        None => Logic::X,
+                        Some(value) if value & (1 << (bit % 8)) == 0 => Logic::Zero,
+                        Some(_) => Logic::One,
+                    }
+                }
+            })
+            .collect()
+    }
     pub fn reset() -> Self {
         let mut values = [None; 16];
         values[0] = Some(4);
         values[6] = Some(0x12);
-        Self { values }
+        values[11] = Some(0);
+        values[14] = Some(0x40);
+        values[15] = Some(0x40);
+        Self {
+            values,
+            programming: std::array::from_fn(|_| None),
+        }
     }
     pub fn preinitialized(config: &ValidatedConfig) -> Self {
         let mut values = [None; 16];
@@ -46,7 +244,30 @@ impl ModeRegisters {
                 0
             },
         );
-        values[1] = Some(config.raw().write_latency.value as u8);
+        values[1] = Some(
+            config.raw().write_latency.value as u8
+                | (config
+                    .raw()
+                    .data_parity
+                    .as_ref()
+                    .map_or(0, |p| p.latency.value as u8)
+                    << 5),
+        );
+        if config.raw().data_parity.is_some()
+            || config
+                .raw()
+                .features
+                .iter()
+                .any(|f| f == "metadata" || f == "on_die_ecc")
+        {
+            values[9] = Some(
+                config
+                    .raw()
+                    .ecs
+                    .as_ref()
+                    .map_or(0, |ecs| ecs.initial_modes.value as u8),
+            );
+        }
         values[2] = Some(config.raw().read_latency.value as u8);
         if let Some(ap) = &config.raw().auto_precharge {
             values[3] = Some(ap.wr_cycles as u8);
@@ -54,7 +275,21 @@ impl ModeRegisters {
             values[5] = Some(ap.rtp_cycles as u8);
         }
         values[6] = Some(0x12);
-        Self { values }
+        values[7] = Some(0);
+        values[8] = Some(0);
+        values[11] = Some(0);
+        values[14] = Some(0x40);
+        values[15] = Some(0x40);
+        if config.raw().rfm.is_some()
+            || config.raw().ecs.is_some()
+            || config.raw().wdqs_alignment.is_some()
+        {
+            values[8] = Some(0);
+        }
+        Self {
+            values,
+            programming: std::array::from_fn(|_| None),
+        }
     }
     pub fn read(&self, address: u8) -> Result<Option<u8>> {
         self.values
@@ -79,7 +314,8 @@ impl ModeRegisters {
         let violation = Self::assess_write(address, value, config)?;
         let mut next = self.clone();
         if violation.is_none() {
-            next.values[address as usize] = Some(value);
+            next.values[address as usize] = Some(if address == 9 { value & 0x7f } else { value });
+            next.programming[address as usize] = None;
         }
         Ok((next, violation))
     }
@@ -109,6 +345,10 @@ impl ModeRegisters {
                         1
                     } else {
                         0
+                    } | if config.raw().data_parity.is_some() {
+                        0x30
+                    } else {
+                        0
                     } | if config.raw().ca_parity.is_some() {
                         0x40
                     } else {
@@ -123,12 +363,20 @@ impl ModeRegisters {
                 }
             }
             1 => {
-                if !(4..=19).contains(&value) {
-                    return issue(
-                        ReservedEncoding,
-                        "MR1 WL reserved or parity latency unsupported",
-                        None,
-                    );
+                let pl = u64::from(value >> 5);
+                if !(4..=19).contains(&(value & 31)) || pl > 4 {
+                    return issue(ReservedEncoding, "MR1 WL/PL reserved encoding", None);
+                }
+                if let Some(p) = &config.raw().data_parity {
+                    if !(p.latency_min.value..=p.latency_max.value).contains(&pl) {
+                        return issue(
+                            UnsupportedMode,
+                            "MR1 PL outside declared vendor support range",
+                            None,
+                        );
+                    }
+                } else if pl != 0 {
+                    return issue(UnsupportedMode, "data parity latency not configured", None);
                 }
             }
             2 => {
@@ -180,13 +428,147 @@ impl ModeRegisters {
                     );
                 }
             }
+            11 if config.raw().duty_cycle.is_some() => {
+                if !crate::duty_cycle::valid_codes(value) {
+                    return issue(
+                        ReservedEncoding,
+                        "MR11 DCA code 1000 is reserved; Table 23",
+                        None,
+                    );
+                }
+                if value != 0
+                    && config.raw().ck_period_fs
+                        > config
+                            .raw()
+                            .duty_cycle
+                            .as_ref()
+                            .unwrap()
+                            .max_ck_period
+                            .value
+                {
+                    return issue(
+                        BelowMinimum,
+                        "nonzero DCA below fCKDCA; section 6.11.1 Table 93",
+                        None,
+                    );
+                }
+            }
+            7 | 11 if value == 0 => {} // Defined disabled / no-DCA states, also for CA MRS.
+            7 | 11 => {
+                return issue(
+                    UnsupportedMode,
+                    "DWORD loopback/CATTRIP programming and WDQS DCA are not implemented",
+                    None,
+                );
+            }
+            14 | 15 if value & 0x81 == 0 => {} // Numeric VREF; analog receivers are outside the digital model.
+            14 | 15 => {
+                return issue(
+                    ReservedEncoding,
+                    "VREF register RFU bits must be zero",
+                    None,
+                );
+            }
+            8 if value == 0 => {}
+            9 if value == 0 => {}
+            9 if config.raw().data_parity.is_some()
+                || config
+                    .raw()
+                    .features
+                    .iter()
+                    .any(|f| f == "metadata" || f == "on_die_ecc") =>
+            {
+                let supported = u8::from(config.raw().features.iter().any(|f| f == "metadata"))
+                    | (u8::from(config.raw().features.iter().any(|f| f == "on_die_ecc")) << 1)
+                    | if config.raw().features.iter().any(|f| f == "ecc_engine_test") {
+                        12
+                    } else {
+                        0
+                    }
+                    | if config.raw().ecs.is_some() { 0xf0 } else { 0 };
+                if value & !supported != 0 {
+                    return issue(
+                        UnsupportedMode,
+                        "MR9 requested unsupported metadata/ECC mode",
+                        None,
+                    );
+                }
+            }
+            8 if config.raw().rfm.is_some()
+                || config.raw().ecs.is_some()
+                || config.raw().wdqs_alignment.is_some()
+                || config.raw().duty_cycle.is_some() =>
+            {
+                if value & 0x30 != 0
+                    && config
+                        .raw()
+                        .device_identity
+                        .as_ref()
+                        .is_some_and(|id| id.arfm == Some(false))
+                {
+                    return issue(
+                        ReservedEncoding,
+                        "ARFM level bits are RFU when DEVICE_ID.ARFM=0; Table 37",
+                        None,
+                    );
+                }
+                let supported = if config.raw().rfm.is_some() { 0x30 } else { 0 }
+                    | if config.raw().ecs.is_some() { 4 } else { 0 }
+                    | if config.raw().duty_cycle.is_some() {
+                        2
+                    } else {
+                        0
+                    }
+                    | if config.raw().wdqs_alignment.is_some() {
+                        8
+                    } else {
+                        0
+                    };
+                if value & !supported != 0 {
+                    return issue(
+                        UnsupportedMode,
+                        "MR8 training/lockout modes are unsupported",
+                        None,
+                    );
+                }
+                if value & 2 != 0
+                    && config.raw().ck_period_fs
+                        > config
+                            .raw()
+                            .duty_cycle
+                            .as_ref()
+                            .unwrap()
+                            .max_ck_period
+                            .value
+                {
+                    return issue(
+                        BelowMinimum,
+                        "DCM below fCKDCA; section 6.11.2 Table 93",
+                        None,
+                    );
+                }
+                if value & 0x30 != 0
+                    && config
+                        .raw()
+                        .device_identity
+                        .as_ref()
+                        .is_none_or(|id| id.arfm != Some(true))
+                {
+                    return issue(UnsupportedMode, "DEVICE_ID.ARFM support is unknown", None);
+                }
+            }
             _ => return issue(UnimplementedRegister, "mode register not implemented", None),
         }
         Ok(None)
     }
+    pub fn parity_latency(&self) -> Result<u64> {
+        self.read(1)?
+            .map(|v| u64::from(v >> 5))
+            .ok_or("MR1 uninitialized".into())
+    }
     pub fn cycles(&self, address: u8) -> Result<u64> {
         self.read(address)?
-            .map(u64::from)
+            .map(|v| u64::from(if address == 1 { v & 31 } else { v }))
             .ok_or("mode register uninitialized".into())
     }
 }

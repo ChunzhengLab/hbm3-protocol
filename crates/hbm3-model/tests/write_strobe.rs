@@ -91,6 +91,9 @@ fn two_pulse_preamble_eight_beats_postamble_and_core_write() {
         (12 * CK, "w", Command::Write { bank, column: 3 }),
     ] {
         core.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(at),
             commands: vec![CommandInput {
                 id: id.into(),
@@ -106,6 +109,9 @@ fn two_pulse_preamble_eight_beats_postamble_and_core_write() {
         assert_eq!(b.input.beat.value, 100 + i as u32);
         assert_eq!(b.input.beat.known_mask, u32::MAX);
         core.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: b.at,
             commands: vec![],
             writes: vec![b.input],

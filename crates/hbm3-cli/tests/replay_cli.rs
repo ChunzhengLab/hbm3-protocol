@@ -193,3 +193,63 @@ fn same_package_version_with_different_build_identity_is_rejected() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("provenance mismatch"));
     }
 }
+
+#[test]
+fn physical_wsp_mbist_recovery_and_failed_reset_trace_replay_exactly() {
+    for fail in [false, true] {
+        let f = Fixture::new(
+            if fail {
+                "wsp-reset-failure"
+            } else {
+                "wsp-mbist"
+            },
+            false,
+        );
+        let mut input =
+            fs::read_to_string(model().join("scenarios/wsp-mbist-reset-rw.jsonl")).unwrap();
+        if fail {
+            // Deassert reset one ns before the Table 134 minimum.
+            input = input.replace("\"at\":100000000,", "\"at\":99000000,");
+        }
+        fs::write(&f.input, input).unwrap();
+        fs::copy(model().join("profiles/synthetic-wsp.json"), &f.profile).unwrap();
+        let original = Command::new(env!("CARGO_BIN_EXE_hbm3"))
+            .arg("run-wsp")
+            .arg(&f.input)
+            .arg("--profile")
+            .arg(&f.profile)
+            .output()
+            .unwrap();
+        assert_eq!(
+            original.status.success(),
+            !fail,
+            "{}",
+            String::from_utf8_lossy(&original.stderr)
+        );
+        fs::write(&f.trace, &original.stdout).unwrap();
+        verified(f.replay(Some(&f.trace)), !fail);
+        let records: Vec<Value> = String::from_utf8(original.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if fail {
+            assert!(
+                records.last().unwrap()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("tWRSTL")
+            );
+        } else {
+            let beats: Vec<_> = records
+                .iter()
+                .filter(|r| r["event"]["kind"] == "ReadBeatProduced")
+                .collect();
+            assert_eq!(beats.len(), 8);
+            for (i, b) in beats.iter().enumerate() {
+                assert_eq!(b["event"]["beat"]["value"], 200 + i);
+                assert_eq!(b["event"]["beat"]["known_mask"], u32::MAX);
+            }
+        }
+    }
+}

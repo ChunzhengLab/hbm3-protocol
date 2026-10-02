@@ -53,6 +53,9 @@ fn load(port: &mut PortState, wir: u16) -> bool {
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: id.into(),
@@ -318,6 +321,9 @@ fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset
     );
     for index in 0..4 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(104 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -326,6 +332,7 @@ fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset
                 beat: Beat {
                     value: index.into(),
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })
@@ -483,6 +490,9 @@ fn mbist_feature_is_explicit_and_unavailable_channel_preserves_mission_mode() {
     let mut s = Simulator::new(disabled.validate().unwrap());
     assert!(
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(0),
             commands: vec![CommandInput {
                 id: "port".into(),

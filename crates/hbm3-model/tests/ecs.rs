@@ -1,0 +1,684 @@
+//! Completed vendor ECS cycles, §6.9.4, Tables 55–60/129; synthetic timing.
+use hbm3_model::{
+    config::Config,
+    decision::DecisionStatus,
+    device::{BankKey, Command, CommandInput, InputBatch, Simulator, WriteInput},
+    ecc::{ReadOutcome, Severity, SeverityOutput},
+    ecs::Cycle,
+    ieee1500::{Instruction, PortEvent},
+    memory::{Beat, BurstAddress, Metadata},
+    pins::Logic,
+    types::SimTime,
+};
+const CK: u64 = 1_000_000;
+fn config() -> Config {
+    serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap()
+}
+fn address(pc: u8) -> BurstAddress {
+    BurstAddress {
+        channel: 0,
+        pc,
+        sid: 0,
+        bank: 0,
+        row: 0,
+        column: 3,
+    }
+}
+fn bank(pc: u8) -> BankKey {
+    BankKey {
+        pc,
+        sid: 0,
+        bank: 0,
+    }
+}
+fn data(value: u32) -> [Beat; 8] {
+    std::array::from_fn(|i| Beat {
+        value: value + i as u32,
+        known_mask: u32::MAX,
+        metadata: Some(Metadata {
+            value: (i % 4) as u8,
+            known_mask: 3,
+        }),
+    })
+}
+fn batch(at: u64) -> InputBatch {
+    InputBatch {
+        at: SimTime(at * CK),
+        commands: vec![],
+        writes: vec![],
+        parities: vec![],
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+    }
+}
+fn command(s: &mut Simulator, at: u64, id: &str, command: Command) {
+    let mut b = batch(at);
+    b.commands.push(CommandInput {
+        id: id.into(),
+        command,
+    });
+    s.enqueue_batch(b).unwrap();
+    s.run_until(SimTime((at + 2) * CK)).unwrap();
+}
+fn seeded() -> Simulator {
+    seeded_config(config())
+}
+fn seeded_config(c: Config) -> Simulator {
+    let mut s = Simulator::new(c.validate().unwrap());
+    let mut b = batch(0);
+    b.commands.push(CommandInput {
+        id: "mode".into(),
+        command: Command::ModeRegisterSet {
+            address: 9,
+            value: 0x73,
+        },
+    });
+    s.enqueue_batch(b).unwrap();
+    for pc in 0..2 {
+        let mut b = batch(12 + u64::from(pc) * 2);
+        b.commands.push(CommandInput {
+            id: format!("act{pc}"),
+            command: Command::Activate {
+                bank: bank(pc),
+                row: 0,
+            },
+        });
+        s.enqueue_batch(b).unwrap();
+        let mut b = batch(24 + u64::from(pc) * 2);
+        b.commands.push(CommandInput {
+            id: format!("w{pc}"),
+            command: Command::WriteAuto {
+                bank: bank(pc),
+                column: 3,
+            },
+        });
+        s.enqueue_batch(b).unwrap();
+        for i in 0..8 {
+            let mut b = batch(0);
+            b.at = SimTime((28 + u64::from(pc) * 2) * CK + u64::from(i) * CK / 4);
+            b.writes.push(WriteInput {
+                transfer: format!("w{pc}"),
+                index: i,
+                beat: data(100)[i as usize],
+            });
+            s.enqueue_batch(b).unwrap();
+        }
+    }
+    s.run_until(SimTime(80 * CK)).unwrap();
+    s.drain_observations();
+    s
+}
+fn result(
+    s: &mut Simulator,
+    ref_at: u64,
+    id: &str,
+    severity: Severity,
+    corrected: Option<[Beat; 8]>,
+    pc: u8,
+) {
+    command(s, ref_at, &format!("ref{id}"), Command::RefreshAll { pc });
+    let mut b = batch(ref_at + 5);
+    b.ecs_cycles.push(Cycle {
+        id: id.into(),
+        trigger: format!("ref{id}"),
+        started: SimTime(ref_at * CK),
+        address: address(pc),
+        severity,
+        corrected,
+        source: "synthetic vendor codeword result".into(),
+    });
+    s.enqueue_batch(b).unwrap();
+    s.run_until(SimTime((ref_at + 40) * CK)).unwrap();
+}
+fn load(s: &mut Simulator, at: u64, opcode: u16) -> u64 {
+    let mut time = at * CK;
+    port(
+        s,
+        time,
+        PortEvent::Rising {
+            select_wir: true,
+            capture: false,
+            shift: false,
+            input: Logic::Zero,
+        },
+    );
+    time += 1;
+    for i in 0..13 {
+        let e = PortEvent::Rising {
+            select_wir: true,
+            capture: false,
+            shift: true,
+            input: if opcode & (1 << i) == 0 {
+                Logic::Zero
+            } else {
+                Logic::One
+            },
+        };
+        let mut b = batch(0);
+        b.at = SimTime(time);
+        b.commands.push(CommandInput {
+            id: format!("wir{time}"),
+            command: Command::TestPort { event: e },
+        });
+        s.enqueue_batch(b).unwrap();
+        s.run_until(SimTime(time)).unwrap();
+        time += 1;
+    }
+    let mut b = batch(0);
+    b.at = SimTime(time);
+    b.commands.push(CommandInput {
+        id: format!("update{time}"),
+        command: Command::TestPort {
+            event: PortEvent::Falling {
+                select_wir: true,
+                update: true,
+            },
+        },
+    });
+    s.enqueue_batch(b).unwrap();
+    s.run_until(SimTime(time)).unwrap();
+    time += 1;
+    port(
+        s,
+        time,
+        PortEvent::Rising {
+            select_wir: false,
+            capture: false,
+            shift: false,
+            input: Logic::Zero,
+        },
+    );
+    time + 1
+}
+fn port(s: &mut Simulator, time: u64, event: PortEvent) {
+    let mut b = batch(0);
+    b.at = SimTime(time);
+    b.commands.push(CommandInput {
+        id: format!("port{time}"),
+        command: Command::TestPort { event },
+    });
+    s.enqueue_batch(b).unwrap();
+    s.run_until(SimTime(time)).unwrap();
+}
+fn capture(s: &mut Simulator, time: u64) {
+    port(
+        s,
+        time,
+        PortEvent::Rising {
+            select_wir: false,
+            capture: true,
+            shift: false,
+            input: Logic::Zero,
+        },
+    );
+}
+fn shift(s: &mut Simulator, time: u64, width: usize) -> Vec<Logic> {
+    (0..width)
+        .map(|i| {
+            port(
+                s,
+                time + i as u64,
+                PortEvent::Rising {
+                    select_wir: false,
+                    capture: false,
+                    shift: true,
+                    input: Logic::Zero,
+                },
+            );
+            s.inspect().test_port.serial_out
+        })
+        .collect()
+}
+#[test]
+fn refab_scrubs_correctable_data_and_metadata_but_ue_ne_do_not_write_back() {
+    let mut s = seeded();
+    result(&mut s, 100, "ces", Severity::Ces, Some(data(200)), 0);
+    assert_eq!(s.read_memory(address(0)), data(200));
+    assert_eq!(s.read_memory(address(1)), data(100));
+    assert_eq!(s.inspect().ecs.counters[0].current, 1);
+    assert!(s.inspect().ecs.logs[0].is_none());
+    result(&mut s, 200, "cem", Severity::Cem, Some(data(300)), 0);
+    assert_eq!(s.read_memory(address(0)), data(300));
+    assert_eq!(s.inspect().ecs.counters[0].current, 1);
+    result(&mut s, 300, "ue", Severity::Ue, None, 0);
+    result(&mut s, 400, "ne", Severity::Ne, None, 0);
+    assert_eq!(s.read_memory(address(0)), data(300));
+    assert_eq!(
+        s.inspect().ecs.logs[0].as_ref().unwrap().severity,
+        Severity::Ue
+    );
+    assert_eq!(
+        s.read_memory_evidence(address(0))[0]
+            .ecc
+            .as_ref()
+            .unwrap()
+            .severity,
+        Severity::Cem
+    );
+}
+#[test]
+fn cem_disabled_keeps_array_and_missing_corrected_data_is_unknown() {
+    let mut s = seeded();
+    command(
+        &mut s,
+        90,
+        "disable_cem",
+        Command::ModeRegisterSet {
+            address: 9,
+            value: 0x33,
+        },
+    );
+    result(&mut s, 110, "cem", Severity::Cem, Some(data(900)), 0);
+    assert_eq!(s.read_memory(address(0)), data(100));
+    result(&mut s, 210, "ces", Severity::Ces, None, 0);
+    assert!(s.read_memory(address(0)).iter().all(|b| b.known_mask == 0));
+    assert!(
+        s.read_memory_evidence(address(0))
+            .iter()
+            .all(|e| !e.unknown.is_empty())
+    );
+}
+#[test]
+fn threshold_current_previous_period_scope_and_log_priority_are_independent() {
+    let mut s = seeded();
+    result(&mut s, 100, "a", Severity::Ces, Some(data(200)), 0);
+    result(&mut s, 200, "b", Severity::Ces, Some(data(300)), 0);
+    assert_eq!(s.inspect().ecs.logs[0].as_ref().unwrap().cycle, "b");
+    result(&mut s, 300, "c", Severity::Cem, Some(data(400)), 0);
+    result(&mut s, 400, "d", Severity::Ces, Some(data(500)), 0);
+    assert_eq!(s.inspect().ecs.logs[0].as_ref().unwrap().cycle, "c");
+    result(&mut s, 500, "e", Severity::Cem, Some(data(600)), 0);
+    assert_eq!(s.inspect().ecs.logs[0].as_ref().unwrap().cycle, "e");
+    result(&mut s, 600, "f", Severity::Ces, Some(data(700)), 1);
+    assert!(s.inspect().ecs.logs[1].is_none());
+    s.run_until(SimTime(1100 * CK)).unwrap();
+    assert_eq!(s.inspect().ecs.counters[0].previous, 3);
+    assert_eq!(s.inspect().ecs.counters[0].current, 0);
+    result(&mut s, 1200, "g", Severity::Ces, Some(data(800)), 0);
+    assert_eq!(s.inspect().ecs.counters[0].current, 1);
+    assert_eq!(
+        s.inspect().ecs.logs[0].as_ref().unwrap().severity,
+        Severity::Cem
+    );
+    s.run_until(SimTime(2100 * CK)).unwrap();
+    assert_eq!(s.inspect().ecs.counters[0].previous, 1);
+}
+#[test]
+fn mode_change_requires_reset_and_ecsres_is_self_clearing_without_clearing_counts() {
+    let mut s = seeded();
+    result(&mut s, 100, "a", Severity::Ces, Some(data(200)), 0);
+    let c = Command::ModeRegisterSet {
+        address: 9,
+        value: 0x33,
+    };
+    assert_eq!(
+        s.evaluate(
+            SimTime(200 * CK),
+            &CommandInput {
+                id: "change".into(),
+                command: c.clone()
+            }
+        )
+        .unwrap()
+        .decision
+        .status,
+        DecisionStatus::NeedsAction
+    );
+    command(
+        &mut s,
+        200,
+        "reset",
+        Command::ModeRegisterSet {
+            address: 9,
+            value: 0xb3,
+        },
+    );
+    assert_eq!(s.mode_register(9).unwrap(), Some(0x33));
+    assert!(!s.inspect().ecs.modes_locked);
+    assert_eq!(s.inspect().ecs.counters[0].current, 1);
+    assert!(s.inspect().ecs.logs.iter().all(Option::is_none));
+    result(&mut s, 220, "b", Severity::Cem, Some(data(400)), 0);
+    assert_eq!(s.read_memory(address(0)), data(200));
+}
+#[test]
+fn ieee1500_log_capture_shift_and_auto_reset_preserve_captured_data() {
+    let mut s = seeded();
+    result(&mut s, 100, "a", Severity::Ue, None, 0);
+    result(&mut s, 200, "b", Severity::Cem, Some(data(300)), 1);
+    command(
+        &mut s,
+        250,
+        "auto",
+        Command::ModeRegisterSet {
+            address: 8,
+            value: 4,
+        },
+    );
+    let t = load(&mut s, 270, 0x18);
+    assert_eq!(
+        s.inspect().test_port.instruction,
+        Instruction::EcsErrorLog { channel_select: 0 }
+    );
+    capture(&mut s, t);
+    assert!(s.inspect().ecs.logs.iter().all(Option::is_none));
+    let bits = shift(&mut s, t + 1, 216);
+    let word = |index: usize| {
+        bits[index * 27..(index + 1) * 27]
+            .iter()
+            .enumerate()
+            .fold(0u32, |v, (b, x)| v | u32::from(*x == Logic::One) << b)
+    };
+    assert_eq!(word(0), 1 | (2 << 1) | (3 << 3));
+    assert_eq!(word(1), 1 | (3 << 1) | (3 << 3));
+    assert!(bits[54..].iter().all(|b| *b == Logic::Zero));
+    // Wrapper reset does not clear the ECS log or the error counter.
+    result(&mut s, 350, "c", Severity::Ue, None, 0);
+    port(&mut s, 400 * CK, PortEvent::Reset);
+    assert_eq!(s.inspect().ecs.logs[0].as_ref().unwrap().cycle, "c");
+}
+#[test]
+fn snapshot_preserves_period_pending_log_and_shift_frontier() {
+    let mut s = seeded();
+    result(&mut s, 100, "a", Severity::Ue, None, 0);
+    let t = load(&mut s, 200, 0x18);
+    capture(&mut s, t);
+    let prefix = shift(&mut s, t + 1, 9);
+    assert_eq!(prefix.len(), 9);
+    let mut restored =
+        Simulator::from_snapshot_bytes(&s.snapshot_bytes("ecs").unwrap(), "ecs").unwrap();
+    assert_eq!(
+        shift(&mut s, t + 10, 207),
+        shift(&mut restored, t + 10, 207)
+    );
+    s.run_until(SimTime(1100 * CK)).unwrap();
+    restored.run_until(SimTime(1100 * CK)).unwrap();
+    assert_eq!(s.inspect().ecs, restored.inspect().ecs);
+}
+#[test]
+fn self_refresh_cycles_scrub_while_active_and_ordinary_read_uses_modeled_threshold() {
+    let mut s = seeded();
+    command(&mut s, 100, "sr", Command::SelfRefreshEnter);
+    for (t, id) in [(105, "a"), (205, "b")] {
+        let mut b = batch(t);
+        b.ecs_cycles.push(Cycle {
+            id: id.into(),
+            trigger: "sr".into(),
+            started: SimTime((t - 5) * CK),
+            address: address(0),
+            severity: Severity::Ces,
+            corrected: Some(data(200)),
+            source: "synthetic vendor SRF cycle".into(),
+        });
+        s.enqueue_batch(b).unwrap();
+        s.run_until(SimTime(t * CK)).unwrap();
+    }
+    assert_eq!(s.inspect().ecs.counters[0].current, 2);
+    command(&mut s, 250, "exit", Command::SelfRefreshExit);
+    command(
+        &mut s,
+        310,
+        "act",
+        Command::Activate {
+            bank: bank(0),
+            row: 0,
+        },
+    );
+    command(
+        &mut s,
+        322,
+        "read",
+        Command::Read {
+            bank: bank(0),
+            column: 3,
+        },
+    );
+    let mut b = batch(327);
+    b.ecc_reads.push(ReadOutcome {
+        transfer: "read".into(),
+        severity: Severity::Ces,
+        output: Some(data(200)),
+        ces_above_threshold: None,
+        source: "synthetic READ engine".into(),
+    });
+    s.enqueue_batch(b).unwrap();
+    s.run_until(SimTime(340 * CK)).unwrap();
+    let sev: Vec<SeverityOutput> = s
+        .drain_observations()
+        .into_iter()
+        .filter(|o| o.kind == "ReadSeverityProduced")
+        .map(|o| serde_json::from_str(&o.detail).unwrap())
+        .collect();
+    assert_eq!(sev.len(), 8);
+    assert!(
+        sev[4..]
+            .iter()
+            .all(|s| s.value == [Logic::One, Logic::Zero])
+    );
+}
+#[test]
+fn invalid_or_duplicate_cycles_are_atomic_and_do_not_scrub_or_log() {
+    let s = seeded();
+    for kind in 0..8 {
+        let mut model =
+            Simulator::from_snapshot_bytes(&s.snapshot_bytes("ecs").unwrap(), "ecs").unwrap();
+        command(&mut model, 100, "ref", Command::RefreshAll { pc: 0 });
+        let mut cycle = Cycle {
+            id: "bad".into(),
+            trigger: "ref".into(),
+            started: SimTime(100 * CK),
+            address: address(0),
+            severity: Severity::Ces,
+            corrected: Some(data(999)),
+            source: "synthetic".into(),
+        };
+        let mut b = batch(105);
+        match kind {
+            0 => cycle.address.pc = 1,
+            1 => cycle.started = SimTime(90 * CK),
+            2 => cycle.address.column = 4,
+            3 => cycle.severity = Severity::Ue,
+            4 => b.ecs_cycles.push(cycle.clone()),
+            5 => b.at = SimTime(111 * CK),
+            6 => cycle.source.clear(),
+            _ => {
+                cycle.severity = Severity::Unknown;
+                cycle.corrected = None;
+            }
+        }
+        b.ecs_cycles.push(cycle);
+        model.enqueue_batch(b).unwrap();
+        assert!(model.run_until(SimTime(111 * CK)).is_err());
+        assert_eq!(model.read_memory(address(0)), data(100));
+        assert_eq!(model.inspect().ecs.counters[0].current, 0);
+        assert!(model.inspect().ecs.logs.iter().all(Option::is_none));
+    }
+}
+
+#[test]
+fn ecs_refab_keeps_refresh_credit_and_mbist_invalidates_log_without_false_completion() {
+    let mut c = config();
+    let mut interval = c.ecs.as_ref().unwrap().period.clone();
+    interval.value = 1000 * CK;
+    c.refresh_accounting = Some(hbm3_model::config::RefreshAccountingConfig {
+        interval,
+        epoch_fs: 0,
+    });
+    let mut s = seeded_config(c);
+    result(&mut s, 100, "a", Severity::Ue, None, 0);
+    assert!(
+        s.inspect()
+            .refresh_obligations
+            .iter()
+            .filter(|o| o.bank.pc == 0)
+            .all(|o| o.serviced == 1)
+    );
+    assert!(
+        s.inspect()
+            .refresh_obligations
+            .iter()
+            .filter(|o| o.bank.pc == 1)
+            .all(|o| o.serviced == 0)
+    );
+    load(&mut s, 200, 6);
+    assert!(!s.inspect().ecs.logs_known);
+    let t = load(&mut s, 220, 0x18);
+    capture(&mut s, t);
+    assert!(shift(&mut s, t + 1, 54).iter().all(|v| *v == Logic::X));
+    s.run_until(SimTime(1100 * CK)).unwrap();
+    assert!(
+        !s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "EcsCounterPeriod")
+    );
+}
+
+#[test]
+fn vendor_cycles_from_one_refab_can_cover_distinct_accesses() {
+    let mut s = seeded();
+    command(
+        &mut s,
+        84,
+        "act-extra",
+        Command::Activate {
+            bank: bank(0),
+            row: 0,
+        },
+    );
+    command(
+        &mut s,
+        96,
+        "write-extra",
+        Command::WriteAuto {
+            bank: bank(0),
+            column: 4,
+        },
+    );
+    for index in 0..8 {
+        let mut b = batch(0);
+        b.at = SimTime(100 * CK + u64::from(index) * CK / 4);
+        b.writes.push(WriteInput {
+            transfer: "write-extra".into(),
+            index,
+            beat: data(300)[index as usize],
+        });
+        s.enqueue_batch(b).unwrap();
+    }
+    s.run_until(SimTime(140 * CK)).unwrap();
+    command(&mut s, 160, "ref", Command::RefreshAll { pc: 0 });
+    let mut b = batch(165);
+    for column in [3, 4] {
+        let mut address = address(0);
+        address.column = column;
+        b.ecs_cycles.push(Cycle {
+            id: format!("cycle{column}"),
+            trigger: "ref".into(),
+            started: SimTime(160 * CK),
+            address,
+            severity: Severity::Ces,
+            corrected: Some(data(u32::from(column) * 100)),
+            source: "synthetic vendor-selected distinct accesses; no universal scan order".into(),
+        });
+    }
+    s.enqueue_batch(b).unwrap();
+    s.run_until(SimTime(165 * CK)).unwrap();
+    assert_eq!(s.inspect().ecs.counters[0].current, 2);
+    assert_eq!(s.inspect().ecs.logs[0].as_ref().unwrap().address.column, 4);
+}
+
+#[test]
+fn scan_deadline_runs_without_engine_inputs_and_never_certifies_unobserved_coverage() {
+    let mut c = config();
+    let mut interval = c.ecs.as_ref().unwrap().period.clone();
+    interval.value = 500 * CK;
+    c.ecs.as_mut().unwrap().refresh_interval = Some(interval);
+    let mut s = Simulator::new(c.validate().unwrap());
+    s.run_until(SimTime(1000 * CK - 1)).unwrap();
+    assert!(s.diagnostics().is_empty());
+    assert!(s.inspect().ecs.last_scan.is_empty());
+    s.run_until(SimTime(1000 * CK)).unwrap();
+    assert_eq!(s.diagnostics().len(), 2);
+    assert!(
+        s.inspect()
+            .ecs
+            .last_scan
+            .iter()
+            .all(|a| a.refab_required == Some(2)
+                && a.refab_supply_met == Some(false)
+                && !a.logical_accesses_complete
+                && !a.vendor_codeword_coverage_checked)
+    );
+    assert!(s.diagnostics().iter().all(|d| d.kind
+        == hbm3_model::response::DiagnosticKind::EcsSupply
+        && d.evidence_complete
+        && !d.rules[0].parameters.is_empty()));
+}
+#[test]
+fn average_supply_allows_bursts_and_duplicate_access_does_not_inflate_coverage() {
+    let mut c = config();
+    let mut interval = c.ecs.as_ref().unwrap().period.clone();
+    interval.value = 500 * CK;
+    c.ecs.as_mut().unwrap().refresh_interval = Some(interval);
+    let mut s = seeded_config(c);
+    result(&mut s, 100, "a", Severity::Ces, Some(data(200)), 0);
+    result(&mut s, 200, "b", Severity::Ces, Some(data(300)), 0);
+    // A gap longer than tECSint is allowed if the full-period supply is sufficient.
+    s.run_until(SimTime(1000 * CK)).unwrap();
+    let view = s.inspect().ecs;
+    let pc0 = view
+        .last_scan
+        .iter()
+        .find(|a| a.pc == 0 && a.sid == 0)
+        .unwrap();
+    assert_eq!(pc0.refab_supply_met, Some(true));
+    assert_eq!(pc0.accesses_seen, 1);
+    assert_eq!(pc0.accesses_required, 1 << 22);
+    assert!(!pc0.logical_accesses_complete);
+    assert_eq!(
+        s.diagnostics()
+            .iter()
+            .filter(|d| d.kind == hbm3_model::response::DiagnosticKind::EcsSupply)
+            .count(),
+        1
+    );
+}
+#[test]
+fn srf_excludes_external_refab_opportunity_time_and_snapshot_preserves_scan_witnesses() {
+    let mut c = config();
+    let mut interval = c.ecs.as_ref().unwrap().period.clone();
+    interval.value = 500 * CK;
+    c.ecs.as_mut().unwrap().refresh_interval = Some(interval);
+    let mut s = seeded_config(c);
+    result(&mut s, 100, "a", Severity::Ne, None, 0);
+    result(&mut s, 200, "b", Severity::Ne, None, 1);
+    command(&mut s, 300, "sre", Command::SelfRefreshEnter);
+    let mut restored =
+        Simulator::from_snapshot_bytes(&s.snapshot_bytes("ecs-scan").unwrap(), "ecs-scan").unwrap();
+    s.run_until(SimTime(1000 * CK)).unwrap();
+    restored.run_until(SimTime(1000 * CK)).unwrap();
+    assert_eq!(s.inspect().ecs, restored.inspect().ecs);
+    assert!(
+        s.inspect()
+            .ecs
+            .last_scan
+            .iter()
+            .all(|a| a.refab_required == Some(1) && a.refab_supply_met == Some(true))
+    );
+    assert!(s.diagnostics().is_empty());
+}
+
+#[test]
+fn scan_supply_report_pause_keeps_effects_and_resume_has_no_duplicate_diagnostic() {
+    let mut c = config();
+    let mut interval = c.ecs.as_ref().unwrap().period.clone();
+    interval.value = 1000 * CK;
+    c.ecs.as_mut().unwrap().refresh_interval = Some(interval);
+    let mut s = Simulator::new(c.validate().unwrap());
+    s.set_report_policy(hbm3_model::response::ReportPolicy::Pause);
+    assert!(s.run_until(SimTime(1000 * CK)).is_err());
+    assert!(s.inspect().paused_after_report.is_some());
+    assert_eq!(s.inspect().ecs.scan.unwrap().start, SimTime(1000 * CK));
+    s.set_report_policy(hbm3_model::response::ReportPolicy::Continue);
+    s.resume_after_report().unwrap();
+    s.run_until(SimTime(1000 * CK)).unwrap();
+    assert_eq!(s.diagnostics().len(), 2);
+}

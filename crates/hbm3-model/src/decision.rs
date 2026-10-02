@@ -59,6 +59,8 @@ pub enum Evidence {
     ModeRegister(crate::registers::RegisterViolation),
     RefreshRound(crate::refresh::RoundViolation),
     RefreshAccounting(crate::refresh::AccountingViolation),
+    RefreshManagement(crate::rfm::RaaViolation),
+    RefreshManagementLevelChange(crate::rfm::RaaLevelChangeViolation),
     Initialization(crate::lifecycle::CommandReadiness),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,7 @@ pub enum Domain {
     ModeRegisters,
     RefreshRounds,
     RefreshAccounting,
+    RefreshManagement,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandDecision {

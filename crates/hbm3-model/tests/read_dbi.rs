@@ -20,6 +20,7 @@ fn data(value: u32) -> ReadPinAction {
     ReadPinAction::Data(Beat {
         value,
         known_mask: u32::MAX,
+        ..Default::default()
     })
 }
 
@@ -93,6 +94,7 @@ fn unknown_byte_never_invents_a_dbi_choice_and_disabled_outputs_are_high_z() {
             ReadPinAction::Data(Beat {
                 value: 0,
                 known_mask: !0xff,
+                ..Default::default()
             }),
         ],
     )

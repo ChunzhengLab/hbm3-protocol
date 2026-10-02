@@ -32,6 +32,9 @@ fn input(id: &str, command: Command) -> CommandInput {
 }
 fn batch(at: u64, candidate: CommandInput) -> InputBatch {
     InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![candidate],
         writes: vec![],
@@ -74,6 +77,9 @@ fn write_setup(automatic: bool) -> Simulator {
     );
     for index in 0..8 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(104 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -82,6 +88,7 @@ fn write_setup(automatic: bool) -> Simulator {
                 beat: Beat {
                     value: index.into(),
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })

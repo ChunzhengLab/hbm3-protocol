@@ -207,3 +207,99 @@ fn pin_mrs_uses_core_tmrd_and_does_not_latch_rejected_rl() {
     assert_eq!(s.mode_register(1).unwrap(), Some(6));
     assert_eq!(s.mode_register(2).unwrap(), Some(6));
 }
+
+#[test]
+fn pin_mr8_arfm_override_and_rfm_use_the_same_core_and_survive_partial_mrs_snapshot() {
+    let mut c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-arfm.json")).unwrap();
+    c.features.retain(|f| f != "mbist");
+    c.device_identity.as_mut().unwrap().rfm = Some(false);
+    c.device_identity.as_mut().unwrap().rfm_levels[0] = None;
+    let mut s = ActPinSession::with_columns(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "ARFM Table 36/37 pin fixture".into(),
+    )
+    .unwrap();
+    s.advance(
+        SimTime(0),
+        &[drive("CK_t".into(), false), drive("CK_c".into(), true)],
+    )
+    .unwrap();
+    let b = BankKey {
+        pc: 0,
+        sid: 0,
+        bank: 0,
+    };
+    let act = Catalog::embedded()
+        .unwrap()
+        .encode(
+            "0000",
+            Address {
+                channel: 0,
+                pc: 0,
+                sid: 0,
+                bank: 0,
+                row: 7,
+            },
+        )
+        .unwrap();
+    for half in 2..=166 {
+        let at = half * CK / 2;
+        let mut row = [true; 10];
+        match half {
+            24..=26 => row = act[(half - 24) as usize],
+            80 => {
+                row = [false; 10];
+                row[0] = true;
+            }
+            104 | 164 => {
+                row = [false; 10];
+                row[2] = true;
+            }
+            _ => {}
+        }
+        let col = match half {
+            2..=3 => mrs(8, 0x30)[(half - 2) as usize],
+            140..=141 => mrs(8, 0)[(half - 140) as usize],
+            _ => [true; 8],
+        };
+        let mut updates: Vec<_> = row
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| drive(format!("R{i}"), b))
+            .collect();
+        updates.extend(
+            col.into_iter()
+                .enumerate()
+                .map(|(i, b)| drive(format!("C{i}"), b)),
+        );
+        s.advance(SimTime(at - 20_000), &updates).unwrap();
+        s.advance(
+            SimTime(at),
+            &[
+                drive("CK_t".into(), half % 2 == 0),
+                drive("CK_c".into(), half % 2 != 0),
+            ],
+        )
+        .unwrap();
+        if half == 2 || half == 141 {
+            let bytes = s.snapshot_bytes("arfm-pin").unwrap();
+            s = ActPinSession::from_snapshot_bytes(&bytes, "arfm-pin").unwrap();
+            assert_eq!(bytes, s.snapshot_bytes("arfm-pin").unwrap());
+        }
+        s.advance(SimTime(at + 10_000), &[]).unwrap();
+        if half == 26 {
+            assert_eq!(s.inspect_core().raa.unwrap().counts, vec![(b, 1)]);
+        }
+        if half == 105 {
+            assert_eq!(s.bank(b), BankState::Refreshing { until: 62 * CK });
+            assert_eq!(s.mode_register(8).unwrap(), Some(0x30));
+            assert!(s.inspect_core().raa.unwrap().counts.is_empty());
+        }
+    }
+    assert_eq!(s.mode_register(8).unwrap(), Some(0));
+    assert!(!s.inspect_core().raa.unwrap().required);
+    assert_eq!(s.bank(b), BankState::Idle);
+}

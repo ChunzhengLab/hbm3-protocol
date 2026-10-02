@@ -40,6 +40,7 @@ pub struct CaParity {
     ck_fs: u64,
     report_delay: Parameter,
     enabled: bool,
+    suspended: bool,
     mode_update: Option<(SimTime, bool)>,
     rising: Option<(SampleFrame, bool)>,
     pulses: BTreeMap<SimTime, [i32; 2]>,
@@ -57,6 +58,7 @@ impl CaParity {
             ck_fs,
             report_delay,
             enabled,
+            suspended: false,
             mode_update: None,
             rising: None,
             pulses: BTreeMap::new(),
@@ -84,6 +86,22 @@ impl CaParity {
         // A later MRS supersedes a transition that has not completed; an
         // unchanged CAPAR bit does not restart its pending tMOD interval.
         self.mode_update = Some((SimTime(effective), enabled));
+        Ok(())
+    }
+    /// WDR programming uses tUPDMRS in the independent WRCK domain (§13.5.13).
+    pub(crate) fn wrapper_mode_change(
+        &mut self,
+        start: SimTime,
+        enabled: bool,
+        update_delay_fs: u64,
+    ) -> Result<()> {
+        let requested = self.mode_update.map_or(self.enabled, |(_, value)| value);
+        if requested != enabled {
+            self.mode_update = Some((
+                start.checked_add(crate::types::SimDuration(update_delay_fs))?,
+                enabled,
+            ));
+        }
         Ok(())
     }
     fn enabled_at(&mut self, at: SimTime) -> bool {
@@ -117,6 +135,9 @@ impl CaParity {
         Ok(report)
     }
     fn apply_frame(&mut self, frame: SampleFrame) -> Result<Option<CaParityReport>> {
+        if self.suspended {
+            return Ok(None);
+        }
         if frame.edge == Edge::Rising {
             let enabled = self.enabled_at(frame.at);
             self.rising = Some((frame, enabled));
@@ -138,6 +159,14 @@ impl CaParity {
             let enabled = self.enabled_at(cycle);
             (vec![frame], enabled)
         };
+        self.assess_cycle(cycle, frames, enabled)
+    }
+    fn assess_cycle(
+        &mut self,
+        cycle: SimTime,
+        frames: Vec<SampleFrame>,
+        enabled: bool,
+    ) -> Result<Option<CaParityReport>> {
         if frames.iter().any(|frame| frame.lanes.len() != 20) {
             return Err("CA parity requires R[9:0], C[7:0], ARFU and APAR".into());
         }
@@ -257,9 +286,40 @@ impl CaParity {
     pub fn drain_outputs(&mut self) -> Vec<CaParityOutput> {
         std::mem::take(&mut self.outputs)
     }
+    /// Suspension preserves MR0 and its transition. A final active rising
+    /// edge remains evidence even when tCPDED ends before its falling edge.
+    pub(crate) fn suspend(&mut self, at: SimTime) -> Result<Option<CaParityReport>> {
+        let report = if let Some((frame, enabled)) = self.rising.take() {
+            if frame.at < at {
+                self.assess_cycle(frame.at, vec![frame], enabled)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.advance_outputs(at);
+        self.suspended = true;
+        self.pulses.clear();
+        let cycles = self.pending.keys().copied().collect();
+        self.pending.clear();
+        self.active = [0, 0];
+        self.level = Logic::Zero;
+        self.outputs.push(CaParityOutput {
+            at,
+            value: Logic::Zero,
+            cycles,
+        });
+        Ok(report)
+    }
+    pub(crate) fn resume(&mut self) {
+        self.rising = None;
+        self.suspended = false;
+    }
     /// Functional reset cancels pending reports and drives AERR LOW (§6.4.1).
     pub fn reset(&mut self, at: SimTime) {
         self.enabled = false;
+        self.suspended = false;
         self.mode_update = None;
         self.rising = None;
         self.pulses.clear();

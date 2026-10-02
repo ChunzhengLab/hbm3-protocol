@@ -27,6 +27,7 @@ fn first_read_byte_stagger_unknown_bits_and_release() {
             &[ReadPinAction::Data(Beat {
                 value: u32::MAX,
                 known_mask: !1,
+                ..Default::default()
             })],
         )
         .unwrap();
@@ -46,6 +47,7 @@ fn later_read_holds_last_data_until_history_reset() {
         &[ReadPinAction::Data(Beat {
             value: u32::MAX,
             known_mask: u32::MAX,
+            ..Default::default()
         })],
     )
     .unwrap();

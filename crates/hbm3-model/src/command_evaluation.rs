@@ -26,6 +26,8 @@ pub(super) fn migrated(command: &Command) -> bool {
             | Command::ModeRegisterSet { .. }
             | Command::RefreshBank { .. }
             | Command::RefreshAll { .. }
+            | Command::RefreshManagementAll { .. }
+            | Command::RefreshManagementBank { .. }
             | Command::SelfRefreshEnter
             | Command::SelfRefreshExit
             | Command::SelfRefreshHold
@@ -63,8 +65,10 @@ impl Simulator {
     pub fn state_version(&self) -> Result<String> {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"hbm3-command-view-11");
+        hash.update(b"hbm3-command-view-33");
         hash.update(bincode::serialize(&self.test_port).map_err(|e| e.to_string())?);
+        hash.update(bincode::serialize(&self.ecs.modes_locked).map_err(|e| e.to_string())?);
+        hash.update(bincode::serialize(&self.ecc_test.pairs).map_err(|e| e.to_string())?);
         hash.update(
             bincode::serialize(&(
                 &self.config,
@@ -84,6 +88,7 @@ impl Simulator {
         );
         hash.update(
             bincode::serialize(&(
+                &self.raa,
                 &self.history,
                 &self.contracts,
                 self.stopped,
@@ -93,6 +98,7 @@ impl Simulator {
                 &self.refresh_rounds,
                 &self.refresh_accounting,
                 &self.mrs_windows,
+                &self.wrapper_mode_update,
                 self.self_refresh_entered,
                 self.self_refresh_exited,
                 self.power_down_entered,
@@ -212,10 +218,13 @@ impl Simulator {
             gate(
                 &mut out,
                 S::NeedsAction,
-                "MBIST requires functional reset",
+                &format!("{} requires functional reset", access.instruction),
                 "JESD238B.01 section 13.6; Table 133",
                 None,
-                "interface state is undefined after MBIST; perform functional reset before mission-mode commands",
+                format!(
+                    "interface state is undefined after {}; perform functional reset before mission-mode commands",
+                    access.instruction
+                ),
                 vec![Cause::Command {
                     operation: access.operation.clone(),
                     start: access.at,
@@ -224,12 +233,81 @@ impl Simulator {
             out.finish();
             return Ok((out, PreparedCommand::default()));
         }
+        if matches!(
+            self.test_port.instruction,
+            crate::ieee1500::Instruction::ChannelId {
+                channel_select: 0 | 0x1f
+            }
+        ) {
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "CHANNEL_ID is active",
+                "JESD238B.01 sections 13.5.9,13.6; Table 133",
+                None,
+                "unload CHANNEL_ID before mission-mode operation",
+                vec![],
+            );
+            out.finish();
+            return Ok((out, PreparedCommand::default()));
+        }
+        if let Some(deadline) = self.test_port.channel_id_output.deadline
+            && issued.start < deadline.0
+        {
+            gate(
+                &mut out,
+                S::BlockedUntil,
+                "CHANNEL_ID outputs returning to default",
+                "JESD238B.01 section 13.5.9; Table 134 tOZCHN",
+                Some(deadline.0),
+                "DWORD outputs have not returned to functional mode",
+                vec![],
+            );
+        }
         out.coverage.evaluated_domains.extend([
             Domain::Initialization,
             Domain::BankState,
             Domain::CommandIntervals,
             Domain::DataFactsAndResources,
         ]);
+        if !automatic
+            && !matches!(issued.command, Command::RowNop | Command::ColumnNop)
+            && let Some(update) = &self.wrapper_mode_update
+        {
+            let parameter = &self
+                .config
+                .raw()
+                .mode_register_port
+                .as_ref()
+                .unwrap()
+                .update_delay;
+            let ready = Self::add(update.start.0, parameter.value)?;
+            if issued.start >= update.start.0 && issued.start < ready {
+                gate(
+                    &mut out,
+                    S::BlockedUntil,
+                    "tUPDMRS",
+                    "JESD238B.01 section 13.5.13; Table 134 note 14",
+                    Some(ready),
+                    "mode-register WDR update not yet valid for mission commands",
+                    vec![Cause::Command {
+                        operation: update.operation.clone(),
+                        start: update.start,
+                    }],
+                );
+                out.blockers.last_mut().unwrap().rule.parameters.push(
+                    crate::contracts::ParameterBinding {
+                        name: "tUPDMRS".into(),
+                        value: parameter.value,
+                        unit: parameter.unit,
+                        origin: crate::contracts::ParameterOrigin::Profile {
+                            field: "mode_register_port.update_delay".into(),
+                            evidence: Some(parameter.evidence.clone()),
+                        },
+                    },
+                );
+            }
+        }
         self.assess_lifecycle(issued, &mut out);
         self.assess_bus(issued, !forecast, &mut out)?;
         self.assess_power(issued, &mut out)?;
@@ -239,7 +317,63 @@ impl Simulator {
             &[Family::Core, Family::Mrs, Family::Refresh],
         )?;
         let states = self.state_contract(issued)?;
-        let mut active_row = None;
+        // Both MR8 training modes declare the same command families, with
+        // their own exit bit and source. Automatic PRE is an already committed
+        // internal effect; an incoming RD/WR with AP is still a column command.
+        for (bit, rule, source) in [
+            (2, "DCM command set", "JESD238B.01 section 6.11.2"),
+            (
+                8,
+                "WDQS alignment command set",
+                "JESD238B.01 section 6.1.1 step 1",
+            ),
+        ] {
+            if issued.mr8.is_none_or(|v| v & bit == 0) {
+                continue;
+            }
+            let allowed = (automatic && matches!(issued.command, Command::Precharge { .. }))
+                || matches!(
+                    issued.command,
+                    Command::RowNop
+                        | Command::ColumnNop
+                        | Command::RefreshAll { .. }
+                        | Command::RefreshBank { .. }
+                        | Command::RefreshManagementAll { .. }
+                        | Command::RefreshManagementBank { .. }
+                )
+                || matches!(issued.command,Command::ModeRegisterSet {address:8,value} if value&bit==0);
+            if !allowed {
+                gate(
+                    &mut out,
+                    S::NeedsAction,
+                    rule,
+                    source,
+                    None,
+                    "training permits REF/RFM, RNOP/CNOP and MRS to clear its mode bit",
+                    vec![],
+                );
+            }
+        }
+        let test_mode = crate::ecc_test::enabled(issued.mr9);
+        if test_mode {
+            // RNOP is the inactive row bus in pin mode, not an additional test operation.
+            let allowed = matches!(
+                issued.command,
+                Command::ColumnNop | Command::RowNop | Command::Read { .. } | Command::Write { .. }
+            ) || matches!(issued.command,Command::ModeRegisterSet {address:9,value} if value&4==0);
+            if !allowed || automatic {
+                gate(
+                    &mut out,
+                    S::NeedsAction,
+                    "ECC test command set",
+                    "JESD238B.01 section 6.9.6; Figure 77 notes 1-3,13",
+                    None,
+                    "ECC test allows plain WR/RD, CNOP and MRS to disable ECCTM; row bus remains RNOP",
+                    vec![],
+                );
+            }
+        }
+        let mut active_row = test_mode.then_some(0);
         for requirement in states.requirements {
             let (state, projected, certain) =
                 self.project_bank(requirement.bank, requirement.at, forecast, &mut out)?;
@@ -361,7 +495,7 @@ impl Simulator {
         }
         let mut plan = if matches!(issued.command, Command::Read { .. } | Command::Write { .. }) {
             active_row
-                .map(|row| self.compile_column(issued, row, automatic))
+                .map(|row| self.compile_column(issued, row, automatic && !test_mode))
                 .transpose()?
         } else {
             None
@@ -431,6 +565,27 @@ impl Simulator {
             data: plan,
             ..PreparedCommand::default()
         };
+        if test_mode && let Some(plan) = &proposed.data {
+            let mut test = self.ecc_test.clone();
+            if let Err(detail) = test.accept(
+                &issued.id,
+                plan.address,
+                plan.is_write(),
+                issued.mr9.unwrap(),
+            ) {
+                gate(
+                    &mut out,
+                    S::NeedsAction,
+                    "ECC test WR-RD pairing",
+                    "JESD238B.01 section 6.9.6; Figure 77 note 1",
+                    None,
+                    detail,
+                    vec![],
+                );
+            } else {
+                proposed.ecc_test = Some(test);
+            }
+        }
         self.assess_control(issued, &mut out, &mut proposed)?;
         if forecast {
             self.assess_pending(issued, &mut out, proposed.refresh_accounting.as_ref())?;
@@ -573,7 +728,9 @@ impl Simulator {
         out: &mut CommandDecision,
     ) -> Result<()> {
         out.coverage.evaluated_domains.push(Domain::CommandBus);
-        let grid = self.command_grid(&issued.command);
+        // Perceived RNOP changes effects, not the received opcode's edge rule.
+        let received = issued.received_command.as_ref().unwrap_or(&issued.command);
+        let grid = self.command_grid(received);
         if !issued.start.is_multiple_of(grid) {
             gate(
                 out,
@@ -586,7 +743,7 @@ impl Simulator {
             );
             return Ok(());
         }
-        let (column, slots) = self.command_slots(&issued.command, issued.start)?;
+        let (column, slots) = self.command_slots(received, issued.start)?;
         if matches!(issued.command, Command::ModeRegisterSet { .. }) {
             for &at in &slots {
                 if let Some(claim) = self.slots.get(&(false, at))
@@ -669,12 +826,14 @@ impl Simulator {
                                 | Command::Precharge { .. }
                                 | Command::RefreshBank { .. }
                                 | Command::RefreshAll { .. }
+                                | Command::RefreshManagementAll { .. }
+                                | Command::RefreshManagementBank { .. }
                         ) && (bank_of(&prior.command).is_some_and(|b| b.pc == pc)
-                            || matches!(prior.command, Command::RefreshAll { pc: p } if pc == p))
+                            || matches!(prior.command, Command::RefreshAll { pc: p } | Command::RefreshManagementAll { pc: p } if pc == p))
                     }
                     Command::Precharge { bank } => {
                         bank_of(&prior.command) == Some(bank)
-                            || matches!(prior.command, Command::RefreshAll { pc } if pc == bank.pc)
+                            || matches!(prior.command, Command::RefreshAll { pc } | Command::RefreshManagementAll { pc } if pc == bank.pc)
                     }
                     _ => false,
                 };
@@ -842,9 +1001,10 @@ impl Simulator {
                             self.ck() + self.ck() / 2
                         },
                     ),
-                    Command::RefreshAll { .. } | Command::RefreshBank { .. } => {
-                        (prior.start, self.ck())
-                    }
+                    Command::RefreshAll { .. }
+                    | Command::RefreshBank { .. }
+                    | Command::RefreshManagementAll { .. }
+                    | Command::RefreshManagementBank { .. } => (prior.start, self.ck()),
                     _ => continue,
                 };
                 let until = Self::add(reference, delay)?;
@@ -881,7 +1041,7 @@ impl Simulator {
         let (column, slots) = self.command_slots(&issued.command, issued.start)?;
         let end = *slots.last().ok_or("command without slots")?;
         let targets = self.affected_banks(&issued.command)?;
-        for (&(time, _, _), event) in self.queue.range(..=(end, u8::MAX, u64::MAX)) {
+        for (&(time, _, _), event) in self.queue.range(..=(end, i8::MAX, u64::MAX)) {
             let inputs: Vec<_> = match event {
                 Event::Batch(batch) => batch
                     .commands

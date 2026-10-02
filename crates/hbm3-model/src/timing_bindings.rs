@@ -27,8 +27,10 @@ pub(crate) fn events(
         Command::Read { .. } | Command::ReadAuto { .. } => K::ReadStart,
         Command::Write { .. } | Command::WriteAuto { .. } => K::WriteStart,
         Command::Precharge { .. } | Command::PrechargeAll { .. } => K::Precharge,
-        Command::RefreshBank { .. } => K::RefreshBank,
-        Command::RefreshAll { .. } => K::RefreshAll,
+        // §6.3.2.7 gives RFM the corresponding REF separation/period rules.
+        // This alias applies only to timing, never to refresh debt or rounds.
+        Command::RefreshBank { .. } | Command::RefreshManagementBank { .. } => K::RefreshBank,
+        Command::RefreshAll { .. } | Command::RefreshManagementAll { .. } => K::RefreshAll,
         Command::ModeRegisterSet { .. } => K::ModeRegisterSet,
         Command::PowerDownEnter => K::PowerDownEnter,
         Command::PowerDownExit => K::PowerDownExit,
@@ -259,6 +261,9 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
             let Some(refresh) = &c.raw().refresh else {
                 return Ok(rules);
             };
+            for to in [K::RefreshAll, K::RefreshBank] {
+                rules.push(configured(c, Timing::Rc, K::Activate, to, R::SameBank)?);
+            }
             for to in [
                 K::Activate,
                 K::ReadStart,

@@ -41,6 +41,9 @@ fn bank() -> BankKey {
 }
 fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(t * CK),
         commands: vec![CommandInput {
             id: id.into(),
@@ -189,6 +192,9 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
             issue(&mut s, 12, "w", write);
             for index in 0..8 {
                 s.enqueue_batch(InputBatch {
+                    ecc_reads: vec![],
+                    ecs_cycles: vec![],
+                    parities: vec![],
                     at: SimTime(16 * CK + u64::from(index) * CK / 4),
                     commands: vec![],
                     writes: vec![WriteInput {
@@ -197,6 +203,7 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
                         beat: Beat {
                             value: 100 + u32::from(index),
                             known_mask: u32::MAX,
+                            ..Default::default()
                         },
                     }],
                 })

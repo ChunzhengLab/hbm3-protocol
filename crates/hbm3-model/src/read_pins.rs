@@ -14,8 +14,24 @@ pub enum ReadPinAction {
     PreconditionEven,
     Data(Beat),
     Release,
+    LowPower,
+    Wake,
+    ParityPrecondition,
+    Parity(Logic),
+    ParityRelease,
+    Derr(Logic),
+    AlignmentMode(bool),
+    AlignmentResult(Logic),
+    DcmMode(bool),
+    DcmResult(Logic),
     ResetHistory,
     ReadDbi(bool),
+    ReadMetadata(bool),
+    ReadSeverity(bool),
+    Severity([Logic; 2]),
+    InterfaceUndefined,
+    InterfaceDefault,
+    ChannelIdentification(bool),
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadPinSnapshot {
@@ -25,10 +41,20 @@ pub struct ReadPinSnapshot {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReadPinBus {
     bus: PinBus,
-    last: Beat,
+    encoder: crate::dbi::DbiEncoder,
+    last_parity: Logic,
+    normal_derr: Logic,
+    alignment: bool,
+    dcm: bool,
+    low_power: bool,
     initialized: bool,
     rdbi: bool,
-    last_dbi: [Logic; 4],
+    metadata: bool,
+    last_metadata: [Logic; 2],
+    severity: bool,
+    last_severity: [Logic; 2],
+    interface_undefined: bool,
+    channel_identification: Option<bool>,
 }
 impl ReadPinBus {
     pub fn new() -> Result<Self> {
@@ -37,18 +63,29 @@ impl ReadPinBus {
                 [
                     ("RDQS_t".into(), Direction::Output),
                     ("RDQS_c".into(), Direction::Output),
+                    ("DPAR".into(), Direction::Bidirectional),
+                    ("DERR".into(), Direction::Output),
                 ]
                 .into_iter()
                 .chain((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)))
-                .chain((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional))),
+                .chain((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional)))
+                .chain((0..2).map(|i| (format!("ECC{i}"), Direction::Bidirectional)))
+                .chain((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional))),
             )?,
-            last: Beat {
-                value: 0,
-                known_mask: u32::MAX,
-            },
+            encoder: Default::default(),
+            last_parity: Logic::X,
+            normal_derr: Logic::Zero,
+            alignment: false,
+            dcm: false,
+            low_power: false,
             initialized: false,
             rdbi: false,
-            last_dbi: [Logic::Zero; 4],
+            metadata: false,
+            last_metadata: [Logic::Zero; 2],
+            severity: false,
+            last_severity: [Logic::Zero; 2],
+            interface_undefined: false,
+            channel_identification: None,
         })
     }
     pub fn inspect(&self, pin: &str) -> Result<&ResolvedPin> {
@@ -73,17 +110,44 @@ impl ReadPinBus {
     ) -> Result<ReadPinSnapshot> {
         if controller.iter().any(|d| {
             d.driver != Driver::Controller
-                || (!d.pin.starts_with("DQ") && !d.pin.starts_with("DBI"))
+                || (!d.pin.starts_with("DQ")
+                    && !d.pin.starts_with("DBI")
+                    && d.pin != "DPAR"
+                    && !d.pin.starts_with("ECC")
+                    && !d.pin.starts_with("SEV"))
         }) {
-            return Err("external READ bus updates must be controller DQ/DBI drives".into());
+            return Err(
+                "external READ bus updates must be controller DQ/DBI/ECC/SEV/DPAR drives".into(),
+            );
         }
         let mut device = BTreeMap::new();
         if !self.initialized {
             device.insert("RDQS_t".into(), Logic::Zero);
             device.insert("RDQS_c".into(), Logic::One);
+            device.insert("DERR".into(), Logic::Zero);
         }
         for action in actions {
             match action {
+                ReadPinAction::InterfaceUndefined => {
+                    self.interface_undefined = true;
+                    self.channel_identification = None;
+                }
+                ReadPinAction::InterfaceDefault => {
+                    self.interface_undefined = false;
+                    self.channel_identification = None;
+                    self.encoder = Default::default();
+                    self.normal_derr = Logic::Zero;
+                    device.insert("RDQS_t".into(), Logic::Zero);
+                    device.insert("RDQS_c".into(), Logic::One);
+                    device.insert("DERR".into(), Logic::Zero);
+                    for name in dword_pins() {
+                        device.insert(name, Logic::Z);
+                    }
+                }
+                ReadPinAction::ChannelIdentification(high) => {
+                    self.interface_undefined = false;
+                    self.channel_identification = Some(*high);
+                }
                 ReadPinAction::Rdqs(edge) => {
                     device.insert(
                         "RDQS_t".into(),
@@ -104,17 +168,34 @@ impl ReadPinBus {
                 }
                 ReadPinAction::PreconditionOdd | ReadPinAction::PreconditionEven => {
                     let odd = matches!(action, ReadPinAction::PreconditionOdd);
-                    for (lane, value) in drive_dword(self.last).into_iter().enumerate() {
+                    for (lane, value) in drive_dword(self.encoder.last).into_iter().enumerate() {
                         if (lane / 8) % 2 == usize::from(odd) {
                             device.insert(format!("DQ{lane}"), value);
                         }
                     }
+                    let lane = usize::from(odd);
+                    device.insert(
+                        format!("SEV{lane}"),
+                        if self.severity {
+                            self.last_severity[lane]
+                        } else {
+                            Logic::Z
+                        },
+                    );
+                    device.insert(
+                        format!("ECC{lane}"),
+                        if self.metadata {
+                            self.last_metadata[lane]
+                        } else {
+                            Logic::Z
+                        },
+                    );
                     for byte in 0..4 {
                         if byte % 2 == usize::from(odd) {
                             device.insert(
                                 format!("DBI{byte}"),
                                 if self.rdbi {
-                                    self.last_dbi[byte]
+                                    self.encoder.last_dbi[byte]
                                 } else {
                                     Logic::Z
                                 },
@@ -123,63 +204,133 @@ impl ReadPinBus {
                     }
                 }
                 ReadPinAction::Data(beat) => {
-                    let mut encoded = *beat;
-                    if self.rdbi {
-                        for byte in 0..4 {
-                            let shift = byte * 8;
-                            let mask = 0xffu32 << shift;
-                            let comparable =
-                                (self.last.known_mask & beat.known_mask & mask) >> shift;
-                            let fixed = (((self.last.value ^ beat.value) >> shift) & comparable)
-                                .count_ones();
-                            let uncertain = 8 - comparable.count_ones();
-                            let mut choice = None;
-                            let mut ambiguous = false;
-                            for count in fixed..=fixed + uncertain {
-                                for prior in [false, true] {
-                                    if self.last_dbi[byte]
-                                        .known()
-                                        .is_some_and(|known| known != prior)
-                                    {
-                                        continue;
-                                    }
-                                    let invert = count > 4 || (count == 4 && prior);
-                                    if choice.is_some_and(|previous| previous != invert) {
-                                        ambiguous = true;
-                                    }
-                                    choice = Some(invert);
-                                }
-                            }
-                            if ambiguous {
-                                encoded.known_mask &= !mask;
-                                encoded.value &= !mask;
-                                self.last_dbi[byte] = Logic::X;
-                            } else {
-                                let invert = choice.unwrap();
-                                self.last_dbi[byte] = if invert { Logic::One } else { Logic::Zero };
-                                if invert {
-                                    encoded.value ^= mask & encoded.known_mask;
-                                }
-                            }
-                            device.insert(format!("DBI{byte}"), self.last_dbi[byte]);
-                        }
-                    } else {
-                        self.last_dbi = [Logic::Zero; 4];
-                        for byte in 0..4 {
-                            device.insert(format!("DBI{byte}"), Logic::Z);
-                        }
+                    if self.metadata {
+                        self.last_metadata = beat.metadata.unwrap_or_default().logic();
                     }
-                    self.last = encoded;
+                    for lane in 0..2 {
+                        device.insert(
+                            format!("ECC{lane}"),
+                            if self.metadata {
+                                self.last_metadata[lane]
+                            } else {
+                                Logic::Z
+                            },
+                        );
+                    }
+                    let (encoded, dbi) = self.encoder.encode(*beat, self.rdbi);
+                    for (byte, value) in dbi.into_iter().enumerate() {
+                        device.insert(
+                            format!("DBI{byte}"),
+                            if self.rdbi { value } else { Logic::Z },
+                        );
+                    }
                     for (lane, value) in drive_dword(encoded).into_iter().enumerate() {
                         device.insert(format!("DQ{lane}"), value);
                     }
                 }
-                ReadPinAction::Release => {
+                ReadPinAction::Release | ReadPinAction::LowPower => {
+                    if matches!(action, ReadPinAction::LowPower) {
+                        self.low_power = true;
+                        self.normal_derr = Logic::Zero;
+                        device.insert("RDQS_t".into(), Logic::Zero);
+                        device.insert("RDQS_c".into(), Logic::One);
+                        device.insert("DERR".into(), Logic::Zero);
+                        device.insert("DPAR".into(), Logic::Z);
+                    }
+                    for lane in 0..2 {
+                        device.insert(format!("SEV{lane}"), Logic::Z);
+                    }
+                    for lane in 0..2 {
+                        device.insert(format!("ECC{lane}"), Logic::Z);
+                    }
                     for lane in 0..32 {
                         device.insert(format!("DQ{lane}"), Logic::Z);
                     }
                     for byte in 0..4 {
                         device.insert(format!("DBI{byte}"), Logic::Z);
+                    }
+                }
+                ReadPinAction::Wake => {
+                    self.low_power = false;
+                    self.normal_derr = Logic::Zero;
+                    device.insert(
+                        "DERR".into(),
+                        if self.dcm || self.alignment {
+                            Logic::X
+                        } else {
+                            Logic::Zero
+                        },
+                    );
+                }
+                ReadPinAction::ParityPrecondition => {
+                    device.insert("DPAR".into(), self.last_parity);
+                }
+                ReadPinAction::Parity(value) => {
+                    self.last_parity = *value;
+                    device.insert("DPAR".into(), *value);
+                }
+                ReadPinAction::ParityRelease => {
+                    device.insert("DPAR".into(), Logic::Z);
+                }
+                ReadPinAction::Derr(value) => {
+                    self.normal_derr = *value;
+                    if !self.low_power && !self.alignment && !self.dcm {
+                        device.insert("DERR".into(), *value);
+                    }
+                }
+                ReadPinAction::AlignmentMode(enabled) => {
+                    self.alignment = *enabled;
+                    if !self.low_power && (*enabled || !self.dcm) {
+                        device.insert(
+                            "DERR".into(),
+                            if *enabled { Logic::X } else { self.normal_derr },
+                        );
+                    }
+                }
+                ReadPinAction::AlignmentResult(value) => {
+                    if !self.low_power && self.alignment && !self.dcm {
+                        device.insert("DERR".into(), *value);
+                    }
+                }
+                ReadPinAction::DcmMode(enabled) => {
+                    self.dcm = *enabled;
+                    if !self.low_power && (*enabled || !self.alignment) {
+                        device.insert(
+                            "DERR".into(),
+                            if *enabled { Logic::X } else { self.normal_derr },
+                        );
+                    }
+                }
+                ReadPinAction::DcmResult(value) => {
+                    if !self.low_power && self.dcm {
+                        device.insert("DERR".into(), *value);
+                    }
+                }
+                ReadPinAction::ReadSeverity(enabled) => {
+                    self.severity = *enabled;
+                    if !enabled {
+                        for lane in 0..2 {
+                            device.insert(format!("SEV{lane}"), Logic::Z);
+                        }
+                    }
+                }
+                ReadPinAction::Severity(values) => {
+                    if self.severity {
+                        self.last_severity = *values;
+                    }
+                    for (lane, value) in values.iter().enumerate() {
+                        device.insert(
+                            format!("SEV{lane}"),
+                            if self.severity { *value } else { Logic::Z },
+                        );
+                    }
+                }
+                ReadPinAction::ReadMetadata(enabled) => {
+                    self.metadata = *enabled;
+                    if !enabled {
+                        for lane in 0..2 {
+                            device.insert(format!("ECC{lane}"), Logic::Z);
+                        }
                     }
                 }
                 ReadPinAction::ReadDbi(enabled) => {
@@ -191,13 +342,24 @@ impl ReadPinBus {
                     }
                 }
                 ReadPinAction::ResetHistory => {
-                    self.last_dbi = [Logic::Zero; 4];
-                    self.last = Beat {
-                        value: 0,
-                        known_mask: u32::MAX,
-                    }
+                    self.encoder = Default::default();
+                    self.last_parity = Logic::X;
+                    self.last_metadata = [Logic::Zero; 2];
+                    self.last_severity = [Logic::Zero; 2];
                 }
             }
+        }
+        if self.interface_undefined {
+            for name in dword_pins().chain(["RDQS_t", "RDQS_c", "DERR"].map(str::to_owned)) {
+                device.insert(name, Logic::X);
+            }
+        } else if let Some(high) = self.channel_identification {
+            for name in dword_pins() {
+                device.insert(name, if high { Logic::One } else { Logic::Z });
+            }
+            device.insert("RDQS_t".into(), Logic::Zero);
+            device.insert("RDQS_c".into(), Logic::One);
+            device.insert("DERR".into(), Logic::Zero);
         }
         let mut updates = controller.to_vec();
         updates.extend(device.into_iter().map(|(pin, value)| PinDrive {
@@ -209,4 +371,12 @@ impl ReadPinBus {
         self.initialized = true;
         Ok(ReadPinSnapshot { at, pins })
     }
+}
+fn dword_pins() -> impl Iterator<Item = String> {
+    (0..32)
+        .map(|i| format!("DQ{i}"))
+        .chain((0..4).map(|i| format!("DBI{i}")))
+        .chain((0..2).map(|i| format!("ECC{i}")))
+        .chain((0..2).map(|i| format!("SEV{i}")))
+        .chain(Some("DPAR".into()))
 }

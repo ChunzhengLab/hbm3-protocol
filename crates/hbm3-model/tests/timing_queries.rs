@@ -22,6 +22,9 @@ fn input(id: &str, command: Command) -> CommandInput {
 }
 fn issue(s: &mut Simulator, at: u64, command: CommandInput) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![command],
         writes: vec![],
@@ -345,6 +348,9 @@ fn interval_query_does_not_pretend_to_validate_state_or_invalid_addresses() {
         assert!(query_error.contains("not enabled"));
         assert_eq!(
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(100 * CK),
                 commands: vec![candidate],
                 writes: vec![]

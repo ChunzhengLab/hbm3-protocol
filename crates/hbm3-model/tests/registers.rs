@@ -57,6 +57,9 @@ fn config() -> Config {
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: id.into(),
@@ -79,6 +82,12 @@ fn mr5_is_rtp_mr6_is_driver_and_reserved_codes_reject() {
     let mut m = ModeRegisters::preinitialized(&c);
     m.write(5, 4, &c).unwrap();
     m.write(6, 0x12, &c).unwrap();
+    // Disabled loopback and zero DCA are ordinary CA MRS values, even
+    // without MODE_REGISTER_DUMP_SET or a duty-cycle engine.
+    for address in [7, 11] {
+        m.write(address, 0, &c).unwrap();
+        assert_eq!(m.read(address).unwrap(), Some(0));
+    }
     assert_eq!(m.read(5).unwrap(), Some(4));
     assert_eq!(m.read(6).unwrap(), Some(0x12));
     for (address, value) in [
@@ -90,7 +99,7 @@ fn mr5_is_rtp_mr6_is_driver_and_reserved_codes_reject() {
         (4, 64),
         (5, 16),
         (6, 0xff),
-        (7, 0),
+        (7, 1),
     ] {
         assert!(m.write(address, value, &c).is_err());
     }

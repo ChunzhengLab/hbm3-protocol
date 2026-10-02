@@ -82,7 +82,7 @@ fn status(model: &ActPinSession, driver: &DriverState, out: &mut impl Write) -> 
         json!({"type":"status","external_until":driver.last,
         "confirmed_until":model.confirmed_until(),"next_at":next(model,driver),
         "remaining_batches":driver.remaining.len(),"requested_until":driver.until,
-        "finished":driver.last==Some(driver.until),"stopped":model.stopped(),"aerr":model.aerr(),"pending_ca_reports":model.pending_ca_reports(),"core":model.inspect_core()}),
+        "finished":driver.last==Some(driver.until),"stopped":model.stopped(),"aerr":model.aerr(),"wso":model.wso(),"pending_ca_reports":model.pending_ca_reports(),"core":model.inspect_core()}),
     )
 }
 fn session(
@@ -106,13 +106,29 @@ fn session(
                     continue;
                 };
                 // Equal-time external drives must reach sampling before closing hold.
-                let drives = if driver.remaining.front().is_some_and(|b| b.at == at) {
-                    driver.remaining.pop_front().unwrap().drives
+                let batch = driver
+                    .remaining
+                    .front()
+                    .is_some_and(|b| b.at == at)
+                    .then(|| driver.remaining.pop_front().unwrap());
+                let result = if let Some(batch) = batch {
+                    model.advance_with_power(
+                        at,
+                        &batch.drives,
+                        &batch.ecc_reads,
+                        &batch.ecs_cycles,
+                        batch.power_stable,
+                    )
                 } else {
-                    Vec::new()
+                    model.advance(at, &[])
                 };
-                let result = model.advance(at, &drives);
                 driver.last = Some(at);
+                for output in model.drain_wso() {
+                    emit(
+                        &mut out,
+                        json!({"type":"wso","observed_at":at,"output":output}),
+                    )?;
+                }
                 for event in model.drain_observations() {
                     emit(
                         &mut out,

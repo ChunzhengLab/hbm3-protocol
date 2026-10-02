@@ -32,6 +32,19 @@ pub struct PhysicalWriteFault {
     pub dqss_fs: i64,
     pub source: String,
 }
+impl PhysicalWriteFault {
+    pub(crate) fn message(&self) -> String {
+        match self.kind {
+            StrobeFaultKind::MissingEdge => format!(
+                "missing WDQS edge at {} fs",
+                self.expected_at.unwrap_or(self.detected_at).0
+            ),
+            StrobeFaultKind::UnexpectedPhase => "unexpected WDQS phase or polarity".into(),
+            StrobeFaultKind::ExtraEdge => "extra WDQS edge after WRITE train".into(),
+            StrobeFaultKind::InvalidDifferential => "invalid differential WDQS".into(),
+        }
+    }
+}
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeConfig {
     pub ck: SimDuration,
@@ -47,6 +60,8 @@ pub struct ReceivedWriteBeat {
     pub confirmed_at: SimTime,
     pub input: WriteInput,
     pub lane_reports: Vec<SampleReport>,
+    #[serde(default)]
+    pub metadata_reports: Vec<SampleReport>,
 }
 /// Produced from the receiver's exact schedule, never recomputed by consumers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -60,19 +75,35 @@ pub(crate) struct WriteSampleDeclaration {
 pub(crate) struct WriteEdgeDeclaration {
     pub operation: String,
     pub edges: Vec<(SimTime, Edge)>,
+    pub data_last_edge: SimTime,
     pub samples: Vec<WriteSampleDeclaration>,
     pub source: String,
+    pub timing: WriteStrobeConfig,
+}
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReceivedWriteParity {
+    pub at: SimTime,
+    pub confirmed_at: SimTime,
+    pub input: crate::data_parity::WriteParityInput,
+    pub report: SampleReport,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeBatch {
     pub beats: Vec<ReceivedWriteBeat>,
+    pub parities: Vec<ReceivedWriteParity>,
     pub completed: bool,
+    pub edge: Option<Edge>,
+    pub invalid_clock: bool,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeReceiver {
     sampler: ClockedSampler,
     config: WriteStrobeConfig,
     wdbi: bool,
+    metadata: bool,
+    parity_latency: Option<u8>,
+    parity_slots: std::collections::BTreeMap<SimTime, (String, u8)>,
+    data_dbi: std::collections::BTreeMap<(String, u8), [crate::pins::Logic; 4]>,
     first_edge: SimTime,
     expected: std::collections::BTreeMap<SimTime, Edge>,
     data_slots: std::collections::BTreeMap<SimTime, (String, u8)>,
@@ -82,9 +113,7 @@ pub struct WriteStrobeReceiver {
     stopped: bool,
     contracts: std::collections::BTreeMap<String, (SimTime, SimTime)>,
     last_fault: Option<PhysicalWriteFault>,
-    confirmed_before_fault: Vec<ReceivedWriteBeat>,
     declarations: Vec<WriteEdgeDeclaration>,
-    confirmed_edges: Vec<(SimTime, Edge)>,
 }
 impl WriteStrobeReceiver {
     pub fn new(transfer: String, command_at: SimTime, config: WriteStrobeConfig) -> Result<Self> {
@@ -96,6 +125,28 @@ impl WriteStrobeReceiver {
         config: WriteStrobeConfig,
         wdbi: bool,
     ) -> Result<Self> {
+        Self::new_with_parity(transfer, command_at, config, wdbi, None)
+    }
+    pub fn new_with_parity(
+        transfer: String,
+        command_at: SimTime,
+        config: WriteStrobeConfig,
+        wdbi: bool,
+        parity_latency: Option<u8>,
+    ) -> Result<Self> {
+        Self::new_with_metadata(transfer, command_at, config, wdbi, parity_latency, false)
+    }
+    pub fn new_with_metadata(
+        transfer: String,
+        command_at: SimTime,
+        config: WriteStrobeConfig,
+        wdbi: bool,
+        parity_latency: Option<u8>,
+        metadata: bool,
+    ) -> Result<Self> {
+        if parity_latency.is_some_and(|pl| pl > 4) {
+            return Err("reserved WRITE parity latency".into());
+        }
         if transfer.trim().is_empty()
             || config.ck.0 == 0
             || !config.ck.0.is_multiple_of(4)
@@ -128,7 +179,11 @@ impl WriteStrobeReceiver {
             return Err("WDQS preamble predates WRITE".into());
         }
         let end = first
-            .checked_add((config.ck.0 / 4).checked_mul(15).ok_or("burst overflow")?)
+            .checked_add(
+                (config.ck.0 / 4)
+                    .checked_mul(15 + u64::from(parity_latency.unwrap_or(0)) * 4)
+                    .ok_or("burst overflow")?,
+            )
             .ok_or("burst overflow")?;
         end.checked_add(config.hold.0).ok_or("hold overflow")?;
         let mut definitions = vec![
@@ -140,6 +195,14 @@ impl WriteStrobeReceiver {
         let mut lanes: Vec<_> = (0..32).map(|i| format!("DQ{i}")).collect();
         if wdbi {
             lanes.extend((0..4).map(|i| format!("DBI{i}")));
+        }
+        definitions.extend((0..2).map(|i| (format!("ECC{i}"), Direction::Bidirectional)));
+        if metadata {
+            lanes.extend((0..2).map(|i| format!("ECC{i}")));
+        }
+        definitions.push(("DPAR".into(), Direction::Bidirectional));
+        if parity_latency.is_some() {
+            lanes.push("DPAR".into());
         }
         let sampler = ClockedSampler::new(
             PinBus::new(definitions)?,
@@ -153,7 +216,8 @@ impl WriteStrobeReceiver {
                 source: config.source.clone(),
             },
         )?;
-        let expected: std::collections::BTreeMap<SimTime, Edge> = (0..16)
+        let expected: std::collections::BTreeMap<SimTime, Edge> = (0..16
+            + u64::from(parity_latency.unwrap_or(0)) * 4)
             .map(|i| {
                 (
                     SimTime(first + i * (config.ck.0 / 4)),
@@ -173,25 +237,52 @@ impl WriteStrobeReceiver {
                 )
             })
             .collect();
+        let parity_slots: std::collections::BTreeMap<_, _> = if let Some(pl) = parity_latency {
+            (0..8u8)
+                .map(|i| {
+                    (
+                        SimTime(
+                            first
+                                + config.ck.0 * u64::from(pl)
+                                + (u64::from(i) + 4) * config.ck.0 / 4,
+                        ),
+                        (transfer.clone(), i),
+                    )
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
         let declaration = WriteEdgeDeclaration {
             operation: transfer.clone(),
+            data_last_edge: SimTime(first + 15 * config.ck.0 / 4),
             edges: expected.iter().map(|(at, edge)| (*at, *edge)).collect(),
             samples: data_slots
                 .iter()
-                .map(|(at, (_, index))| WriteSampleDeclaration {
-                    index: *index,
-                    at: *at,
+                .map(|(at, (_, index))| (*index, *at))
+                .chain(
+                    parity_slots
+                        .iter()
+                        .map(|(at, (_, index))| (*index + 8, *at)),
+                )
+                .map(|(index, at)| WriteSampleDeclaration {
+                    index,
+                    at,
                     setup_fs: config.setup.0,
                     hold_until: SimTime(at.0 + config.hold.0),
                 })
                 .collect(),
-            source: config.source.clone(),
+            source: format!("JESD238B.01 §6.4.2/Figures 62–63; {}", config.source),
+            timing: config.clone(),
         };
         Ok(Self {
             declarations: vec![declaration],
-            confirmed_edges: vec![],
             sampler,
             wdbi,
+            metadata,
+            parity_latency,
+            parity_slots,
+            data_dbi: Default::default(),
             config,
             first_edge: SimTime(first),
             expected,
@@ -202,7 +293,6 @@ impl WriteStrobeReceiver {
                 (SimTime(first), SimTime(end)),
             )]),
             last_fault: None,
-            confirmed_before_fault: vec![],
             frontier: None,
             completed: false,
             stopped: false,
@@ -215,8 +305,14 @@ impl WriteStrobeReceiver {
         if self.stopped || self.completed || self.ids.contains(&transfer) {
             return Err("closed train or duplicate WRITE transfer".into());
         }
-        let candidate =
-            Self::new_with_dbi(transfer.clone(), command_at, self.config.clone(), self.wdbi)?;
+        let candidate = Self::new_with_metadata(
+            transfer.clone(),
+            command_at,
+            self.config.clone(),
+            self.wdbi,
+            self.parity_latency,
+            self.metadata,
+        )?;
         if self.frontier.is_some_and(|at| candidate.first_edge <= at)
             || candidate.first_edge.0.abs_diff(self.first_edge.0) % self.config.ck.0 != 0
         {
@@ -236,6 +332,14 @@ impl WriteStrobeReceiver {
         {
             return Err("conflicting WRITE strobe polarity".into());
         }
+        if candidate
+            .parity_slots
+            .keys()
+            .any(|at| self.parity_slots.contains_key(at))
+        {
+            return Err("overlapping WRITE parity slots".into());
+        }
+        self.parity_slots.extend(candidate.parity_slots);
         self.declarations.extend(candidate.declarations);
         self.expected.extend(candidate.expected);
         self.data_slots.extend(candidate.data_slots);
@@ -246,12 +350,6 @@ impl WriteStrobeReceiver {
 
     pub(crate) fn take_declarations(&mut self) -> Vec<WriteEdgeDeclaration> {
         std::mem::take(&mut self.declarations)
-    }
-    pub(crate) fn take_confirmed_edges(&mut self) -> Vec<(SimTime, Edge)> {
-        std::mem::take(&mut self.confirmed_edges)
-    }
-    pub(crate) fn take_confirmed_before_fault(&mut self) -> Vec<ReceivedWriteBeat> {
-        std::mem::take(&mut self.confirmed_before_fault)
     }
     pub fn last_fault(&self) -> Option<&PhysicalWriteFault> {
         self.last_fault.as_ref()
@@ -318,31 +416,32 @@ impl WriteStrobeReceiver {
             .expected
             .first_key_value()
             .map(|(at, edge)| (*at, *edge));
-        self.advance_with_edge(at, drives, expected)
+        self.advance_inner(at, drives, expected, true)
     }
-    /// Integrated pin execution obtains the authoritative pending edge from
-    /// the common ledger. The local schedule is a producer/append cache only.
-    pub(crate) fn advance_with_edge(
+    /// Integrated execution samples only. The common ledger independently
+    /// assesses its declared obligations, including ticks without any drives.
+    pub(crate) fn sample_managed(
+        &mut self,
+        at: SimTime,
+        drives: &[PinDrive],
+    ) -> Result<WriteStrobeBatch> {
+        self.advance_inner(at, drives, None, false)
+    }
+    fn advance_inner(
         &mut self,
         at: SimTime,
         drives: &[PinDrive],
         expected: Option<(SimTime, Edge)>,
+        check_contract: bool,
     ) -> Result<WriteStrobeBatch> {
-        if expected
-            != self
-                .expected
-                .first_key_value()
-                .map(|(at, edge)| (*at, *edge))
-        {
-            return Err("internal: WRITE edge schedule diverged from common obligation".into());
-        }
         if self.stopped {
             return Err("WRITE strobe receiver stopped".into());
         }
         let batch = self.sampler.advance(at, drives)?;
         self.frontier = Some(at);
         let mut beats = Vec::new();
-        for frame in batch.frames {
+        let mut parities = Vec::new();
+        for mut frame in batch.frames {
             if let Some((transfer, index)) = self.data_slots.remove(&frame.at) {
                 let mut beat = Beat::default();
                 for (lane, report) in frame.lanes.iter().take(32).enumerate() {
@@ -369,6 +468,38 @@ impl WriteStrobeReceiver {
                         }
                     }
                 }
+                if self.wdbi && self.parity_latency.is_some() {
+                    self.data_dbi.insert(
+                        (transfer.clone(), index),
+                        std::array::from_fn(|byte| {
+                            let report = &frame.lanes[32 + byte];
+                            match report.value.filter(|_| report.faults.is_empty()) {
+                                Some(true) => crate::pins::Logic::One,
+                                Some(false) => crate::pins::Logic::Zero,
+                                None => crate::pins::Logic::X,
+                            }
+                        }),
+                    );
+                }
+                let data_lane_count = if self.wdbi { 36 } else { 32 };
+                let metadata_reports = if self.metadata {
+                    frame.lanes[data_lane_count..data_lane_count + 2].to_vec()
+                } else {
+                    vec![]
+                };
+                if self.metadata {
+                    let mut md = crate::memory::Metadata::default();
+                    for (lane, r) in metadata_reports.iter().enumerate() {
+                        if let Some(high) = r.value.filter(|_| r.faults.is_empty()) {
+                            md.known_mask |= 1 << lane;
+                            if high {
+                                md.value |= 1 << lane;
+                            }
+                        }
+                    }
+                    beat.metadata = Some(md);
+                }
+                let data_reports = frame.lanes[..data_lane_count].to_vec();
                 beats.push(ReceivedWriteBeat {
                     at: frame.at,
                     confirmed_at: frame.confirmed_at,
@@ -377,11 +508,45 @@ impl WriteStrobeReceiver {
                         index,
                         beat,
                     },
-                    lane_reports: frame.lanes,
+                    lane_reports: data_reports,
+                    metadata_reports,
+                });
+            }
+            if let Some((transfer, index)) = self.parity_slots.remove(&frame.at) {
+                let report = frame.lanes.pop().expect("declared DPAR sampling lane");
+                let value = match report.value.filter(|_| report.faults.is_empty()) {
+                    Some(true) => crate::pins::Logic::One,
+                    Some(false) => crate::pins::Logic::Zero,
+                    None => crate::pins::Logic::X,
+                };
+                let dbi = if self.wdbi {
+                    self.data_dbi.remove(&(transfer.clone(), index))
+                } else {
+                    None
+                };
+                parities.push(ReceivedWriteParity {
+                    at: frame.at,
+                    confirmed_at: frame.confirmed_at,
+                    input: crate::data_parity::WriteParityInput {
+                        transfer,
+                        index,
+                        value,
+                        dbi,
+                    },
+                    report,
                 });
             }
         }
         let result = (|| {
+            if !check_contract {
+                if batch.edge.is_some() {
+                    self.expected.remove(&at);
+                }
+                return Ok(self.expected.is_empty()
+                    && self.data_slots.is_empty()
+                    && self.parity_slots.is_empty()
+                    && self.sampler.next_completion().is_none());
+            }
             if batch.invalid_clock {
                 return Err(self.physical_failure(
                     at,
@@ -413,7 +578,6 @@ impl WriteStrobeReceiver {
                         ));
                     }
                     self.expected.remove(&expected);
-                    self.confirmed_edges.push((expected, edge));
                 }
             } else if batch.edge.is_some() {
                 return Err(self.physical_failure(
@@ -426,16 +590,22 @@ impl WriteStrobeReceiver {
             }
             let finished = self.expected.is_empty()
                 && self.data_slots.is_empty()
+                && self.parity_slots.is_empty()
                 && self.sampler.next_completion().is_none();
             let completed = finished && !self.completed;
             self.completed |= finished;
             Ok(completed)
         })();
         match result {
-            Ok(completed) => Ok(WriteStrobeBatch { beats, completed }),
+            Ok(completed) => Ok(WriteStrobeBatch {
+                beats,
+                parities,
+                completed,
+                edge: batch.edge,
+                invalid_clock: batch.invalid_clock,
+            }),
             Err(error) => {
                 self.stopped = true;
-                self.confirmed_before_fault = beats;
                 Err(error)
             }
         }

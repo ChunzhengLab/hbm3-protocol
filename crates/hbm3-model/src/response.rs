@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.7";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.28";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -29,6 +29,8 @@ pub enum DiagnosticKind {
     InternalError,
     RefreshObligationFailed,
     DataUncertainty,
+    DataParity,
+    EcsSupply,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObligationRef {
@@ -37,6 +39,7 @@ pub struct ObligationRef {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cause {
+    EcsScan(crate::ecs::ScanAssessment),
     Command { operation: String, start: SimTime },
     InputBeat(ObligationRef),
     Obligation(ObligationRef),
@@ -46,6 +49,9 @@ pub enum Cause {
     PhysicalWrite(crate::write_strobe::PhysicalWriteFault),
     PendingInput(crate::contracts::PendingInput),
     TimingReference(crate::timing::TimingEvent),
+    RefreshAccounting(crate::refresh::AccountingViolation),
+    RefreshManagement(crate::rfm::RaaViolation),
+    RefreshManagementLevelChange(crate::rfm::RaaLevelChangeViolation),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataRegion {
@@ -55,6 +61,9 @@ pub struct DataRegion {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeviceConsequence {
+    EcsSupplyInsufficient {
+        assessment: crate::ecs::ScanAssessment,
+    },
     CandidatesRejected {
         operations: Vec<String>,
     },
@@ -74,6 +83,15 @@ pub enum DeviceConsequence {
         failed_obligations: Vec<ObligationRef>,
         dependent_facts: Vec<FactRef>,
         invalidated_data: Vec<DataRegion>,
+    },
+    MetadataCommitted {
+        obligation: ObligationRef,
+        unknown_mask: u8,
+    },
+    ParityReported {
+        obligation: ObligationRef,
+        expected: crate::pins::Logic,
+        received: crate::pins::Logic,
     },
     InputEvidenceRejected,
     NoRecoveryContract,
@@ -113,6 +131,7 @@ pub(crate) struct Failure {
     pub kind: FailureKind,
     pub message: String,
     pub write_fault: Option<Box<crate::data_trust::WriteFault>>,
+    pub refresh_violations: Vec<crate::refresh::AccountingViolation>,
     pub confirmed_data: Option<Box<(crate::memory::Beat, crate::data_trust::DataEvidence)>>,
     pub timing: Vec<crate::timing::Violation>,
     pub decision: Option<Box<crate::decision::CommandDecision>>,
@@ -121,6 +140,7 @@ impl Failure {
     pub fn decision(decision: crate::decision::CommandDecision) -> Self {
         Self {
             write_fault: None,
+            refresh_violations: vec![],
             confirmed_data: None,
             kind: FailureKind::Candidate,
             message: decision.message(),
@@ -132,6 +152,7 @@ impl Failure {
     pub fn candidate(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            refresh_violations: vec![],
             confirmed_data: None,
             kind: FailureKind::Candidate,
             message: message.into(),
@@ -142,6 +163,7 @@ impl Failure {
     pub fn input(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            refresh_violations: vec![],
             confirmed_data: None,
             kind: FailureKind::Input,
             message: message.into(),
@@ -152,6 +174,7 @@ impl Failure {
     pub fn missing_input(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            refresh_violations: vec![],
             confirmed_data: None,
             kind: FailureKind::MissingInput,
             message: message.into(),
@@ -185,6 +208,7 @@ impl Failure {
     pub fn internal(message: impl Into<String>) -> Self {
         Self {
             write_fault: None,
+            refresh_violations: vec![],
             confirmed_data: None,
             kind: FailureKind::Internal,
             message: message.into(),
@@ -192,19 +216,25 @@ impl Failure {
             decision: None,
         }
     }
-    pub fn refresh(message: impl Into<String>) -> Self {
+    pub fn refresh(violations: Vec<crate::refresh::AccountingViolation>) -> Self {
+        let message = format!(
+            "refresh obligation overdue; {}",
+            violations
+                .iter()
+                .map(|v| format!("{:?}: {}", v.bank, v.message()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
         Self {
-            write_fault: None,
-            confirmed_data: None,
             kind: FailureKind::Refresh,
-            message: message.into(),
-            timing: vec![],
-            decision: None,
+            refresh_violations: violations,
+            ..Self::input(message)
         }
     }
     pub fn timing(violations: Vec<crate::timing::Violation>) -> Self {
         Self {
             write_fault: None,
+            refresh_violations: vec![],
             confirmed_data: None,
             kind: FailureKind::Candidate,
             message: violations

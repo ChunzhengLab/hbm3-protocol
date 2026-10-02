@@ -16,6 +16,9 @@ fn config() -> Config {
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: id.into(),
@@ -229,6 +232,9 @@ fn same_input_read_pre_conflict_is_atomic_before_their_different_decode_times() 
                 commands.reverse();
             }
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(100 * CK),
                 commands,
                 writes: vec![],
@@ -257,6 +263,9 @@ fn explicit_pre_at_implicit_ap_start_preserves_both_compatible_effects() {
     );
     for index in 0..8 {
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(104 * CK + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -265,6 +274,7 @@ fn explicit_pre_at_implicit_ap_start_preserves_both_compatible_effects() {
                 beat: Beat {
                     value: u32::from(index),
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })
@@ -324,6 +334,9 @@ fn refresh_and_columns_retain_permitted_bank_and_pc_parallelism() {
                 commands.reverse();
             }
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(100 * CK),
                 commands,
                 writes: vec![],
@@ -352,6 +365,9 @@ fn state_requirements_use_activation_reference_not_first_encoding_edge() {
     );
     // At T=100 PRE is still recovering; at ACT's actual reference T=101 it is idle.
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(100 * CK),
         commands: vec![
             CommandInput {
@@ -400,6 +416,7 @@ fn rejected_new_commands_preserve_evidence_for_an_already_accepted_write() {
                     .map(|i| Beat {
                         value: 0x100 + i,
                         known_mask: u32::MAX,
+                        ..Default::default()
                     })
                     .collect();
                 for index in 0..8 {
@@ -423,6 +440,9 @@ fn rejected_new_commands_preserve_evidence_for_an_already_accepted_write() {
                         }]
                     };
                     s.enqueue_batch(InputBatch {
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                        parities: vec![],
                         at: SimTime(104 * CK + u64::from(index) * CK / 4),
                         commands,
                         writes: vec![WriteInput {
@@ -539,6 +559,7 @@ fn invalid_data_evidence_is_prevalidated_without_selecting_a_partial_payload() {
                     beat: Beat {
                         value: 1,
                         known_mask: u32::MAX,
+                        ..Default::default()
                     },
                 },
                 WriteInput {
@@ -547,6 +568,7 @@ fn invalid_data_evidence_is_prevalidated_without_selecting_a_partial_payload() {
                     beat: Beat {
                         value: 2,
                         known_mask: u32::MAX,
+                        ..Default::default()
                     },
                 },
             ];
@@ -554,6 +576,9 @@ fn invalid_data_evidence_is_prevalidated_without_selecting_a_partial_payload() {
                 writes.reverse();
             }
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(104 * CK),
                 commands: vec![CommandInput {
                     id: "pre_other_bank".into(),

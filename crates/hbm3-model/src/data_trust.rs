@@ -23,10 +23,24 @@ pub struct WriteFault {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnknownCause {
     Uninitialized,
+    MetadataDisabled,
+    EccEngineTest {
+        operation: String,
+        at: SimTime,
+    },
+    OnDieEcc {
+        operation: String,
+        outcome: crate::ecc::EccEvidence,
+    },
     /// Unknown value supplied at the logical evidence boundary. This does not
     /// assert whether physical X, Z, contention or a sampling fault caused it.
     InputUnknown {
         obligation: Option<ObligationRef>,
+    },
+    Ieee1500 {
+        instruction: String,
+        operation: String,
+        at: SimTime,
     },
     TransferFailure(WriteFault),
     Sampling(crate::sampling::SampleReport),
@@ -42,18 +56,44 @@ pub struct UnknownBits {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataEvidence {
+    #[serde(default)]
+    pub ecc: Option<crate::ecc::EccEvidence>,
     pub unknown: Vec<UnknownBits>,
+    #[serde(default)]
+    pub metadata_unknown: Vec<UnknownBits>,
+    #[serde(default)]
+    pub metadata_samples: Vec<crate::sampling::SampleReport>,
     /// This can be nonempty even when every value bit is known. It must never
     /// be encoded by clearing known_mask or disappear merely as time passes.
     pub protocol_failures: Vec<WriteFault>,
     pub physical_failures: Vec<crate::write_strobe::PhysicalWriteFault>,
 }
 impl DataEvidence {
+    pub(crate) fn set_metadata_unknown(&mut self, mask: u32, cause: UnknownCause) {
+        self.metadata_unknown = if mask == 0 {
+            vec![]
+        } else {
+            vec![UnknownBits { mask, cause }]
+        };
+    }
     pub(crate) fn mbist(operation: &str, at: SimTime) -> Self {
         Self {
             unknown: vec![UnknownBits {
                 mask: u32::MAX,
                 cause: UnknownCause::Mbist {
+                    operation: operation.into(),
+                    at,
+                },
+            }],
+            ..Self::default()
+        }
+    }
+    pub(crate) fn ieee1500(instruction: &str, operation: &str, at: SimTime) -> Self {
+        Self {
+            unknown: vec![UnknownBits {
+                mask: u32::MAX,
+                cause: UnknownCause::Ieee1500 {
+                    instruction: instruction.into(),
                     operation: operation.into(),
                     at,
                 },
@@ -67,6 +107,9 @@ impl DataEvidence {
                 mask: u32::MAX,
                 cause: UnknownCause::Uninitialized,
             }],
+            metadata_unknown: vec![],
+            metadata_samples: vec![],
+            ecc: None,
             protocol_failures: vec![],
             physical_failures: vec![],
         }
@@ -85,6 +128,9 @@ impl DataEvidence {
                     cause: UnknownCause::InputUnknown { obligation },
                 }]
             },
+            metadata_unknown: vec![],
+            metadata_samples: vec![],
+            ecc: None,
             protocol_failures,
             physical_failures: vec![],
         }
@@ -126,6 +172,9 @@ impl DataEvidence {
         }
         Ok(Self {
             unknown,
+            metadata_unknown: vec![],
+            metadata_samples: vec![],
+            ecc: None,
             protocol_failures: vec![],
             physical_failures: vec![],
         })
@@ -138,6 +187,7 @@ impl DataEvidence {
             }],
             physical_failures: fault.physical.clone().into_iter().collect(),
             protocol_failures: vec![fault],
+            ..Self::default()
         }
     }
 }

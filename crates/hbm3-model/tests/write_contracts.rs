@@ -27,6 +27,9 @@ fn config() -> Config {
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(at),
         commands: vec![CommandInput {
             id: id.into(),
@@ -42,6 +45,9 @@ fn beats(s: &mut Simulator, id: &str, first: u64, omit: Option<u8>) {
             continue;
         }
         s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
             at: SimTime(first + u64::from(index) * CK / 4),
             commands: vec![],
             writes: vec![WriteInput {
@@ -50,6 +56,7 @@ fn beats(s: &mut Simulator, id: &str, first: u64, omit: Option<u8>) {
                 beat: Beat {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             }],
         })
@@ -312,6 +319,9 @@ fn future_close_can_commit_with_pending_prior_data_and_retains_the_dependency() 
                 continue;
             }
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(104 * CK + u64::from(index) * CK / 4),
                 commands: if index == 0 {
                     vec![CommandInput {
@@ -330,6 +340,7 @@ fn future_close_can_commit_with_pending_prior_data_and_retains_the_dependency() 
                     beat: Beat {
                         value: 100 + u32::from(index),
                         known_mask: u32::MAX,
+                        ..Default::default()
                     },
                 }],
             })
@@ -806,6 +817,9 @@ fn independent_same_time_row_and_column_operations_commute_and_keep_scope() {
                 commands.reverse();
             }
             s.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(100 * CK),
                 commands,
                 writes: vec![],

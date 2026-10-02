@@ -1,0 +1,291 @@
+{
+  "schema": "hbm3-profile-0.1",
+  "standard": "JESD238B.01",
+  "source_sha256": "0466bf0da37abff8c82e25cbdfff4ff9e1b5e61a4a1fd16fac010a3ff3aae4c7",
+  "kind": "Synthetic",
+  "density_code": "0000",
+  "ck_period_fs": 1000000,
+  "read_latency": {
+    "value": 6,
+    "unit": "CkCycles",
+    "evidence": {
+      "kind": "Synthetic",
+      "document": "mechanism-test",
+      "locator": "explicit synthetic value; not device timing"
+    }
+  },
+  "write_latency": {
+    "value": 4,
+    "unit": "CkCycles",
+    "evidence": {
+      "kind": "Synthetic",
+      "document": "mechanism-test",
+      "locator": "explicit synthetic value; not device timing"
+    }
+  },
+  "timings": {
+    "Rc": {
+      "value": 30000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Ras": {
+      "value": 20000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RcdRead": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RcdWrite": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RrdLong": {
+      "value": 4000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "RrdShort": {
+      "value": 2000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Faw": {
+      "value": 16000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Rp": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Wr": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Rtw": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Rtp": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "Ppd": {
+      "value": 2,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "CcdLong": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "CcdShort": {
+      "value": 2,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "WtrLong": {
+      "value": 8,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    },
+    "WtrShort": {
+      "value": 4,
+      "unit": "CkCycles",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "explicit synthetic value; not device timing"
+      }
+    }
+  },
+  "features": [
+    "mrs",
+    "mbist"
+  ],
+  "input_mode": "Command",
+  "startup": "Preinitialized",
+  "violation_policy": "StrictStop",
+  "mrs": {
+    "mrd": {
+      "value": 4000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    },
+    "mode_delay": {
+      "value": 10000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    },
+    "read_to_mrs": {
+      "value": 12000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    },
+    "write_to_mrs": {
+      "value": 20000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "MRS fixture; not vendor values"
+      }
+    }
+  },
+  "wsp": {
+    "period": {
+      "value": 20000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Jedec",
+        "document": "JESD238B.01",
+        "locator": "Table 134 tCKTP minimum 20 ns; declared nominal WRCK period"
+      }
+    },
+    "reset_low": {
+      "value": 100000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Jedec",
+        "document": "JESD238B.01",
+        "locator": "Table 134 tWRSTL minimum 100 ns"
+      }
+    },
+    "reset_setup": {
+      "value": 1000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tSWRST; source table leaves value unspecified"
+      }
+    },
+    "rising_setup": {
+      "value": 1000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tSR; source table leaves value unspecified"
+      }
+    },
+    "rising_hold": {
+      "value": 500000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tHR; source table leaves value unspecified"
+      }
+    },
+    "falling_setup": {
+      "value": 1000000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tSF; source table leaves value unspecified"
+      }
+    },
+    "falling_hold": {
+      "value": 500000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tHF; source table leaves value unspecified"
+      }
+    },
+    "output_valid_max": {
+      "value": 200000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tOVWSO; source table leaves value unspecified"
+      }
+    }
+  }
+}

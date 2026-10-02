@@ -38,6 +38,9 @@ fn config() -> Config {
 }
 fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(t * CK),
         commands: vec![CommandInput {
             id: id.into(),

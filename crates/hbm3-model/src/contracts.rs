@@ -12,12 +12,16 @@ use crate::{
     types::SimTime,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FactKey {
     DataStart,
     DataEnd,
+    ParityStart,
+    ParityEnd,
+    WriteParityDisableReady,
+    ModeRegisterReady,
     RowCloseReady,
     RowCloseFallingReady,
     ReadSameGroupReady,
@@ -36,13 +40,46 @@ pub struct FactRef {
 pub struct RuleRef {
     pub rule: String,
     pub source: String,
+    #[serde(default)]
+    pub parameters: Vec<ParameterBinding>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParameterBinding {
+    pub name: String,
+    /// Native units, before the rule's CK conversion/rounding.
+    pub value: u64,
+    pub unit: crate::config::Unit,
+    pub origin: ParameterOrigin,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParameterOrigin {
+    Profile {
+        field: String,
+        evidence: Option<crate::config::Evidence>,
+    },
+    ModeRegister {
+        address: u8,
+        encoded: u8,
+        programming: Option<crate::registers::ProgrammingEvent>,
+        initial_profile_field: Option<String>,
+        initial_evidence: Option<crate::config::Evidence>,
+    },
+    Command {
+        operation: String,
+        start: SimTime,
+    },
 }
 impl RuleRef {
     pub(crate) fn new(rule: &str, source: &str) -> Self {
         Self {
             rule: rule.into(),
             source: source.into(),
+            parameters: vec![],
         }
+    }
+    pub(crate) fn with_parameters(mut self, parameters: Vec<ParameterBinding>) -> Self {
+        self.parameters = parameters;
+        self
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +93,7 @@ pub enum Status {
 pub enum Dependency {
     Fact(FactKey),
     Obligation(u8),
+    PhysicalEdges { through: SimTime },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fact {
@@ -70,8 +108,19 @@ pub enum Responsibility {
     Device,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParityUi {
+    /// Associated logical DQ, captured at the data obligation, never reread from memory.
+    pub data: Option<Beat>,
+    pub received: Option<crate::pins::Logic>,
+    pub dbi: Option<[crate::pins::Logic; 4]>,
+    pub expected: Option<crate::pins::Logic>,
+    pub sampling: Option<crate::sampling::SampleReport>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Obligation {
     pub index: u8,
+    /// Data occupies indices 0..7; delayed DPAR occupies 8..15.
+    pub parity: Option<ParityUi>,
     /// Inclusive, exact logical beat slot. The deadline audit runs after input.
     pub at: SimTime,
     pub owner: Responsibility,
@@ -81,14 +130,16 @@ pub struct Obligation {
     pub input_evidence: Option<crate::data_trust::DataEvidence>,
     pub evidence: RuleRef,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Capability {
     CloseRow,
     ReadColumn,
     PowerDown,
     SelfRefresh,
+    DisableWriteParity,
+    ProgramModeRegister,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Scope {
     Channel,
     Dword(u8),
@@ -112,7 +163,7 @@ impl Scope {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Edge {
     Rising,
     Falling,
@@ -136,9 +187,15 @@ pub struct Requirement {
     pub evidence: RuleRef,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResourceKind {
+    Dq,
+    Dpar,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceClaim {
     pub pc: u8,
-    /// Half-open logical DQ interval; adjacent bursts are compatible.
+    pub kind: ResourceKind,
+    /// Half-open signal interval; adjacent bursts are compatible.
     pub start: FactKey,
     pub end: FactKey,
     pub evidence: RuleRef,
@@ -148,11 +205,14 @@ pub struct ModeSnapshot {
     pub ck_fs: u64,
     pub clock_epoch: u64,
     pub pl_cycles: u64,
+    pub mr0: u8,
+    pub mr9: Option<u8>,
     pub wl_cycles: u64,
     pub rl_cycles: u64,
     pub wr_cycles: u64,
     pub ras_cycles: u64,
     pub rtp_cycles: u64,
+    pub parameters: Vec<ParameterBinding>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledClose {
@@ -248,6 +308,9 @@ pub struct Evaluation {
     pub status: EvaluationStatus,
     pub blockers: Vec<Blocker>,
     pub checked_facts: Vec<FactRef>,
+    /// Completed plans superseded by stronger confirmed bounds, or cancelled.
+    /// Their full causal records remain available through inspection/history.
+    pub archived_plan_count: usize,
     /// Conditional lower bound for this subset of constraints, never a promise
     /// that the complete command (state, slots, other timings) can execute.
     pub conditional_earliest: Option<SimTime>,
@@ -258,6 +321,7 @@ impl Evaluation {
             status: EvaluationStatus::Allowed,
             blockers: vec![],
             checked_facts: vec![],
+            archived_plan_count: 0,
             conditional_earliest: None,
         }
     }
@@ -350,10 +414,144 @@ pub struct PhysicalWriteSampleView {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Ledger {
     operations: BTreeMap<String, OperationPlan>,
+    active: BTreeSet<String>,
+    dominant: BTreeMap<(Capability, Scope, Edge), (SimTime, String)>,
+    retirement_frontier_fs: u64,
     physical_edges: BTreeMap<(u8, SimTime), PhysicalEdgeObligation>,
     physical_samples: BTreeMap<(String, u8), PhysicalWriteSample>,
+    physical_timing: BTreeMap<String, crate::write_strobe::WriteStrobeConfig>,
 }
 impl Ledger {
+    /// Retire only proven completion, not elapsed deadlines. One completed
+    /// producer remains for every capability/scope/edge bound so future AP
+    /// still records its causal references. Pending and failed work stays live.
+    pub fn retire_completed(&mut self, frontier: SimTime) {
+        if frontier.0 < self.retirement_frontier_fs {
+            return;
+        }
+        self.retirement_frontier_fs = frontier.0;
+        self.dominant
+            .retain(|_, (_, id)| self.operations[id].cancellation.is_none());
+        let mut terminal = BTreeSet::new();
+        for id in &self.active {
+            let plan = &self.operations[id];
+            if plan.cancellation.is_some() {
+                terminal.insert(id.clone());
+                continue;
+            }
+            if !plan.physical_failures.is_empty()
+                || plan
+                    .obligations
+                    .iter()
+                    .any(|o| o.status != Status::Confirmed)
+                || plan
+                    .facts
+                    .values()
+                    .any(|f| f.status != Status::Confirmed || f.at > frontier)
+            {
+                continue;
+            }
+            terminal.insert(id.clone());
+            for restriction in &plan.restrictions {
+                for (edge, key) in [
+                    (Edge::Rising, restriction.bound),
+                    (
+                        Edge::Falling,
+                        restriction.falling_bound.unwrap_or(restriction.bound),
+                    ),
+                ] {
+                    let at = plan.fact(key).at;
+                    let root = self
+                        .dominant
+                        .entry((restriction.capability, restriction.scope, edge))
+                        .or_insert((at, id.clone()));
+                    if (at, plan.start, id) > (root.0, self.operations[&root.1].start, &root.1) {
+                        *root = (at, id.clone());
+                    }
+                }
+            }
+        }
+        let roots: BTreeSet<_> = self.dominant.values().map(|(_, id)| id.clone()).collect();
+        self.active
+            .retain(|id| !terminal.contains(id) || roots.contains(id));
+    }
+    fn active_plans(&self) -> impl Iterator<Item = &OperationPlan> {
+        self.active.iter().map(|id| &self.operations[id])
+    }
+    /// Resolve observed edges and autonomous deadlines against accepted common
+    /// obligations. Timing formulas remain owned by the declaration producer.
+    pub fn assess_physical_edge(
+        &self,
+        pc: u8,
+        at: SimTime,
+        actual: Option<crate::pins::Edge>,
+        invalid: bool,
+    ) -> Result<Option<crate::write_strobe::PhysicalWriteFault>> {
+        use crate::write_strobe::{PhysicalWriteFault, StrobeFaultKind};
+        let expected = self.next_physical_edge(pc);
+        let kind = if invalid {
+            Some(StrobeFaultKind::InvalidDifferential)
+        } else if let Some((time, edge)) = expected {
+            if at > time || (at == time && actual.is_none()) {
+                Some(StrobeFaultKind::MissingEdge)
+            } else if actual.is_some_and(|e| at != time || e != edge) {
+                Some(StrobeFaultKind::UnexpectedPhase)
+            } else {
+                None
+            }
+        } else {
+            actual.map(|_| StrobeFaultKind::ExtraEdge)
+        };
+        let Some(kind) = kind else { return Ok(None) };
+        let reference = expected.map_or(at, |(time, _)| time);
+        let mut ends = BTreeMap::<String, SimTime>::new();
+        for edge in self.physical_edges.values().filter(|e| e.pc == pc) {
+            for id in &edge.operations {
+                if self.get(id)?.cancellation.is_none() {
+                    ends.entry(id.clone())
+                        .and_modify(|end| *end = (*end).max(edge.at))
+                        .or_insert(edge.at);
+                }
+            }
+        }
+        let mut operations: Vec<_> = ends
+            .iter()
+            .filter(|(_, end)| **end >= reference)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if operations.is_empty()
+            && let Some(last) = ends.values().max()
+        {
+            operations = ends
+                .iter()
+                .filter(|(_, end)| *end == last)
+                .map(|(id, _)| id.clone())
+                .collect();
+        }
+        let timing = self
+            .physical_timing
+            .get(
+                operations
+                    .first()
+                    .ok_or("internal: physical edge fault has no declared operation")?,
+            )
+            .ok_or("internal: physical WRITE timing declaration missing")?;
+        Ok(Some(PhysicalWriteFault {
+            kind,
+            operations,
+            expected_at: expected.map(|e| e.0),
+            expected_edge: expected.map(|e| e.1),
+            actual_edge: actual,
+            detected_at: at,
+            ck_fs: timing.ck.0,
+            wl_cycles: timing.wl,
+            dqss_fs: timing.dqss_fs,
+            source: format!(
+                "JESD238B.01 section 6.3.3.3; Figures 40-42; {}",
+                timing.source
+            ),
+        }))
+    }
     fn sample_view(&self, window: &PhysicalWriteSample) -> PhysicalWriteSampleView {
         let obligation = &self.operations[&window.operation].obligations[window.index as usize];
         let state = if obligation.status != Status::Planned {
@@ -406,10 +604,25 @@ impl Ledger {
         if !plan.is_write() || plan.address.pc != pc || plan.cancellation.is_some() {
             return Err("internal: physical declaration has no active WRITE target".into());
         }
-        if declaration.edges.len() != 16 || declaration.edges.windows(2).any(|w| w[0].0 >= w[1].0) {
+        if plan.fact(FactKey::DataStart).status != Status::Planned {
+            return Err("internal: physical WRITE declaration after data execution began".into());
+        }
+        if declaration
+            .edges
+            .get(15)
+            .is_none_or(|(at, _)| *at != declaration.data_last_edge)
+            || declaration.edges.len()
+                != 16
+                    + if plan.obligations.len() == 16 {
+                        plan.mode.pl_cycles as usize * 4
+                    } else {
+                        0
+                    }
+            || declaration.edges.windows(2).any(|w| w[0].0 >= w[1].0)
+        {
             return Err("internal: malformed physical WRITE declaration".into());
         }
-        if declaration.samples.len() != 8 {
+        if declaration.samples.len() != plan.obligations.len() {
             return Err("internal: incomplete physical WRITE sample declaration".into());
         }
         for (index, sample) in declaration.samples.iter().enumerate() {
@@ -436,6 +649,49 @@ impl Ledger {
                 return Err("internal: incompatible or closed physical edge declaration".into());
             }
         }
+        let last_edge = declaration.edges.last().ok_or("empty physical train")?.0;
+        fn uses_parity(plan: &OperationPlan, key: FactKey) -> bool {
+            key == FactKey::ParityEnd
+                || plan
+                    .fact(key)
+                    .dependencies
+                    .iter()
+                    .any(|d| matches!(d, Dependency::Fact(k) if uses_parity(plan, *k)))
+        }
+        let supports: Vec<_> = plan
+            .facts
+            .keys()
+            .filter(|key| {
+                !matches!(
+                    key,
+                    FactKey::DataStart
+                        | FactKey::DataEnd
+                        | FactKey::ParityStart
+                        | FactKey::ParityEnd
+                        | FactKey::WriteParityDisableReady
+                )
+            })
+            .map(|key| {
+                (
+                    *key,
+                    if uses_parity(plan, *key) {
+                        last_edge
+                    } else {
+                        declaration.data_last_edge
+                    },
+                )
+            })
+            .collect();
+        for (key, through) in supports {
+            self.operations
+                .get_mut(&declaration.operation)
+                .unwrap()
+                .facts
+                .get_mut(&key)
+                .unwrap()
+                .dependencies
+                .push(Dependency::PhysicalEdges { through });
+        }
         for sample in declaration.samples {
             self.physical_samples.insert(
                 (declaration.operation.clone(), sample.index),
@@ -450,6 +706,8 @@ impl Ledger {
                 },
             );
         }
+        self.physical_timing
+            .insert(declaration.operation.clone(), declaration.timing);
         for (at, edge) in declaration.edges {
             let entry =
                 self.physical_edges
@@ -486,11 +744,6 @@ impl Ledger {
         obligation.confirmed_at = Some(at);
         Ok(())
     }
-    fn physical_pending(&self, id: &str) -> bool {
-        self.physical_edges
-            .values()
-            .any(|o| o.status == Status::Planned && o.operations.iter().any(|member| member == id))
-    }
     pub fn plans(&self) -> impl Iterator<Item = &OperationPlan> {
         self.operations.values()
     }
@@ -500,13 +753,13 @@ impl Ledger {
             .ok_or_else(|| format!("missing operation plan {id}"))
     }
     pub fn active_data(&self) -> Vec<String> {
-        self.plans()
+        self.active_plans()
             .filter(|p| p.data_pending())
             .map(|p| p.id.clone())
             .collect()
     }
     pub fn pending_close_until(&self, bank: BankKey) -> Option<u64> {
-        self.plans()
+        self.active_plans()
             .filter(|p| p.cancellation.is_none())
             .filter_map(|p| {
                 let close = p.scheduled_close.as_ref()?;
@@ -558,7 +811,22 @@ impl Ledger {
         candidate: Option<&OperationPlan>,
     ) -> Result<Evaluation> {
         let mut result = Evaluation::allowed();
-        for old in self.plans().filter(|p| p.cancellation.is_none()) {
+        let forward = start.0 >= self.retirement_frontier_fs
+            && requirements
+                .iter()
+                .all(|r| r.at.0 >= self.retirement_frontier_fs)
+            && candidate.is_none_or(|p| {
+                resources
+                    .iter()
+                    .all(|r| p.fact(r.start).at.0 >= self.retirement_frontier_fs)
+            });
+        let plans: Box<dyn Iterator<Item = &OperationPlan> + '_> = if forward {
+            result.archived_plan_count = self.operations.len() - self.active.len();
+            Box::new(self.active_plans())
+        } else {
+            Box::new(self.plans())
+        };
+        for old in plans.filter(|p| p.cancellation.is_none()) {
             for request in requirements {
                 for restriction in &old.restrictions {
                     if restriction.capability != request.capability
@@ -633,7 +901,7 @@ impl Ledger {
                     for claim in &old.resources {
                         let (a, b) = (candidate.fact(new.start).at, candidate.fact(new.end).at);
                         let (c, d) = (old.fact(claim.start).at, old.fact(claim.end).at);
-                        if new.pc == claim.pc && a < d && c < b {
+                        if new.pc == claim.pc && new.kind == claim.kind && a < d && c < b {
                             result.push(Blocker {
                                 status: EvaluationStatus::BlockedUntil,
                                 candidate: id.into(),
@@ -650,7 +918,12 @@ impl Ledger {
                                     start.0.checked_add(d.0 - a.0).ok_or("time overflow")?,
                                 )),
                                 detail: format!(
-                                    "DWORD data window conflict on PC{}; half-open intervals",
+                                    "DWORD {} window conflict on PC{}; half-open intervals",
+                                    if new.kind == ResourceKind::Dq {
+                                        "data"
+                                    } else {
+                                        "parity"
+                                    },
                                     new.pc
                                 ),
                                 failures: self.fact_failures(&FactRef {
@@ -683,6 +956,7 @@ impl Ledger {
         }
         for dep in &fact.dependencies {
             match dep {
+                Dependency::PhysicalEdges { .. } => {}
                 Dependency::Fact(k) => {
                     if let Some(reason) = Self::failed_dependency(plan, *k) {
                         return Some(reason);
@@ -698,14 +972,15 @@ impl Ledger {
         None
     }
     fn pending_input(&self, plan: &OperationPlan, key: FactKey) -> bool {
-        if !matches!(key, FactKey::DataStart | FactKey::DataEnd) && self.physical_pending(&plan.id)
-        {
-            return true;
-        }
         plan.fact(key)
             .dependencies
             .iter()
             .any(|dependency| match dependency {
+                Dependency::PhysicalEdges { through } => self.physical_edges.values().any(|e| {
+                    e.at <= *through
+                        && e.operations.contains(&plan.id)
+                        && e.status == Status::Planned
+                }),
                 Dependency::Fact(key) => self.pending_input(plan, *key),
                 Dependency::Obligation(index) => {
                     let obligation = &plan.obligations[*index as usize];
@@ -738,16 +1013,16 @@ impl Ledger {
                 inputs.push(input);
             }
         };
-        if !matches!(reference.fact, FactKey::DataStart | FactKey::DataEnd) {
-            for edge in self
-                .physical_edges
-                .values()
-                .filter(|edge| edge.status == Status::Planned && edge.operations.contains(&plan.id))
-            {
-                push(PendingInput::PhysicalEdge(edge.clone()));
-            }
-        }
         for dependency in &plan.fact(reference.fact).dependencies {
+            if let Dependency::PhysicalEdges { through } = dependency {
+                for edge in self.physical_edges.values().filter(|e| {
+                    e.at <= *through
+                        && e.operations.contains(&plan.id)
+                        && e.status == Status::Planned
+                }) {
+                    push(PendingInput::PhysicalEdge(edge.clone()));
+                }
+            }
             if let Dependency::Obligation(index) = dependency {
                 let obligation = &plan.obligations[*index as usize];
                 if obligation.owner == Responsibility::Controller
@@ -796,6 +1071,7 @@ impl Ledger {
         if self.operations.contains_key(&plan.id) {
             return Err("duplicate operation plan".into());
         }
+        self.active.insert(plan.id.clone());
         self.operations.insert(plan.id.clone(), plan);
         Ok(())
     }
@@ -821,10 +1097,15 @@ impl Ledger {
                     "write beat has no accepted WRITE; no target recovery contract",
                 )
             })?;
+            for beat in &beats {
+                if let Some(md) = beat.metadata {
+                    md.validate().map_err(Failure::input)?;
+                }
+            }
             let obligation = plan.obligations.get(index as usize).ok_or_else(|| {
                 Failure::unbound_input("unexpected write beat index; no target recovery contract")
             })?;
-            if !plan.is_write() || plan.cancellation.is_some() {
+            if obligation.parity.is_some() || !plan.is_write() || plan.cancellation.is_some() {
                 return Err(Failure::unbound_input(
                     "write evidence has no active WRITE target",
                 ));
@@ -907,13 +1188,55 @@ impl Ledger {
                     "internal: sampled WRITE evidence has inconsistent frontiers",
                 ));
             }
-            evidence.push(
-                crate::data_trust::DataEvidence::sampled(
-                    !beat.input.beat.known_mask,
-                    &beat.lane_reports,
-                )
-                .map_err(Failure::internal)?,
-            );
+            let mut data_evidence = crate::data_trust::DataEvidence::sampled(
+                !beat.input.beat.known_mask,
+                &beat.lane_reports,
+            )
+            .map_err(Failure::internal)?;
+            let md_enabled = self
+                .get(&beat.input.transfer)
+                .map_err(Failure::internal)?
+                .mode
+                .mr9
+                .is_some_and(|m| m & 1 != 0);
+            if md_enabled {
+                let md = beat
+                    .input
+                    .beat
+                    .metadata
+                    .ok_or_else(|| Failure::internal("physical metadata sample missing"))?;
+                if beat.metadata_reports.len() != 2
+                    || beat.metadata_reports.iter().enumerate().any(|(i, r)| {
+                        r.pin != format!("ECC{i}")
+                            || r.sampled_at != beat.at
+                            || r.finalized_at != beat.confirmed_at
+                            || r.value.filter(|_| r.faults.is_empty())
+                                != if md.known_mask & (1 << i) != 0 {
+                                    Some(md.value & (1 << i) != 0)
+                                } else {
+                                    None
+                                }
+                    })
+                {
+                    return Err(Failure::internal("invalid ECC metadata sampling evidence"));
+                }
+                for (i, r) in beat.metadata_reports.iter().enumerate() {
+                    if md.known_mask & (1 << i) == 0 {
+                        data_evidence
+                            .metadata_unknown
+                            .push(crate::data_trust::UnknownBits {
+                                mask: 1 << i,
+                                cause: crate::data_trust::UnknownCause::Sampling(r.clone()),
+                            });
+                    }
+                }
+                data_evidence.metadata_samples = beat.metadata_reports.clone();
+            } else if !beat.metadata_reports.is_empty() {
+                return Err(Failure::internal(
+                    "physical metadata sampled while MD disabled",
+                ));
+            }
+            evidence.push(data_evidence);
         }
         let mut failures = self.receive_batch(
             at,
@@ -930,13 +1253,14 @@ impl Ledger {
                 .obligations[beat.input.index as usize];
             if obligation.status == Status::Planned
                 && obligation.supplied.is_some()
-                && !evidence.unknown.is_empty()
+                && (!evidence.unknown.is_empty() || !evidence.metadata_samples.is_empty())
             {
                 obligation.input_evidence = Some(evidence.clone());
             }
             let timing_faults: Vec<_> = beat
                 .lane_reports
                 .iter()
+                .chain(beat.metadata_reports.iter())
                 .filter(|r| {
                     r.faults.iter().any(|f| {
                         matches!(
@@ -975,6 +1299,116 @@ impl Ledger {
         }
         Ok(failures)
     }
+    pub(crate) fn receive_parities(
+        &mut self,
+        at: SimTime,
+        inputs: &[crate::data_parity::WriteParityInput],
+    ) -> ExecutionResult<()> {
+        let mut seen = BTreeSet::new();
+        for input in inputs {
+            let plan = self.get(&input.transfer).map_err(Failure::input)?;
+            let o = plan
+                .obligations
+                .get(usize::from(input.index) + 8)
+                .filter(|_| input.index < 8)
+                .ok_or_else(|| Failure::input("no corresponding WRITE parity obligation"))?;
+            if !plan.is_write()
+                || plan.cancellation.is_some()
+                || o.at != at
+                || o.status != Status::Planned
+                || o.parity.as_ref().is_none_or(|p| p.received.is_some())
+                || !seen.insert((&input.transfer, input.index))
+            {
+                return Err(Failure::input(
+                    "invalid, mistimed or duplicate WRITE parity input",
+                ));
+            }
+            if plan.mode.mr0 & 2 == 0 && input.dbi.is_some() {
+                return Err(Failure::input("DBI sideband supplied with WDBI disabled"));
+            }
+        }
+        for input in inputs {
+            let parity = self
+                .operations
+                .get_mut(&input.transfer)
+                .unwrap()
+                .obligations[usize::from(input.index) + 8]
+                .parity
+                .as_mut()
+                .unwrap();
+            parity.received = Some(input.value);
+            parity.dbi = input.dbi;
+        }
+        Ok(())
+    }
+    pub(crate) fn receive_sampled_parities(
+        &mut self,
+        at: SimTime,
+        inputs: &[crate::write_strobe::ReceivedWriteParity],
+    ) -> ExecutionResult<()> {
+        for p in inputs {
+            let window = self
+                .physical_samples
+                .get(&(p.input.transfer.clone(), p.input.index + 8))
+                .ok_or_else(|| Failure::internal("undeclared physical parity receipt"))?;
+            if p.at != at
+                || p.confirmed_at != window.hold_until
+                || p.report.sampled_at != p.at
+                || p.report.finalized_at != p.confirmed_at
+                || p.report.pin != "DPAR"
+                || window.at != p.at
+                || self.physical_edges[&(window.pc, window.at)].status != Status::Confirmed
+            {
+                return Err(Failure::internal(
+                    "invalid physical parity sampling frontier",
+                ));
+            }
+        }
+        self.receive_parities(
+            at,
+            &inputs.iter().map(|p| p.input.clone()).collect::<Vec<_>>(),
+        )?;
+        for p in inputs {
+            self.operations
+                .get_mut(&p.input.transfer)
+                .unwrap()
+                .obligations[usize::from(p.input.index) + 8]
+                .parity
+                .as_mut()
+                .unwrap()
+                .sampling = Some(p.report.clone());
+        }
+        Ok(())
+    }
+    pub(crate) fn capture_parity_data(
+        &mut self,
+        id: &str,
+        index: u8,
+        data: Beat,
+        expected: Option<crate::pins::Logic>,
+    ) {
+        if let Some(o) = self
+            .operations
+            .get_mut(id)
+            .and_then(|p| p.obligations.get_mut(usize::from(index) + 8))
+            && let Some(parity) = o.parity.as_mut()
+        {
+            parity.data = Some(data);
+            parity.expected = expected;
+        }
+    }
+    pub(crate) fn set_parity_expected(
+        &mut self,
+        id: &str,
+        index: u8,
+        expected: crate::pins::Logic,
+    ) {
+        self.operations.get_mut(id).unwrap().obligations[usize::from(index)]
+            .parity
+            .as_mut()
+            .unwrap()
+            .expected = Some(expected);
+    }
     pub fn operation_failures(&self, id: &str) -> Result<Vec<WriteFault>> {
         Ok(self
             .get(id)?
@@ -990,6 +1424,7 @@ impl Ledger {
         let mut failures = vec![];
         for dependency in &plan.fact(reference.fact).dependencies {
             let roots = match dependency {
+                Dependency::PhysicalEdges { .. } => vec![],
                 Dependency::Obligation(index) => plan.obligations[*index as usize]
                     .failure
                     .clone()
@@ -1034,9 +1469,26 @@ impl Ledger {
         {
             return Err(Failure::internal("internal: invalid obligation audit"));
         }
-        if obligation.owner == Responsibility::Controller && obligation.supplied.is_none() {
+        if obligation.owner == Responsibility::Controller
+            && if let Some(parity) = &obligation.parity {
+                parity.received.is_none()
+            } else {
+                obligation.supplied.is_none()
+            }
+        {
+            if let Some(window) = self.physical_samples.get(&(id.to_owned(), index)) {
+                return Err(Failure::internal(format!(
+                    "internal: physical WRITE sample receipt missing for {id}:beat{index}; edge={} fs, hold_until={} fs; {}; physical deadlines and sampling must be resolved before logical audit",
+                    window.at.0, window.hold_until.0, window.evidence.source
+                )));
+            }
             let mut failure = Failure::missing_input(format!(
-                "missing BL8 beat {index} for {id}; obligation={id}:beat{index}; {}",
+                "missing {} {index} for {id}; obligation={id}:beat{index}; {}",
+                if obligation.parity.is_some() {
+                    "DPAR UI"
+                } else {
+                    "BL8 beat"
+                },
                 obligation.evidence.source
             ));
             failure.write_fault = Some(Box::new(WriteFault {
@@ -1056,8 +1508,16 @@ impl Ledger {
         Ok(obligation.supplied.take())
     }
     pub fn confirm(&mut self, id: &str, key: FactKey, at: SimTime) -> Result<()> {
-        if !matches!(key, FactKey::DataStart | FactKey::DataEnd) && self.physical_pending(id) {
-            return Err("internal: milestone has unconfirmed physical WRITE obligation".into());
+        for dependency in &self.get(id)?.fact(key).dependencies {
+            if let Dependency::PhysicalEdges { through } = dependency
+                && self.physical_edges.values().any(|e| {
+                    e.at <= *through
+                        && e.operations.iter().any(|op| op == id)
+                        && e.status != Status::Confirmed
+                })
+            {
+                return Err("internal: milestone has unconfirmed physical WRITE obligation".into());
+            }
         }
         if let Some(close) = self.get(id)?.scheduled_close.as_ref()
             && close.start == key
@@ -1085,6 +1545,7 @@ impl Ledger {
         }
         for dependency in &fact.dependencies {
             let status = match dependency {
+                Dependency::PhysicalEdges { .. } => &Status::Confirmed,
                 Dependency::Fact(key) => &plan.fact(*key).status,
                 Dependency::Obligation(index) => &plan.obligations[*index as usize].status,
             };
@@ -1179,6 +1640,7 @@ impl Ledger {
                 return Err("internal: physical fault refers to an inactive WRITE".into());
             }
         }
+        self.active.extend(fault.operations.iter().cloned());
         let reason = format!(
             "physical WRITE {:?} detected at {} fs",
             fault.kind, fault.detected_at.0
@@ -1300,7 +1762,7 @@ mod physical_tests {
     use super::*;
     use crate::device::{Command, CommandInput, InputBatch, Simulator};
 
-    fn accepted_write() -> (Ledger, crate::write_strobe::WriteEdgeDeclaration) {
+    fn accepted_core() -> Simulator {
         let config: crate::config::Config =
             serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
         let mut core = Simulator::new(config.validate().unwrap());
@@ -1314,6 +1776,9 @@ mod physical_tests {
             (13_000_000, "write", Command::Write { bank, column: 3 }),
         ] {
             core.enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
                 at: SimTime(at),
                 commands: vec![CommandInput {
                     id: id.into(),
@@ -1324,6 +1789,10 @@ mod physical_tests {
             .unwrap();
         }
         core.run_until(SimTime(16_000_000)).unwrap();
+        core
+    }
+    fn accepted_write() -> (Ledger, crate::write_strobe::WriteEdgeDeclaration) {
+        let core = accepted_core();
         let mut ledger = Ledger::default();
         ledger.commit(core.inspect().operations.remove(0)).unwrap();
         let mut receiver = crate::write_strobe::WriteStrobeReceiver::new(
@@ -1340,6 +1809,283 @@ mod physical_tests {
         )
         .unwrap();
         (ledger, receiver.take_declarations().remove(0))
+    }
+    #[test]
+    fn retirement_retains_pending_and_failed_facts_beyond_their_nominal_times() {
+        let (mut ledger, _) = accepted_write();
+        let template = ledger.get("write").unwrap().clone();
+        let mut completed = template.clone();
+        completed.id = "completed".into();
+        for f in completed.facts.values_mut() {
+            f.status = Status::Confirmed;
+        }
+        for o in &mut completed.obligations {
+            o.status = Status::Confirmed;
+        }
+        let mut newer = completed.clone();
+        newer.id = "newer".into();
+        newer.start = SimTime(100_000_000);
+        for f in newer.facts.values_mut() {
+            f.at.0 += 100_000_000;
+        }
+        let mut failed = completed.clone();
+        failed.id = "failed".into();
+        failed.obligations[0].status = Status::Failed {
+            reason: "missing beat".into(),
+        };
+        for p in [completed, newer, failed] {
+            ledger.commit(p).unwrap();
+        }
+        ledger.retire_completed(SimTime(1_000_000_000));
+        assert_eq!(
+            ledger.active,
+            BTreeSet::from(["write".into(), "newer".into(), "failed".into()])
+        );
+        assert!(ledger.get("completed").is_ok());
+        // Internal historical assessments must still consult archived bounds.
+        let bound = template.fact(FactKey::RowCloseReady);
+        let historical = ledger
+            .evaluate(
+                "pre",
+                SimTime(0),
+                SimTime(0),
+                &[Requirement {
+                    capability: Capability::CloseRow,
+                    target: Some(BankKey {
+                        pc: template.address.pc,
+                        sid: template.address.sid,
+                        bank: template.address.bank,
+                    }),
+                    at: SimTime(0),
+                    edge: Edge::Rising,
+                    forecast: false,
+                    evidence: bound.evidence.clone(),
+                }],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(historical.archived_plan_count, 0);
+        assert!(
+            historical
+                .blockers
+                .iter()
+                .any(|b| b.producer.operation == "completed")
+        );
+        assert_eq!(
+            ledger.get("write").unwrap().obligations[0].status,
+            Status::Planned
+        );
+        ledger.cancel_pending(SimTime(1_000_000_001), "reset");
+        ledger.retire_completed(SimTime(1_000_000_002));
+        assert!(ledger.active.is_empty());
+        assert!(ledger.dominant.is_empty());
+        assert_eq!(
+            ledger.get("failed").unwrap().obligations[0].status,
+            Status::Failed {
+                reason: "missing beat".into()
+            }
+        );
+    }
+    #[test]
+    fn physical_declarations_must_precede_data_execution() {
+        let (mut ledger, declaration) = accepted_write();
+        ledger
+            .operations
+            .get_mut("write")
+            .unwrap()
+            .facts
+            .get_mut(&FactKey::DataStart)
+            .unwrap()
+            .status = Status::Confirmed;
+        let before = crate::snapshot::encode(b"retirement", &ledger, "test").unwrap();
+        assert!(
+            ledger
+                .declare_physical_edges(0, declaration)
+                .unwrap_err()
+                .contains("after data execution")
+        );
+        assert_eq!(
+            crate::snapshot::encode(b"retirement", &ledger, "test").unwrap(),
+            before
+        );
+    }
+    #[test]
+    fn missing_adapter_receipt_is_internal_without_reclassifying_controller_input() {
+        use crate::response::FailureKind;
+        let (mut ledger, declaration) = accepted_write();
+        let window = declaration.samples[0].clone();
+        let missing = ledger.fulfill("write", 0, window.at).unwrap_err();
+        assert!(missing.write_fault.is_some());
+        ledger.declare_physical_edges(0, declaration).unwrap();
+        for confirmed in [false, true] {
+            if confirmed {
+                ledger
+                    .confirm_physical_edge(0, window.at, crate::pins::Edge::Rising)
+                    .unwrap();
+            }
+            let failure = ledger.fulfill("write", 0, window.at).unwrap_err();
+            assert_eq!(failure.kind, FailureKind::Internal);
+            assert!(failure.write_fault.is_none());
+            assert!(failure.message.contains("hold_until=17010000"));
+            assert_eq!(
+                ledger.get("write").unwrap().obligations[0].status,
+                Status::Planned
+            );
+        }
+    }
+    #[test]
+    fn simulator_does_not_blame_controller_when_physical_adapter_omits_receipt() {
+        use crate::response::{Cause, DeviceConsequence, DiagnosticKind};
+        let (_, declaration) = accepted_write();
+        let at = declaration.samples[0].at;
+        let edges = declaration.edges.clone();
+        let mut core = accepted_core();
+        core.declare_physical_write(0, declaration).unwrap();
+        for (time, edge) in edges.into_iter().filter(|(time, _)| *time <= at) {
+            core.confirm_physical_write_edge(0, time, edge).unwrap();
+        }
+        assert!(
+            core.run_until(at)
+                .unwrap_err()
+                .contains("sample receipt missing")
+        );
+        let diagnostic = core.diagnostics().last().unwrap();
+        assert_eq!(diagnostic.kind, DiagnosticKind::InternalError);
+        assert_eq!(diagnostic.consequence, DeviceConsequence::InternalFailure);
+        assert!(
+            diagnostic.causes.iter().any(
+                |cause| matches!(cause,Cause::Obligation(r) if r.operation=="write"&&r.index==0)
+            )
+        );
+        assert_eq!(
+            core.inspect().operations[0].obligations[0].status,
+            Status::Planned
+        );
+        assert!(
+            core.inspect().operations[0].obligations[0]
+                .failure
+                .is_none()
+        );
+        assert!(core.inspect().stopped);
+    }
+    #[test]
+    fn common_obligations_detect_silent_deadlines_and_observed_phase_errors() {
+        use crate::write_strobe::StrobeFaultKind;
+        let (mut ledger, declaration) = accepted_write();
+        let (at, edge) = declaration.edges[0];
+        ledger.declare_physical_edges(0, declaration).unwrap();
+        assert!(
+            ledger
+                .assess_physical_edge(0, SimTime(at.0 - 1), None, false)
+                .unwrap()
+                .is_none()
+        );
+        let missing = ledger
+            .assess_physical_edge(0, at, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing.kind, StrobeFaultKind::MissingEdge);
+        assert_eq!(missing.operations, vec!["write"]);
+        assert_eq!(missing.expected_at, Some(at));
+        assert_eq!(missing.expected_edge, Some(edge));
+        assert_eq!(missing.ck_fs, 1_000_000);
+        assert_eq!(missing.wl_cycles, 4);
+        assert_eq!(missing.dqss_fs, 0);
+        assert!(
+            ledger
+                .assess_physical_edge(0, at, Some(edge), false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(ledger.next_physical_edge(0), Some((at, edge))); // Assessment does not fabricate receipt.
+        let late = ledger
+            .assess_physical_edge(0, SimTime(at.0 + 1), Some(edge), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(late.kind, StrobeFaultKind::MissingEdge);
+        let early = ledger
+            .assess_physical_edge(0, SimTime(at.0 - 1), Some(edge), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(early.kind, StrobeFaultKind::UnexpectedPhase);
+        let opposite = if edge == crate::pins::Edge::Rising {
+            crate::pins::Edge::Falling
+        } else {
+            crate::pins::Edge::Rising
+        };
+        assert_eq!(
+            ledger
+                .assess_physical_edge(0, at, Some(opposite), false)
+                .unwrap()
+                .unwrap()
+                .kind,
+            StrobeFaultKind::UnexpectedPhase
+        );
+        assert_eq!(
+            ledger
+                .assess_physical_edge(0, at, None, true)
+                .unwrap()
+                .unwrap()
+                .kind,
+            StrobeFaultKind::InvalidDifferential
+        );
+        assert!(
+            ledger
+                .assess_physical_edge(1, at, None, false)
+                .unwrap()
+                .is_none()
+        );
+        ledger.fail_physical(&missing).unwrap();
+        assert!(
+            ledger
+                .physical_edges()
+                .all(|e| matches!(e.status, Status::Failed { .. }))
+        );
+        assert!(
+            ledger
+                .get("write")
+                .unwrap()
+                .obligations
+                .iter()
+                .all(|o| matches!(o.status, Status::Failed { .. }))
+        );
+    }
+    #[test]
+    fn common_edge_receipts_and_extra_edge_keep_confirmed_history() {
+        use crate::write_strobe::StrobeFaultKind;
+        let (mut ledger, declaration) = accepted_write();
+        let edges = declaration.edges.clone();
+        ledger.declare_physical_edges(0, declaration).unwrap();
+        for (at, edge) in &edges {
+            assert!(
+                ledger
+                    .assess_physical_edge(0, *at, Some(*edge), false)
+                    .unwrap()
+                    .is_none()
+            );
+            ledger.confirm_physical_edge(0, *at, *edge).unwrap();
+        }
+        let at = SimTime(edges.last().unwrap().0.0 + 1);
+        assert!(
+            ledger
+                .assess_physical_edge(0, at, None, false)
+                .unwrap()
+                .is_none()
+        );
+        let extra = ledger
+            .assess_physical_edge(0, at, Some(crate::pins::Edge::Rising), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extra.kind, StrobeFaultKind::ExtraEdge);
+        assert_eq!(extra.operations, vec!["write"]);
+        assert_eq!(extra.expected_at, None);
+        ledger.fail_physical(&extra).unwrap();
+        assert!(
+            ledger
+                .physical_edges()
+                .all(|e| e.status == Status::Confirmed)
+        );
     }
 
     #[test]
@@ -1486,6 +2232,7 @@ mod physical_tests {
             .confirm_physical_edge(0, window.at, crate::pins::Edge::Rising)
             .unwrap();
         let mut receipt = crate::write_strobe::ReceivedWriteBeat {
+            metadata_reports: vec![],
             at: window.at,
             confirmed_at: SimTime(window.hold_until.0 - 1),
             input: crate::device::WriteInput {
@@ -1494,6 +2241,7 @@ mod physical_tests {
                 beat: Beat {
                     value: 0,
                     known_mask: u32::MAX,
+                    ..Default::default()
                 },
             },
             lane_reports: (0..32)

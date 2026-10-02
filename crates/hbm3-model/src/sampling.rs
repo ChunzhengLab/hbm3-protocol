@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct SampleRequest {
     pub id: String,
     pub pin: String,
+    /// An explicitly zero setup window samples the resolved current batch.
     pub setup: SimDuration,
+    /// An explicitly zero hold window confirms in the sampling batch.
     pub hold: SimDuration,
     pub rule: String,
     pub source: String,
@@ -90,10 +92,6 @@ impl SamplingBus {
                 || !self.used_ids.insert(request.id.clone())
             {
                 return Err("sample requires unique ID, rule and source".into());
-            }
-            // Zero margins would hide same-batch data/edge ambiguity.
-            if request.setup.0 == 0 || request.hold.0 == 0 {
-                return Err("sampling requires positive setup and hold".into());
             }
             self.bus.inspect(&request.pin)?;
             at.checked_add(request.hold)?;

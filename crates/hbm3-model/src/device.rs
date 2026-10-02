@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "command_evaluation.rs"]
 mod command_evaluation;
+#[path = "ecs_execution.rs"]
+mod ecs_execution;
+#[path = "mode_register_port.rs"]
+mod mode_register_port;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BankKey {
     pub pc: u8,
@@ -63,6 +67,12 @@ pub enum Command {
     RefreshBank {
         bank: BankKey,
     },
+    RefreshManagementAll {
+        pc: u8,
+    },
+    RefreshManagementBank {
+        bank: BankKey,
+    },
     ModeRegisterSet {
         address: u8,
         value: u8,
@@ -100,6 +110,12 @@ pub struct InputBatch {
     pub at: SimTime,
     pub commands: Vec<CommandInput>,
     pub writes: Vec<WriteInput>,
+    #[serde(default)]
+    pub parities: Vec<crate::data_parity::WriteParityInput>,
+    #[serde(default)]
+    pub ecc_reads: Vec<crate::ecc::ReadOutcome>,
+    #[serde(default)]
+    pub ecs_cycles: Vec<crate::ecs::Cycle>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandRecord {
@@ -144,11 +160,22 @@ pub struct Inspection {
     pub operations: Vec<OperationPlan>,
     pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
     pub physical_samples: Vec<crate::contracts::PhysicalWriteSampleView>,
+    pub refresh_obligations: Vec<crate::refresh::RefreshObligation>,
+    pub raa: Option<crate::rfm::RaaView>,
     pub test_port: crate::ieee1500::PortState,
+    pub derr: [crate::pins::Logic; 2],
+    pub ecs: crate::ecs::EcsView,
+    pub ecc_test_pairs: [Option<crate::ecc_test::TestPair>; 2],
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Issued {
+    received_command: Option<Command>,
+    mode_parameters: Vec<crate::contracts::ParameterBinding>,
     ca_parity_enabled: bool,
+    parity_latency: u64,
+    mr0: u8,
+    mr9: Option<u8>,
+    mr8: Option<u8>,
     read_latency: u64,
     ap_wr: u64,
     ap_ras: u64,
@@ -166,9 +193,26 @@ struct SlotClaim {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Event {
     Batch(InputBatch),
+    PinBatch(InputBatch),
+    SampledInitialization {
+        at: SimTime,
+        input: CommandInput,
+    },
+    SampledPort {
+        at: SimTime,
+        input: CommandInput,
+    },
+    EccReads(Vec<crate::ecc::ReadOutcome>),
+    EcsCycles(Vec<crate::ecs::Cycle>),
+    EcsPeriod,
+    EcsScanDue,
     SampledWrites {
         at: SimTime,
         beats: Vec<crate::write_strobe::ReceivedWriteBeat>,
+    },
+    SampledParities {
+        at: SimTime,
+        inputs: Vec<crate::write_strobe::ReceivedWriteParity>,
     },
     Decode(Issued),
     ObligationDue {
@@ -183,6 +227,8 @@ enum Event {
         bank: BankKey,
         until: u64,
     },
+    ChannelIdOutput,
+    DerrBoundary,
     RefreshAudit,
     RefreshDone {
         bank: BankKey,
@@ -192,7 +238,7 @@ enum Event {
 impl Event {
     fn causes(&self) -> Vec<Cause> {
         match self {
-            Self::Batch(batch) => batch
+            Self::Batch(batch) | Self::PinBatch(batch) => batch
                 .commands
                 .iter()
                 .map(|c| Cause::Command {
@@ -205,6 +251,12 @@ impl Event {
                         index: w.index,
                     })
                 }))
+                .chain(batch.parities.iter().map(|p| {
+                    Cause::InputBeat(ObligationRef {
+                        operation: p.transfer.clone(),
+                        index: p.index.saturating_add(8),
+                    })
+                }))
                 .collect(),
             Self::SampledWrites { beats, .. } => beats
                 .iter()
@@ -215,6 +267,12 @@ impl Event {
                     })
                 })
                 .collect(),
+            Self::SampledPort { at, input } | Self::SampledInitialization { at, input } => {
+                vec![Cause::Command {
+                    operation: input.id.clone(),
+                    start: *at,
+                }]
+            }
             Self::Decode(issued) => vec![Cause::Command {
                 operation: issued.id.clone(),
                 start: SimTime(issued.start),
@@ -235,8 +293,13 @@ impl Event {
 /// this value changes the live model until the entire decode group validates.
 #[derive(Debug, Default)]
 struct PreparedCommand {
+    raa: Option<crate::rfm::RaaState>,
+    ecc_test: Option<crate::ecc_test::TestState>,
+    ecc_test_entry: Option<String>,
+    ecs_reset: bool,
+    retain_ecc_outcomes: bool,
     banks: Vec<(BankKey, BankState)>,
-    events: Vec<(u64, u8, Event)>,
+    events: Vec<(u64, i8, Event)>,
     registers: Option<crate::registers::ModeRegisters>,
     lifecycle: Option<crate::lifecycle::Lifecycle>,
     refresh_rounds: Option<crate::refresh::RefreshRounds>,
@@ -269,6 +332,13 @@ impl PreparedCommand {
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Simulator {
+    raa: crate::rfm::RaaState,
+    read_dbi: [crate::dbi::DbiEncoder; 2],
+    ecc_reads: BTreeMap<String, crate::ecc::ReadOutcome>,
+    ecc_test: crate::ecc_test::TestState,
+    ecs: crate::ecs::EcsState,
+    derr: [crate::pins::Logic; 2],
+    derr_windows: BTreeMap<(String, u8), (u64, u64)>,
     config: ValidatedConfig,
     registers: crate::registers::ModeRegisters,
     lifecycle: crate::lifecycle::Lifecycle,
@@ -276,7 +346,7 @@ pub struct Simulator {
     banks: BTreeMap<BankKey, BankState>,
     idle_since: BTreeMap<BankKey, u64>,
     memory: SparseMemory,
-    queue: BTreeMap<(u64, u8, u64), Event>,
+    queue: BTreeMap<(u64, i8, u64), Event>,
     sequence: u64,
     closed: Option<u64>,
     now: u64,
@@ -295,12 +365,65 @@ pub struct Simulator {
     refresh_rounds: crate::refresh::RefreshRounds,
     refresh_accounting: Option<crate::refresh::RefreshAccounting>,
     mrs_windows: BTreeSet<u64>,
+    wrapper_mode_update: Option<crate::registers::ProgrammingEvent>,
     self_refresh_entered: Option<u64>,
     self_refresh_exited: Option<u64>,
     power_down_entered: Option<u64>,
     power_down_exited: Option<u64>,
 }
 impl Simulator {
+    fn rfm_level(&self) -> u8 {
+        self.registers
+            .read(8)
+            .expect("valid MR8 address")
+            .unwrap_or(0)
+            >> 4
+            & 3
+    }
+    fn rfm_required(&self) -> bool {
+        self.config.raw().rfm.is_some()
+            && (self.rfm_level() != 0
+                || self
+                    .config
+                    .raw()
+                    .device_identity
+                    .as_ref()
+                    .is_some_and(|d| d.rfm == Some(true)))
+    }
+    fn ignores_rfm(&self, command: &Command) -> bool {
+        matches!(
+            command,
+            Command::RefreshManagementAll { .. } | Command::RefreshManagementBank { .. }
+        ) && !self.rfm_required()
+    }
+    fn rfm_parameters(&self) -> Option<&crate::device_id::RfmParameters> {
+        self.rfm_required().then(|| {
+            self.config
+                .raw()
+                .device_identity
+                .as_ref()
+                .unwrap()
+                .rfm_levels[usize::from(self.rfm_level())]
+            .as_ref()
+            .unwrap()
+        })
+    }
+    fn rfm_rule(&self) -> crate::contracts::RuleRef {
+        let evidence = &self
+            .config
+            .raw()
+            .device_identity
+            .as_ref()
+            .expect("validated RFM identity")
+            .evidence;
+        crate::contracts::RuleRef::new(
+            &format!("RFM/RAA level {}", self.rfm_level()),
+            &format!(
+                "JESD238B.01 sections 6.3.2.7-6.3.2.8; Tables 36/37; Table 120 RAAIMT/RAAMMT/RAADEC; {:?}: {} / {}",
+                evidence.kind, evidence.document, evidence.locator,
+            ),
+        )
+    }
     pub(crate) fn config(&self) -> &ValidatedConfig {
         &self.config
     }
@@ -312,7 +435,23 @@ impl Simulator {
         let supported_sids = (0..(1 << geometry.sid_bits))
             .filter(|sid| !geometry.invalid_sid_values.contains(sid))
             .fold(0, |mask, sid| mask | (1 << sid));
+        let mut test_port = crate::ieee1500::PortState::configured(
+            supported_sids,
+            u8::from_str_radix(&config.raw().density_code, 2).expect("validated density code"),
+            config.raw().device_identity.as_ref(),
+        );
+        test_port.configure_channel_id(config.raw().channel_id.clone());
+        if config.raw().ecs.is_some() {
+            test_port.set_ecs_log(crate::ecs::EcsState::new().bits(supported_sids));
+        }
         let mut simulator = Self {
+            raa: Default::default(),
+            read_dbi: Default::default(),
+            ecc_reads: BTreeMap::new(),
+            ecc_test: Default::default(),
+            ecs: crate::ecs::EcsState::new(),
+            derr: [crate::pins::Logic::Zero; 2],
+            derr_windows: BTreeMap::new(),
             registers: if config.raw().startup == crate::config::Startup::Reset {
                 crate::registers::ModeRegisters::reset()
             } else {
@@ -322,7 +461,7 @@ impl Simulator {
                 config.raw().startup == crate::config::Startup::Preinitialized,
             ),
             config,
-            test_port: crate::ieee1500::PortState::with_supported_sids(supported_sids),
+            test_port,
             banks: BTreeMap::new(),
             idle_since: BTreeMap::new(),
             memory: SparseMemory::default(),
@@ -345,6 +484,7 @@ impl Simulator {
             refresh_rounds: crate::refresh::RefreshRounds::default(),
             refresh_accounting: None,
             mrs_windows: BTreeSet::new(),
+            wrapper_mode_update: None,
             self_refresh_entered: None,
             self_refresh_exited: None,
             power_down_entered: None,
@@ -354,17 +494,52 @@ impl Simulator {
             simulator
                 .start_refresh_accounting(0)
                 .expect("validated accounting");
+            simulator.synchronize_ecs_scan().expect("validated ECS");
         }
         simulator
     }
     pub fn initialization_state(&self) -> crate::lifecycle::InitState {
         self.lifecycle.state()
     }
+    pub(crate) fn validate_initialization_exit_drive(&self, at: SimTime) -> Result<()> {
+        self.lifecycle
+            .validate_exit_drive(at.0, self.config.raw().ck_period_fs)
+    }
     pub fn mode_register(&self, address: u8) -> Result<Option<u8>> {
         self.registers.read(address)
     }
     pub fn bank(&self, key: BankKey) -> BankState {
         self.banks.get(&key).cloned().unwrap_or(BankState::Idle)
+    }
+    fn transfer_memory(&self, operation: &str) -> Result<&SparseMemory> {
+        if crate::ecc_test::enabled(self.contracts.get(operation)?.mode.mr9) {
+            self.ecc_test.memory(operation)
+        } else {
+            Ok(&self.memory)
+        }
+    }
+    fn transfer_memory_mut(&mut self, operation: &str) -> Result<&mut SparseMemory> {
+        if crate::ecc_test::enabled(self.contracts.get(operation)?.mode.mr9) {
+            self.ecc_test.memory_mut(operation)
+        } else {
+            Ok(&mut self.memory)
+        }
+    }
+    fn ecc_evidence(
+        &self,
+        operation: &str,
+        outcome: &crate::ecc::ReadOutcome,
+    ) -> Result<crate::ecc::EccEvidence> {
+        let mut evidence = outcome.evidence();
+        if crate::ecc_test::enabled(self.contracts.get(operation)?.mode.mr9)
+            && matches!(
+                outcome.severity,
+                crate::ecc::Severity::Ne | crate::ecc::Severity::Ces | crate::ecc::Severity::Cem
+            )
+        {
+            evidence.returned_data = crate::ecc::DataOrigin::TestBaseline;
+        }
+        Ok(evidence)
     }
     pub fn read_memory(&self, address: BurstAddress) -> [Beat; 8] {
         self.memory.read(address)
@@ -378,10 +553,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-01\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-03\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-01\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-03\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -436,7 +611,7 @@ impl Simulator {
                 .map(|(key, state)| (*key, state.clone()))
                 .collect(),
             transfers: self.contracts.active_data(),
-            mode_registers: (0..=6)
+            mode_registers: (0..=15)
                 .map(|address| self.registers.read(address).expect("implemented register"))
                 .collect(),
             self_refresh: self.self_refresh_entered.is_some(),
@@ -445,7 +620,24 @@ impl Simulator {
             operations: self.contracts.plans().cloned().collect(),
             physical_edges: self.contracts.physical_edges().cloned().collect(),
             physical_samples: self.contracts.physical_sample_views(),
+            refresh_obligations: self
+                .refresh_accounting
+                .as_ref()
+                .map_or_else(Vec::new, |ledger| {
+                    ledger.obligations(self.now, &self.refresh_obligation_rule())
+                }),
             test_port: self.test_port.clone(),
+            derr: self.derr,
+            ecc_test_pairs: self.ecc_test.pairs.clone(),
+            ecs: self.ecs.view(),
+            raa: self.config.raw().rfm.as_ref().map(|_| {
+                self.raa.view(
+                    self.rfm_level(),
+                    self.rfm_required(),
+                    self.rfm_parameters(),
+                    self.rfm_rule(),
+                )
+            }),
         }
     }
     /// Complete the next timestamp, keeping simultaneous decode atomic, unless
@@ -476,7 +668,7 @@ impl Simulator {
     fn add(a: u64, b: u64) -> Result<u64> {
         a.checked_add(b).ok_or("time overflow".into())
     }
-    fn schedule(&mut self, at: u64, phase: u8, event: Event) -> Result<()> {
+    fn schedule(&mut self, at: u64, phase: i8, event: Event) -> Result<()> {
         let next = self
             .sequence
             .checked_add(1)
@@ -523,6 +715,68 @@ impl Simulator {
         self.diagnostics.push(diagnostic);
         Ok(())
     }
+    fn report_unknown_metadata(
+        &mut self,
+        operation: &str,
+        index: u8,
+        address: BurstAddress,
+        mask: u8,
+    ) -> Result<()> {
+        let reference = ObligationRef {
+            operation: operation.into(),
+            index,
+        };
+        let plan = self.contracts.get(operation)?;
+        let mut causes = vec![
+            Cause::InputBeat(reference.clone()),
+            Cause::Obligation(reference.clone()),
+        ];
+        causes.extend(
+            self.transfer_memory(operation)?.read_evidence(address)[index as usize]
+                .metadata_unknown
+                .iter()
+                .filter_map(|u| {
+                    if let crate::data_trust::UnknownCause::Sampling(r) = &u.cause {
+                        Some(Cause::Sampling(r.clone()))
+                    } else {
+                        None
+                    }
+                }),
+        );
+        self.record_diagnostic(Diagnostic {
+            schema: DIAGNOSTIC_SCHEMA.into(),
+            id: 0,
+            at: SimTime(self.now),
+            kind: DiagnosticKind::DataUncertainty,
+            causes,
+            rules: vec![
+                crate::contracts::RuleRef::new(
+                    "MD.unknown-input",
+                    "JESD238B.01 §6.9.2; Table 21 MR9 OP0; SPEC §10 unknown input policy",
+                )
+                .with_parameters(
+                    plan.mode
+                        .parameters
+                        .iter()
+                        .filter(|p| p.name == "MD")
+                        .cloned()
+                        .collect(),
+                ),
+            ],
+            evidence_complete: true,
+            consequence: DeviceConsequence::MetadataCommitted {
+                obligation: reference,
+                unknown_mask: mask,
+            },
+            host_action: match self.report_policy {
+                ReportPolicy::Continue => HostAction::Continue,
+                ReportPolicy::Pause => HostAction::Pause,
+            },
+            message: "WRITE metadata unknown; known DQ data retained".into(),
+            timing: vec![],
+            decision: None,
+        })
+    }
     fn report_unknown_data(
         &mut self,
         operation: &str,
@@ -547,7 +801,9 @@ impl Simulator {
             "model.write.unknown-data",
             "SPEC sections 8 and 10: separate value certainty, input evidence and protocol confidence",
         )];
-        for unknown in &self.memory.read_evidence(address)[index as usize].unknown {
+        for unknown in
+            &self.transfer_memory(operation)?.read_evidence(address)[index as usize].unknown
+        {
             if let crate::data_trust::UnknownCause::Sampling(report) = &unknown.cause {
                 let cause = Cause::Sampling(report.clone());
                 if !causes.contains(&cause) {
@@ -572,11 +828,16 @@ impl Simulator {
             message: format!("WRITE data committed with unknown bits 0x{mask:08x}; remaining operation effects retained; not a parity/AERR report"),
         })
     }
-    /// The physical adapter owns WDQS timing. The core consumes its typed
-    /// failure against accepted plans, without recomputing a strobe formula or
-    /// pretending to roll its logical confirmation frontier back or forward.
-    pub(crate) fn next_physical_write_edge(&self, pc: u8) -> Option<(SimTime, crate::pins::Edge)> {
-        self.contracts.next_physical_edge(pc)
+    /// The adapter produces timing declarations and observed evidence; common
+    /// obligations own deadline/phase assessment and accepted operation scope.
+    pub(crate) fn assess_physical_write_edge(
+        &self,
+        pc: u8,
+        at: SimTime,
+        edge: Option<crate::pins::Edge>,
+        invalid: bool,
+    ) -> Result<Option<crate::write_strobe::PhysicalWriteFault>> {
+        self.contracts.assess_physical_edge(pc, at, edge, invalid)
     }
     pub(crate) fn next_physical_write_deadline(&self) -> Option<SimTime> {
         self.contracts.next_physical_deadline()
@@ -612,23 +873,23 @@ impl Simulator {
         let mut invalidated_data = vec![];
         let mut failed_obligations = vec![];
         for id in &fault.operations {
-            let plan = self.contracts.get(id)?;
+            let plan = self.contracts.get(id)?.clone();
             causes.push(Cause::Command {
                 operation: id.clone(),
                 start: plan.start,
             });
             let address = plan.address;
-            let values = self.memory.read(address);
-            let evidence = self.memory.read_evidence(address);
+            let values = self.transfer_memory(id)?.read(address);
+            let evidence = self.transfer_memory(id)?.read_evidence(address);
             // Value certainty is preserved for confirmed beats, including a
             // postamble failure discovered after all data has been committed.
-            for obligation in &plan.obligations {
+            for obligation in plan.obligations.iter().filter(|o| o.parity.is_none()) {
                 if obligation.status == crate::contracts::Status::Confirmed {
                     let mut metadata = evidence[obligation.index as usize].clone();
                     if !metadata.physical_failures.contains(&fault) {
                         metadata.physical_failures.push(fault.clone());
                     }
-                    self.memory.write_with_evidence(
+                    self.transfer_memory_mut(id)?.write_with_evidence(
                         address,
                         obligation.index,
                         values[obligation.index as usize],
@@ -641,17 +902,21 @@ impl Simulator {
             let address = self.contracts.get(&failure.obligation.operation)?.address;
             causes.push(Cause::Obligation(failure.obligation.clone()));
             failed_obligations.push(failure.obligation.clone());
+            if failure.obligation.index >= 8 {
+                continue;
+            }
             let region = DataRegion {
                 address,
                 index: failure.obligation.index,
                 mask: u32::MAX,
             };
-            self.memory.write_with_evidence(
-                address,
-                region.index,
-                Beat::default(),
-                DataEvidence::failed(failure),
-            )?;
+            self.transfer_memory_mut(&failure.obligation.operation)?
+                .write_with_evidence(
+                    address,
+                    region.index,
+                    Beat::default(),
+                    DataEvidence::failed(failure),
+                )?;
             invalidated_data.push(region);
         }
         self.record_diagnostic(Diagnostic {
@@ -694,6 +959,17 @@ impl Simulator {
             "SPEC section 10: separate rejected candidates, accepted obligations, internal errors and host policy",
         )];
         let mut evidence_complete = false;
+        if !failure.refresh_violations.is_empty() {
+            rules.push(self.refresh_obligation_rule());
+            causes.extend(
+                failure
+                    .refresh_violations
+                    .iter()
+                    .cloned()
+                    .map(Cause::RefreshAccounting),
+            );
+            evidence_complete = true;
+        }
         let (kind, consequence) = match failure.kind {
             FailureKind::Candidate => (
                 DiagnosticKind::CandidateRejected,
@@ -738,9 +1014,10 @@ impl Simulator {
                     );
                 }
                 rules.push(plan.obligations[reference.index as usize].evidence.clone());
+                let parity_failure = plan.obligations[reference.index as usize].parity.is_some();
                 rules.push(crate::contracts::RuleRef::new(
-                    "model.write.invalidate-beat",
-                    "SPEC section 10: digital WRITE fault contract; only known target beat is invalidated; dependent facts remain failed",
+                    if parity_failure { "model.write.parity-obligation" } else { "model.write.invalidate-beat" },
+                    if parity_failure { "JESD238B.01 section 6.4.2; missing parity evidence fails its obligation, preserving array data" } else { "SPEC section 10: digital WRITE fault contract; only known target beat is invalidated; dependent facts remain failed" },
                 ));
                 causes.push(Cause::Command {
                     operation: plan.id.clone(),
@@ -766,13 +1043,17 @@ impl Simulator {
                     .as_deref()
                     .cloned()
                     .unwrap_or_else(|| (Beat::default(), DataEvidence::failed(fault)));
-                self.memory
-                    .write_with_evidence(address, reference.index, beat, metadata)?;
-                let invalidated_data = Some(DataRegion {
-                    address,
-                    index: reference.index,
-                    mask: !beat.known_mask,
-                });
+                let invalidated_data = if parity_failure {
+                    None
+                } else {
+                    self.transfer_memory_mut(&reference.operation)?
+                        .write_with_evidence(address, reference.index, beat, metadata)?;
+                    Some(DataRegion {
+                        address,
+                        index: reference.index,
+                        mask: !beat.known_mask,
+                    })
+                };
                 self.observe(
                     "ObligationFailed",
                     &reference.operation,
@@ -807,6 +1088,26 @@ impl Simulator {
             for blocker in &decision.blockers {
                 if !rules.contains(&blocker.rule) {
                     rules.push(blocker.rule.clone());
+                }
+                if let crate::decision::Evidence::RefreshAccounting(v) = &blocker.evidence {
+                    let cause = Cause::RefreshAccounting(v.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
+                if let crate::decision::Evidence::RefreshManagementLevelChange(v) =
+                    &blocker.evidence
+                {
+                    let cause = Cause::RefreshManagementLevelChange(v.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
+                }
+                if let crate::decision::Evidence::RefreshManagement(v) = &blocker.evidence {
+                    let cause = Cause::RefreshManagement(v.clone());
+                    if !causes.contains(&cause) {
+                        causes.push(cause);
+                    }
                 }
                 if let crate::decision::Evidence::References(references) = &blocker.evidence {
                     for cause in references {
@@ -874,7 +1175,13 @@ impl Simulator {
             Ok(())
         }
     }
-    pub fn enqueue_batch(&mut self, mut batch: InputBatch) -> Result<()> {
+    pub fn enqueue_batch(&mut self, batch: InputBatch) -> Result<()> {
+        self.enqueue_input_batch(batch, false)
+    }
+    pub(crate) fn enqueue_pin_batch(&mut self, batch: InputBatch) -> Result<()> {
+        self.enqueue_input_batch(batch, true)
+    }
+    fn enqueue_input_batch(&mut self, mut batch: InputBatch, pins: bool) -> Result<()> {
         if self.stopped
             || self.paused_after_report.is_some()
             || self.closed.is_some_and(|t| batch.at.0 <= t)
@@ -896,7 +1203,8 @@ impl Simulator {
                 }
                 _ => input.command.clone(),
             };
-            if matches!(input.command,Command::PrechargeAll{pc}|Command::RefreshAll{pc} if pc>1) {
+            if matches!(input.command,Command::PrechargeAll{pc}|Command::RefreshAll{pc}|Command::RefreshManagementAll{pc} if pc>1)
+            {
                 return Err("PC out of range".into());
             }
         }
@@ -910,7 +1218,15 @@ impl Simulator {
             self.validate_command_address(&input.command, &catalog)?;
         }
         batch.commands.sort_by(|a, b| a.id.cmp(&b.id));
-        self.schedule(batch.at.0, 1, Event::Batch(batch.clone()))?;
+        self.schedule(
+            batch.at.0,
+            1,
+            if pins {
+                Event::PinBatch(batch.clone())
+            } else {
+                Event::Batch(batch.clone())
+            },
+        )?;
         self.ids.extend(ids);
         self.auto_ids.extend(automatic);
         self.batches.insert(batch.at.0);
@@ -943,6 +1259,12 @@ impl Simulator {
             }
         }
         let issued = Issued {
+            parity_latency: self.registers.parity_latency().unwrap_or(0),
+            mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+            mr9: self.registers.read(9).ok().flatten(),
+            mr8: self.registers.read(8).ok().flatten(),
+            received_command: None,
+            mode_parameters: self.registers.column_parameters(&self.config),
             read_latency: self.registers.cycles(2).unwrap_or(0),
             write_latency: self.registers.cycles(1).unwrap_or(0),
             ap_wr: self.registers.cycles(3).unwrap_or(0),
@@ -1032,6 +1354,12 @@ impl Simulator {
         }
         let is_mrs = matches!(column.command, Command::ModeRegisterSet { .. });
         let issued = Issued {
+            parity_latency: self.registers.parity_latency().unwrap_or(0),
+            mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+            mr9: self.registers.read(9).ok().flatten(),
+            mr8: self.registers.read(8).ok().flatten(),
+            received_command: None,
+            mode_parameters: self.registers.column_parameters(&self.config),
             id: id.clone(),
             start: column.start_rise.0,
             command: column.command,
@@ -1066,6 +1394,143 @@ impl Simulator {
         self.ids.insert(id);
         Ok(())
     }
+    pub(crate) fn validate_sampled_power_start(
+        &mut self,
+        start: SimTime,
+        command: &Command,
+    ) -> Result<()> {
+        self.run_until(start)?;
+        let issued = self.issued_at(
+            start.0,
+            &CommandInput {
+                id: "pin-power-entry-check".into(),
+                command: command.clone(),
+            },
+        );
+        let decision = self.assess_command(&issued, false, true)?.0;
+        if decision.status != crate::decision::DecisionStatus::Allowed {
+            return Err(format!(
+                "low-power entry rejected at its first edge: {}",
+                serde_json::to_string(&decision).map_err(|e| e.to_string())?
+            ));
+        }
+        Ok(())
+    }
+    /// Table 30 PDE/SRE occupy both row edges, but bind their requirements
+    /// and effects to the first edge. No independently rebuilt power timing.
+    pub(crate) fn enqueue_sampled_power(
+        &mut self,
+        id: String,
+        start: SimTime,
+        decoded: SimTime,
+        confirmed: SimTime,
+        command: Command,
+    ) -> Result<()> {
+        if self.stopped
+            || self.closed.is_some_and(|t| decoded.0 <= t)
+            || id.is_empty()
+            || self.ids.contains(&id)
+            || !start.0.is_multiple_of(self.ck())
+            || decoded.0 != Self::add(start.0, self.ck() / 2)?
+            || confirmed < decoded
+            || !matches!(
+                command,
+                Command::PowerDownEnter | Command::SelfRefreshEnter | Command::SelfRefreshHold
+            )
+        {
+            return Err("invalid sampled PDE/SRE or closed frontier".into());
+        }
+        self.validate_command_feature(&command)?;
+        for slot in [start.0, decoded.0] {
+            if self.slots.contains_key(&(false, slot)) {
+                return Err("sampled power row slot conflict".into());
+            }
+        }
+        let issued = self.issued_at(
+            start.0,
+            &CommandInput {
+                id: id.clone(),
+                command,
+            },
+        );
+        self.schedule(decoded.0, 2, Event::Decode(issued))?;
+        for slot in [start.0, decoded.0] {
+            self.slots.insert(
+                (false, slot),
+                SlotClaim {
+                    owner: id.clone(),
+                    row_nop: false,
+                },
+            );
+        }
+        self.ids.insert(id);
+        Ok(())
+    }
+    /// Confirmed WSP sampling, independent of R/C command slots. Region 3
+    /// follows mission input and decode in this deterministic digital model.
+    pub(crate) fn enqueue_sampled_port(
+        &mut self,
+        at: SimTime,
+        id: String,
+        event: crate::ieee1500::PortEvent,
+    ) -> Result<()> {
+        if self.stopped
+            || self.closed.is_some_and(|t| at.0 <= t)
+            || id.is_empty()
+            || self.ids.contains(&id)
+        {
+            return Err("sampled WSP event at closed frontier or duplicate ID".into());
+        }
+        let input = CommandInput {
+            id: id.clone(),
+            command: Command::TestPort { event },
+        };
+        self.validate_command_feature(&input.command)?;
+        self.schedule(at.0, 3, Event::SampledPort { at, input })?;
+        self.ids.insert(id);
+        Ok(())
+    }
+    pub(crate) fn enqueue_sampled_initialization(
+        &mut self,
+        at: SimTime,
+        id: String,
+        action: crate::lifecycle::InitAction,
+    ) -> Result<()> {
+        if self.stopped || self.closed.is_some_and(|t| at.0 <= t) || self.ids.contains(&id) {
+            return Err("sampled initialization at closed frontier or duplicate ID".into());
+        }
+        let asynchronous = matches!(
+            action,
+            crate::lifecycle::InitAction::PowerStable { .. }
+                | crate::lifecycle::InitAction::FunctionalReset { .. }
+        );
+        let input = CommandInput {
+            id: id.clone(),
+            command: Command::Initialize { action },
+        };
+        self.schedule(
+            at.0,
+            if asynchronous { -1 } else { 1 },
+            Event::SampledInitialization { at, input },
+        )?;
+        self.ids.insert(id);
+        Ok(())
+    }
+    pub(crate) fn next_initialization_ready_at(&self) -> Result<Option<SimTime>> {
+        if self.config.raw().ecs.is_some() && self.registers.read(9)?.is_none() {
+            return Ok(None);
+        }
+        self.lifecycle
+            .initialization_complete_at(
+                self.config
+                    .raw()
+                    .mrs
+                    .as_ref()
+                    .map_or(0, |m| m.mode_delay.value),
+                crate::lifecycle::SUPPORTED_MRS_MASK,
+            )
+            .map(|t| t.map(SimTime))
+    }
     pub(crate) fn enqueue_sampled_writes(
         &mut self,
         at: SimTime,
@@ -1075,6 +1540,80 @@ impl Simulator {
             return Err("sampled data at closed frontier".into());
         }
         self.schedule(at.0, 1, Event::SampledWrites { at, beats })
+    }
+    pub(crate) fn enqueue_sampled_parities(
+        &mut self,
+        at: SimTime,
+        inputs: Vec<crate::write_strobe::ReceivedWriteParity>,
+    ) -> Result<()> {
+        if self.stopped || self.closed.is_some_and(|t| at.0 <= t) {
+            return Err("sampled parity at closed frontier".into());
+        }
+        self.schedule(at.0, 1, Event::SampledParities { at, inputs })
+    }
+    pub(crate) fn enqueue_ecc_reads(
+        &mut self,
+        at: SimTime,
+        outcomes: Vec<crate::ecc::ReadOutcome>,
+    ) -> Result<()> {
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+        if self.stopped
+            || self.paused_after_report.is_some()
+            || self.closed.is_some_and(|t| at.0 <= t)
+        {
+            return Err("ECC evidence at closed frontier".into());
+        }
+        for outcome in &outcomes {
+            outcome.validate()?;
+        }
+        self.schedule(at.0, 1, Event::EccReads(outcomes))
+    }
+    fn receive_ecc_reads(
+        &mut self,
+        at: SimTime,
+        outcomes: &[crate::ecc::ReadOutcome],
+    ) -> ExecutionResult<()> {
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+        if !self.config.raw().features.iter().any(|f| f == "on_die_ecc") {
+            return Err("vendor ECC outcomes require on_die_ecc support".into());
+        }
+        let mut incoming = BTreeSet::new();
+        for outcome in outcomes {
+            outcome.validate()?;
+            let plan = self.contracts.get(&outcome.transfer)?;
+            if plan.is_write()
+                || plan.cancellation.is_some()
+                || plan.obligations[0].status != crate::contracts::Status::Planned
+                || at > plan.obligations[0].at
+            {
+                return Err(
+                    "ECC evidence requires an accepted READ before its first data UI".into(),
+                );
+            }
+            if crate::ecc_test::enabled(plan.mode.mr9) {
+                self.ecc_test.resolve(&outcome.transfer, Some(outcome))?;
+            }
+            if self.ecc_reads.contains_key(&outcome.transfer) || !incoming.insert(&outcome.transfer)
+            {
+                return Err("duplicate ECC outcome for READ".into());
+            }
+        }
+        for outcome in outcomes {
+            self.ecc_reads
+                .insert(outcome.transfer.clone(), outcome.clone());
+            self.observe(
+                "EccReadOutcomeReceived",
+                &outcome.transfer,
+                serde_json::to_string(outcome).map_err(|e| Failure::internal(e.to_string()))?,
+                None,
+                None,
+            );
+        }
+        Ok(())
     }
     pub fn run_until(&mut self, at: SimTime) -> Result<()> {
         if self.stopped {
@@ -1103,12 +1642,14 @@ impl Simulator {
                 }
             }
             self.now = time;
+            self.contracts
+                .retire_completed(SimTime(time.saturating_sub(self.ck())));
             // Failed candidates roll back their own proposed effects. Input
             // evidence for already accepted operations has a separate commit
             // boundary, so an unrelated new command cannot erase a valid beat.
             let causes = events.iter().flat_map(Event::causes).collect();
             let input_result = match events.as_slice() {
-                [Event::Batch(batch)] => self.contracts.receive_batch(
+                [Event::Batch(batch) | Event::PinBatch(batch)] => self.contracts.receive_batch(
                     SimTime(time),
                     batch
                         .writes
@@ -1116,6 +1657,10 @@ impl Simulator {
                         .map(|w| (w.transfer.as_str(), w.index, w.beat)),
                     self.config.raw().transfer_failure_policy,
                 ),
+                [Event::SampledParities { at, inputs }] => self
+                    .contracts
+                    .receive_sampled_parities(*at, inputs)
+                    .map(|_| vec![]),
                 [Event::SampledWrites { at, beats }] => self.contracts.receive_sampled_batch(
                     *at,
                     beats,
@@ -1123,6 +1668,15 @@ impl Simulator {
                 ),
                 _ => Ok(vec![]),
             };
+            let input_result = input_result.and_then(|failures| {
+                if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_slice() {
+                    self.contracts
+                        .receive_parities(SimTime(time), &batch.parities)?;
+                    self.receive_ecc_reads(SimTime(time), &batch.ecc_reads)?;
+                    self.receive_ecs_cycles(SimTime(time), &batch.ecs_cycles)?;
+                }
+                Ok(failures)
+            });
             // Accepted-transfer failures commit before candidate rollback,
             // just like valid evidence for already accepted operations.
             let input_result = match input_result {
@@ -1172,12 +1726,50 @@ impl Simulator {
         }
         self.closed = Some(at.0);
         self.now = at.0;
+        self.contracts
+            .retire_completed(SimTime(at.0.saturating_sub(self.ck())));
         Ok(())
     }
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {
         match event {
-            Event::Batch(batch) => self.accept_input(batch),
-            Event::SampledWrites { .. } => Ok(()),
+            Event::Batch(batch) | Event::PinBatch(batch) => self.accept_input(batch),
+            Event::SampledInitialization { input, .. } => {
+                let Command::Initialize { action } = &input.command else {
+                    return Err(Failure::internal("non-initialization event"));
+                };
+                self.accept_initialization(&input, action, true)
+            }
+            Event::SampledPort { input, .. } => {
+                let Command::TestPort { event } = &input.command else {
+                    return Err(Failure::internal("non-port in wrapper region"));
+                };
+                self.accept_test_port(&input, event, true)
+            }
+            Event::EccReads(outcomes) => self.receive_ecc_reads(SimTime(self.now), &outcomes),
+            Event::EcsCycles(cycles) => self.receive_ecs_cycles(SimTime(self.now), &cycles),
+            Event::EcsScanDue => self.audit_ecs_scan().map_err(Failure::internal),
+            Event::EcsPeriod => {
+                let config = self
+                    .config
+                    .raw()
+                    .ecs
+                    .as_ref()
+                    .ok_or("internal ECS period without config")?;
+                self.ecs.rollover(SimTime(self.now), config)?;
+                self.sync_ecs_log();
+                if let Some(next) = self.ecs.next_period() {
+                    self.schedule(next.0, 0, Event::EcsPeriod)?;
+                }
+                self.observe(
+                    "EcsCounterPeriod",
+                    "ECS",
+                    "current ERRCNT moved to previous; JESD238B.01 section 6.9.4".into(),
+                    None,
+                    None,
+                );
+                Ok(())
+            }
+            Event::SampledWrites { .. } | Event::SampledParities { .. } => Ok(()),
             Event::Decode(issued) => self.commit_decodes(vec![issued]),
             Event::PrechargeDone { bank, until } => {
                 if self.bank(bank) == (BankState::Precharging { until }) {
@@ -1193,11 +1785,30 @@ impl Simulator {
                 }
                 Ok(())
             }
+            Event::DerrBoundary => self.update_derr().map_err(Failure::internal),
+            Event::ChannelIdOutput => {
+                if self.test_port.confirm_channel_id_output(SimTime(self.now)) {
+                    self.observe(
+                        "ChannelIdOutputChanged",
+                        "",
+                        serde_json::to_string(&self.test_port.channel_id_output)
+                            .map_err(|e| e.to_string())?,
+                        None,
+                        None,
+                    );
+                }
+                Ok(())
+            }
             Event::RefreshAudit => {
                 let Some(accounting) = &self.refresh_accounting else {
                     return Ok(());
                 };
-                accounting.check(self.now).map_err(Failure::refresh)?;
+                let violations = accounting
+                    .assess_deadlines(self.now)
+                    .map_err(Failure::internal)?;
+                if !violations.is_empty() {
+                    return Err(Failure::refresh(violations));
+                }
                 if let Some(next) = accounting.next_deadline() {
                     self.schedule(next, 4, Event::RefreshAudit)
                         .map_err(Failure::internal)?;
@@ -1219,16 +1830,69 @@ impl Simulator {
                     }
                     return Ok(());
                 }
+                if obligation.parity.is_some() {
+                    return self.complete_parity(&operation, index);
+                }
                 let input_evidence = obligation.input_evidence.clone();
                 let supplied = self
                     .contracts
                     .fulfill(&operation, index, SimTime(self.now))?;
                 // Read visibility remains beat-time memory lookup at the bound
                 // row/address, independent of a subsequently closed bank.
+                let mode = self
+                    .contracts
+                    .get(&operation)
+                    .map_err(Failure::internal)?
+                    .mode
+                    .clone();
+                let md_enabled = mode.mr9.is_some_and(|m| m & 1 != 0);
+                let ecc = if !write && self.config.raw().features.iter().any(|f| f == "on_die_ecc")
+                {
+                    if index == 0 && crate::ecc_test::enabled(mode.mr9) {
+                        let result = self
+                            .ecc_test
+                            .resolve(&operation, self.ecc_reads.get(&operation))?;
+                        self.ecc_reads.insert(operation.clone(), result);
+                    }
+                    if index == 0
+                        && !crate::ecc_test::enabled(mode.mr9)
+                        && let Some(config) = &self.config.raw().ecs
+                        && let Some(outcome) = self.ecc_reads.get_mut(&operation)
+                        && outcome.severity == crate::ecc::Severity::Ces
+                    {
+                        let threshold = self.ecs.threshold(address, config.threshold.value);
+                        if outcome
+                            .ces_above_threshold
+                            .is_some_and(|supplied| supplied != threshold)
+                        {
+                            return Err(
+                                "READ CEs threshold evidence contradicts modeled ECS counters"
+                                    .into(),
+                            );
+                        }
+                        outcome.ces_above_threshold = Some(threshold);
+                        outcome.source.push_str(
+                            "; ECS current/previous ERRCNT > configured ERRTH, Tables 59/60",
+                        );
+                    }
+                    Some(
+                        self.ecc_reads
+                            .entry(operation.clone())
+                            .or_insert_with(|| crate::ecc::ReadOutcome::unavailable(&operation))
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
                 let beat = if write {
-                    let beat = supplied.ok_or_else(|| {
+                    let mut beat = supplied.ok_or_else(|| {
                         Failure::internal("internal: confirmed write without data")
                     })?;
+                    beat.metadata = if md_enabled {
+                        Some(beat.metadata.unwrap_or_default())
+                    } else {
+                        None
+                    };
                     let mut evidence = input_evidence.unwrap_or_else(|| {
                         DataEvidence::input(
                             !beat.known_mask,
@@ -1239,17 +1903,63 @@ impl Simulator {
                             vec![],
                         )
                     });
+                    if self.config.raw().features.iter().any(|f| f == "metadata")
+                        && evidence.metadata_samples.is_empty()
+                    {
+                        evidence.set_metadata_unknown(
+                            if md_enabled {
+                                u32::from(!beat.metadata.unwrap().known_mask & 3)
+                            } else {
+                                3
+                            },
+                            if md_enabled {
+                                crate::data_trust::UnknownCause::InputUnknown {
+                                    obligation: Some(ObligationRef {
+                                        operation: operation.clone(),
+                                        index,
+                                    }),
+                                }
+                            } else {
+                                crate::data_trust::UnknownCause::MetadataDisabled
+                            },
+                        );
+                    }
                     evidence.protocol_failures = self
                         .contracts
                         .operation_failures(&operation)
                         .map_err(Failure::internal)?;
-                    self.memory
+                    self.transfer_memory_mut(&operation)?
                         .write_with_evidence(address, index, beat, evidence)
                         .map_err(Failure::internal)?;
                     beat
                 } else {
-                    self.memory.read(address)[index as usize]
+                    let array = if crate::ecc_test::enabled(mode.mr9) {
+                        self.ecc_test.baseline(&operation)?
+                    } else {
+                        self.memory.read(address)[index as usize]
+                    };
+                    let mut beat = ecc
+                        .as_ref()
+                        .map_or(array, |outcome| outcome.beat(index, array));
+                    beat.metadata = if md_enabled {
+                        Some(beat.metadata.unwrap_or_default())
+                    } else {
+                        None
+                    };
+                    beat
                 };
+                let expected = if write {
+                    None
+                } else {
+                    let (encoded, dbi) =
+                        self.read_dbi[usize::from(address.pc)].encode(beat, mode.mr0 & 1 != 0);
+                    Some(crate::data_parity::generate(
+                        encoded,
+                        (mode.mr0 & 1 != 0).then_some(dbi),
+                    ))
+                };
+                self.contracts
+                    .capture_parity_data(&operation, index, beat, expected);
                 self.observe(
                     if write {
                         "WriteBeatCommitted"
@@ -1261,8 +1971,82 @@ impl Simulator {
                     Some(beat),
                     Some(index),
                 );
-                let evidence = self.memory.read_evidence(address)[index as usize].clone();
+                let mut evidence = self.transfer_memory(&operation)?.read_evidence(address)
+                    [index as usize]
+                    .clone();
+                if let Some(outcome) = &ecc {
+                    let result = self.ecc_evidence(&operation, outcome)?;
+                    if outcome.severity != crate::ecc::Severity::Ne
+                        || crate::ecc_test::enabled(mode.mr9)
+                    {
+                        let cause = crate::data_trust::UnknownCause::OnDieEcc {
+                            operation: operation.clone(),
+                            outcome: result.clone(),
+                        };
+                        evidence.unknown = if beat.known_mask == u32::MAX {
+                            vec![]
+                        } else {
+                            vec![crate::data_trust::UnknownBits {
+                                mask: !beat.known_mask,
+                                cause: cause.clone(),
+                            }]
+                        };
+                        evidence.metadata_samples.clear();
+                        evidence.set_metadata_unknown(
+                            u32::from(!beat.metadata.unwrap_or_default().known_mask & 3),
+                            cause,
+                        );
+                    }
+                    evidence.ecc = Some(result);
+                }
+                if !md_enabled {
+                    evidence.metadata_unknown.clear();
+                    evidence.metadata_samples.clear();
+                } else if beat.metadata.is_some_and(|m| m.known_mask != 3)
+                    && evidence.metadata_unknown.is_empty()
+                {
+                    evidence.set_metadata_unknown(
+                        u32::from(!beat.metadata.unwrap().known_mask & 3),
+                        evidence
+                            .unknown
+                            .first()
+                            .map_or(crate::data_trust::UnknownCause::Uninitialized, |u| {
+                                u.cause.clone()
+                            }),
+                    );
+                }
                 self.observations.last_mut().unwrap().data_evidence = Some(evidence);
+                if let Some(outcome) = &ecc {
+                    let enabled = mode.mr9.is_some_and(|m| m & 2 != 0);
+                    let output = crate::ecc::SeverityOutput {
+                        pc: address.pc,
+                        index,
+                        enabled,
+                        value: outcome.pins(index, enabled),
+                        outcome: self.ecc_evidence(&operation, outcome)?,
+                        source: "JESD238B.01 section 6.9.5 Tables 59/60; MR9 OP1 (Table 21)".into(),
+                    };
+                    self.observe(
+                        "ReadSeverityProduced",
+                        &operation,
+                        serde_json::to_string(&output)
+                            .map_err(|e| Failure::internal(e.to_string()))?,
+                        None,
+                        Some(index),
+                    );
+                    if index == 7 {
+                        self.ecc_reads.remove(&operation);
+                    }
+                }
+                if write && md_enabled && beat.metadata.is_some_and(|m| m.known_mask != 3) {
+                    self.report_unknown_metadata(
+                        &operation,
+                        index,
+                        address,
+                        !beat.metadata.unwrap().known_mask & 3,
+                    )
+                    .map_err(Failure::internal)?;
+                }
                 if write && beat.known_mask != u32::MAX {
                     self.report_unknown_data(&operation, index, address, !beat.known_mask)
                         .map_err(Failure::internal)?;
@@ -1326,8 +2110,100 @@ impl Simulator {
             }
         }
     }
+    fn accept_initialization(
+        &mut self,
+        input: &CommandInput,
+        action: &crate::lifecycle::InitAction,
+        physical: bool,
+    ) -> ExecutionResult<()> {
+        if self.config.raw().mrs.is_none() {
+            return Err("initialization requires MRS timings".into());
+        }
+        if matches!(action, crate::lifecycle::InitAction::Complete)
+            && self.config.raw().ecs.is_some()
+            && self.registers.read(9)?.is_none()
+        {
+            return Err(
+                "ECS requires explicit MR9 programming during initialization; section 6.9.4".into(),
+            );
+        }
+        let reset_started = self.lifecycle.state() != crate::lifecycle::InitState::ResetHeld;
+        self.lifecycle.apply_with_test_reset(
+            self.now,
+            action,
+            self.ck(),
+            self.config.raw().mrs.as_ref().unwrap().mode_delay.value,
+            self.test_port.hbm_reset,
+        )?;
+        if matches!(
+            action,
+            crate::lifecycle::InitAction::PowerStable { .. }
+                | crate::lifecycle::InitAction::FunctionalReset { .. }
+        ) {
+            self.test_port.reset_required = None;
+            // Physical WRST_n has its own sampled, asynchronous port event.
+            // A normalized control action represents both signals instead.
+            if !physical {
+                if self.test_port.hbm_reset {
+                    self.lifecycle.test_reset(self.now, false)?;
+                }
+                self.test_port.functional_reset(SimTime(self.now));
+            }
+            if reset_started {
+                self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
+                self.observe_reset_started(
+                    &input.id,
+                    if matches!(action, crate::lifecycle::InitAction::PowerStable { .. }) {
+                        crate::lifecycle::ResetSource::PowerUp
+                    } else {
+                        crate::lifecycle::ResetSource::ResetN
+                    },
+                )?;
+            }
+        }
+        if matches!(action, crate::lifecycle::InitAction::Complete) {
+            self.start_refresh_accounting(self.now)?;
+            self.synchronize_ecs_scan()?;
+        }
+        self.observe(
+            "InitializationAction",
+            &input.id,
+            serde_json::to_string(action).map_err(|e| Failure::internal(e.to_string()))?,
+            None,
+            None,
+        );
+        self.observe(
+            "InitializationStateChanged",
+            &input.id,
+            format!("{:?}", self.lifecycle.state()),
+            None,
+            None,
+        );
+        Ok(())
+    }
+    fn observe_reset_started(
+        &mut self,
+        id: &str,
+        source: crate::lifecycle::ResetSource,
+    ) -> ExecutionResult<()> {
+        self.observe(
+            "FunctionalResetStarted",
+            id,
+            serde_json::to_string(&source).map_err(|e| Failure::internal(e.to_string()))?,
+            None,
+            None,
+        );
+        Ok(())
+    }
     fn reset_mission_state(&mut self, reason: &str) {
         self.registers = crate::registers::ModeRegisters::reset();
+        self.read_dbi = Default::default();
+        self.ecc_reads.clear();
+        self.ecc_test = Default::default();
+        self.ecs = crate::ecs::EcsState::new();
+        self.sync_ecs_log();
+        self.derr_windows.clear();
+        self.reset_derr();
         self.banks.clear();
         self.idle_since.clear();
         self.history.clear();
@@ -1342,14 +2218,188 @@ impl Simulator {
             );
         }
         self.mrs_windows.clear();
+        self.wrapper_mode_update = None;
         self.refresh_rounds = Default::default();
         self.refresh_accounting = None;
+        self.raa.clear();
         self.self_refresh_entered = None;
         self.self_refresh_exited = None;
         self.power_down_entered = None;
         self.power_down_exited = None;
         self.memory = SparseMemory::default(); // Explicit reset fault policy: contents become unknown.
-        self.queue.retain(|_, e| matches!(e, Event::Batch(_)));
+        self.queue.retain(|_, e| {
+            matches!(
+                e,
+                Event::Batch(_)
+                    | Event::SampledPort { .. }
+                    | Event::SampledInitialization { .. }
+                    | Event::ChannelIdOutput
+            )
+        });
+    }
+    fn accept_test_port(
+        &mut self,
+        input: &CommandInput,
+        event: &crate::ieee1500::PortEvent,
+        ac_checked: bool,
+    ) -> ExecutionResult<()> {
+        let previous_output_deadline = self.test_port.channel_id_output.deadline;
+        let mut port = self.test_port.clone();
+        let mut lifecycle = self.lifecycle.clone();
+        let prepared_modes = self.prepare_wrapper_modes(&mut port, input, event)?;
+        if ac_checked {
+            port.confirm_sampled_select(event);
+        }
+        let mut report = port.apply(SimTime(self.now), &input.id, event)?;
+        report.ac_timing_checked = ac_checked;
+        report.initialization_timing_checked = ac_checked;
+        if ac_checked
+            && !port.reset_asserted
+            && !matches!(port.instruction, crate::ieee1500::Instruction::Bypass)
+            && matches!(
+                event,
+                crate::ieee1500::PortEvent::Rising {
+                    select_wir: false,
+                    capture: true,
+                    ..
+                } | crate::ieee1500::PortEvent::Rising {
+                    select_wir: false,
+                    shift: true,
+                    ..
+                } | crate::ieee1500::PortEvent::Falling { update: true, .. }
+            )
+        {
+            lifecycle.allow_wrapper_instruction(self.now)?;
+        }
+        let mut reset_started = false;
+        if let Some(asserted) = report.functional_reset {
+            reset_started = lifecycle.test_reset(self.now, asserted)?;
+            if asserted {
+                port.reset_required = None;
+            }
+        }
+        self.test_port = port;
+        self.lifecycle = lifecycle;
+        if let Some(prepared) = prepared_modes {
+            let before = self.registers.values();
+            self.apply_prepared(prepared).map_err(Failure::internal)?;
+            let delay = self
+                .config
+                .raw()
+                .mode_register_port
+                .as_ref()
+                .unwrap()
+                .update_delay
+                .value;
+            self.lifecycle.record_wrapper_modes(self.now, delay);
+            self.wrapper_mode_update = Some(crate::registers::ProgrammingEvent {
+                operation: input.id.clone(),
+                start: SimTime(self.now),
+                applied_at: SimTime(self.now),
+            });
+            let update = crate::registers::WrapperModeUpdate {
+                before,
+                after: self.registers.values(),
+                update_delay_fs: delay,
+            };
+            self.observe(
+                "ModeRegistersUpdated",
+                &input.id,
+                serde_json::to_string(&update).map_err(|e| Failure::internal(e.to_string()))?,
+                None,
+                None,
+            );
+        }
+        if reset_started {
+            self.reset_mission_state(
+                "HBM_RESET; JESD238B.01 section 13.5.3; SPEC section 10 reset policy",
+            );
+            self.observe_reset_started(&input.id, crate::lifecycle::ResetSource::HbmReset)?;
+        }
+        if matches!(
+            self.test_port.instruction,
+            crate::ieee1500::Instruction::EcsErrorLog {
+                channel_select: 0 | 0x1f
+            }
+        ) && matches!(
+            event,
+            crate::ieee1500::PortEvent::Rising {
+                select_wir: false,
+                capture: true,
+                ..
+            }
+        ) && self.registers.read(8)?.is_some_and(|v| v & 4 != 0)
+            && !self.test_port.reset_asserted
+        {
+            self.ecs.clear_captured(self.test_port.captured_ecs_valid());
+            self.sync_ecs_log();
+        }
+        report.state = self.test_port.clone();
+        if report.destructive {
+            self.ecc_reads.clear();
+            self.ecc_test = Default::default();
+            self.ecs.invalidate();
+            self.sync_ecs_log();
+            let instruction = self
+                .test_port
+                .reset_required
+                .as_ref()
+                .expect("destructive instruction origin")
+                .instruction
+                .clone();
+            if instruction == "MBIST" {
+                self.memory
+                    .invalidate_for_mbist(&input.id, SimTime(self.now));
+            } else {
+                self.memory
+                    .invalidate_for_ieee1500(&instruction, &input.id, SimTime(self.now));
+            }
+            let reason = format!(
+                "{instruction}: interface state and memory undefined; JESD238B.01 Table 133"
+            );
+            for id in self.contracts.cancel_pending(SimTime(self.now), &reason) {
+                self.observe(
+                        "OperationCancelled",
+                        &id,
+                        format!("{instruction} invalidates unfinished mission-mode work; JESD238B.01 Table 133"),
+                        None,
+                        None,
+                    );
+            }
+            self.queue.retain(|_, event| {
+                matches!(
+                    event,
+                    Event::Batch(_)
+                        | Event::SampledPort { .. }
+                        | Event::SampledInitialization { .. }
+                        | Event::ChannelIdOutput
+                )
+            });
+            self.derr_windows.clear();
+            if self.config.raw().data_parity.is_some() && instruction != "CHANNEL_ID" {
+                self.drive_derr(
+                    crate::pins::Logic::X,
+                    "IEEE1500 destructive instruction; interface undefined; Table 133",
+                );
+            } else {
+                self.reset_derr();
+            }
+            self.refresh_accounting = None;
+            self.raa.clear();
+        }
+        if let Some(deadline) = self.test_port.channel_id_output.deadline
+            && previous_output_deadline != Some(deadline)
+        {
+            self.schedule(deadline.0, 0, Event::ChannelIdOutput)?;
+        }
+        self.observe(
+            "TestPortEvent",
+            &input.id,
+            serde_json::to_string(&report).map_err(|e| e.to_string())?,
+            None,
+            None,
+        );
+        Ok(())
     }
     fn accept_input(&mut self, batch: InputBatch) -> ExecutionResult<()> {
         if batch
@@ -1357,110 +2407,47 @@ impl Simulator {
             .iter()
             .any(|i| matches!(i.command, Command::TestPort { .. }))
         {
-            if batch.commands.len() != 1 || !batch.writes.is_empty() {
+            if batch.commands.len() != 1
+                || !batch.writes.is_empty()
+                || !batch.parities.is_empty()
+                || !batch.ecs_cycles.is_empty()
+                || !batch.ecc_reads.is_empty()
+            {
                 return Err("normalized IEEE1500 event requires its own timestamp batch".into());
             }
             let input = &batch.commands[0];
             let Command::TestPort { event } = &input.command else {
                 unreachable!()
             };
-            let mut port = self.test_port.clone();
-            let mut lifecycle = self.lifecycle.clone();
-            let mut report = port.apply(SimTime(self.now), &input.id, event)?;
-            let mut reset_started = false;
-            if let Some(asserted) = report.functional_reset {
-                reset_started = lifecycle.test_reset(self.now, asserted)?;
-                if asserted {
-                    port.reset_required = None;
-                }
-            }
-            self.test_port = port;
-            self.lifecycle = lifecycle;
-            if reset_started {
-                self.reset_mission_state(
-                    "HBM_RESET; JESD238B.01 section 13.5.3; SPEC section 10 reset policy",
-                );
-            }
-            report.state = self.test_port.clone();
-            if report.destructive {
-                self.memory
-                    .invalidate_for_mbist(&input.id, SimTime(self.now));
-                for id in self.contracts.cancel_pending(
-                    SimTime(self.now),
-                    "MBIST: interface state and memory undefined; JESD238B.01 Table 133",
-                ) {
-                    self.observe(
-                        "OperationCancelled",
-                        &id,
-                        "MBIST invalidates unfinished mission-mode work; JESD238B.01 Table 133"
-                            .into(),
-                        None,
-                        None,
-                    );
-                }
-                self.queue
-                    .retain(|_, event| matches!(event, Event::Batch(_)));
-                self.refresh_accounting = None;
-            }
-            self.observe(
-                "TestPortEvent",
-                &input.id,
-                serde_json::to_string(&report).map_err(|e| e.to_string())?,
-                None,
-                None,
-            );
-            return Ok(());
+            return self.accept_test_port(input, event, false);
         }
         if batch
             .commands
             .iter()
             .any(|i| matches!(i.command, Command::Initialize { .. }))
         {
-            if batch.commands.len() != 1 || !batch.writes.is_empty() {
+            if batch.commands.len() != 1
+                || !batch.writes.is_empty()
+                || !batch.parities.is_empty()
+                || !batch.ecs_cycles.is_empty()
+                || !batch.ecc_reads.is_empty()
+            {
                 return Err("initialization control must have its own timestamp batch".into());
             }
             let input = &batch.commands[0];
             let Command::Initialize { action } = &input.command else {
                 unreachable!()
             };
-            if self.config.raw().mrs.is_none() {
-                return Err("initialization requires MRS timings".into());
-            }
-            self.lifecycle.apply_with_test_reset(
-                self.now,
-                action,
-                self.ck(),
-                self.config.raw().mrs.as_ref().unwrap().mode_delay.value,
-                self.test_port.hbm_reset,
-            )?;
-            if matches!(
-                action,
-                crate::lifecycle::InitAction::PowerStable { .. }
-                    | crate::lifecycle::InitAction::FunctionalReset { .. }
-            ) {
-                self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
-                self.test_port.functional_reset(SimTime(self.now));
-            }
-            if matches!(action, crate::lifecycle::InitAction::Complete) {
-                self.start_refresh_accounting(self.now)?;
-            }
-            self.observe(
-                "InitializationStateChanged",
-                &input.id,
-                format!("{:?}", self.lifecycle.state()),
-                None,
-                None,
-            );
-            return Ok(());
+            return self.accept_initialization(input, action, false);
         }
         if batch
             .commands
             .iter()
             .any(|i| matches!(i.command, Command::ModeRegisterSet { .. }))
-            && batch
-                .commands
-                .iter()
-                .any(|i| !matches!(i.command, Command::ModeRegisterSet { .. } | Command::RowNop))
+            && batch.commands.iter().any(|i| {
+                !matches!(i.command, Command::ModeRegisterSet { .. } | Command::RowNop)
+                    && !self.ignores_rfm(&i.command)
+            })
         {
             return Err("MRS requires RNOP on row bus".into());
         }
@@ -1497,16 +2484,16 @@ impl Simulator {
         self.check_input_peers(&batch.commands)?;
         for (input, (column, slots)) in batch.commands.into_iter().zip(slots) {
             let complete = *slots.last().ok_or("internal: command without slots")?;
+            let issued = self.issued_at(self.now, &input);
             for slot in slots {
                 self.slots.insert(
                     (column, slot),
                     SlotClaim {
                         owner: input.id.clone(),
-                        row_nop: matches!(input.command, Command::RowNop),
+                        row_nop: matches!(issued.command, Command::RowNop),
                     },
                 );
             }
-            let issued = self.issued_at(self.now, &input);
             self.schedule(complete, 2, Event::Decode(issued))?;
         }
         Ok(())
@@ -1517,15 +2504,29 @@ impl Simulator {
             Command::Write { bank, column } => (bank, column, true),
             _ => return Err("not a column data operation".into()),
         };
-        let activation = self
-            .history
-            .iter()
-            .rev()
-            .find_map(|p| match p.command {
-                Command::Activate { bank: b, .. } if b == bank => Some(p.start),
-                _ => None,
-            })
-            .map(|at| Self::add(at, self.ck()))
+        if (crate::data_parity::enabled(issued.mr0, write)
+            || self
+                .config
+                .raw()
+                .features
+                .iter()
+                .any(|f| f == "metadata" || f == "on_die_ecc"))
+            && issued.mr9.is_none()
+        {
+            return Err("data/metadata interface requires explicitly initialized MR9".into());
+        }
+        if crate::ecc_test::enabled(issued.mr9) && automatic {
+            return Err("ECC test permits only plain WR/RD; no AP".into());
+        }
+        let activation_reference = self.history.iter().rev().find_map(|p| match p.command {
+            Command::Activate { bank: b, .. } if b == bank => {
+                Some((p.id.clone(), SimTime(p.start)))
+            }
+            _ => None,
+        });
+        let activation = activation_reference
+            .as_ref()
+            .map(|(_, at)| Self::add(at.0, self.ck()))
             .transpose()?;
         crate::column_plan::compile(
             crate::column_plan::ColumnInput {
@@ -1543,10 +2544,14 @@ impl Simulator {
                 write,
                 automatic,
                 activation,
+                activation_origin: activation_reference,
                 mode: ModeSnapshot {
+                    mr0: issued.mr0,
+                    mr9: issued.mr9,
+                    parameters: issued.mode_parameters.clone(),
                     ck_fs: self.ck(),
                     clock_epoch: 0,
-                    pl_cycles: 0,
+                    pl_cycles: issued.parity_latency,
                     wl_cycles: issued.write_latency,
                     rl_cycles: issued.read_latency,
                     wr_cycles: issued.ap_wr,
@@ -1558,10 +2563,21 @@ impl Simulator {
         )
     }
     fn issued_at(&self, at: u64, input: &CommandInput) -> Issued {
+        let ignored = self.ignores_rfm(&input.command);
         Issued {
+            parity_latency: self.registers.parity_latency().unwrap_or(0),
+            mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+            mr9: self.registers.read(9).ok().flatten(),
+            mr8: self.registers.read(8).ok().flatten(),
+            received_command: ignored.then(|| input.command.clone()),
+            mode_parameters: self.registers.column_parameters(&self.config),
             id: input.id.clone(),
             start: at,
-            command: input.command.clone(),
+            command: if ignored {
+                Command::RowNop
+            } else {
+                input.command.clone()
+            },
             write_latency: self.registers.cycles(1).unwrap_or(0),
             read_latency: self.registers.cycles(2).unwrap_or(0),
             ap_wr: self.registers.cycles(3).unwrap_or(0),
@@ -1609,6 +2625,11 @@ impl Simulator {
             id: issued.id.clone(),
             ..StateContract::default()
         };
+        if crate::ecc_test::enabled(issued.mr9)
+            && matches!(issued.command, Command::Read { .. } | Command::Write { .. })
+        {
+            return Ok(contract);
+        }
         let (targets, predicate, at, effect, rule, source) = match issued.command {
             Command::Activate { bank, row } => (
                 vec![bank],
@@ -1636,14 +2657,20 @@ impl Simulator {
                 "PRE target bank still refreshing",
                 "JESD238B.01 sections 6.3.2.3,6.3.2.5,6.3.2.6; Table 33",
             ),
-            Command::RefreshBank { .. } | Command::RefreshAll { .. } => {
+            Command::RefreshBank { .. }
+            | Command::RefreshAll { .. }
+            | Command::RefreshManagementBank { .. }
+            | Command::RefreshManagementAll { .. } => {
                 let config = self
                     .config
                     .raw()
                     .refresh
                     .as_ref()
                     .ok_or("refresh not enabled")?;
-                let duration = if matches!(issued.command, Command::RefreshAll { .. }) {
+                let duration = if matches!(
+                    issued.command,
+                    Command::RefreshAll { .. } | Command::RefreshManagementAll { .. }
+                ) {
                     config.rfc_ab.value
                 } else {
                     config.rfc_pb.value
@@ -1717,6 +2744,33 @@ impl Simulator {
             Command::PowerDownEnter => Ok(vec![crate::column_plan::power_down_requirement(
                 issued.start,
             )]),
+            Command::ModeRegisterSet { address, value } => {
+                let mut requirements = vec![crate::contracts::Requirement {
+                    capability: crate::contracts::Capability::ProgramModeRegister,
+                    target: None,
+                    at: SimTime(issued.start),
+                    edge: crate::contracts::Edge::Rising,
+                    forecast: false,
+                    evidence: crate::contracts::RuleRef::new(
+                        "MRS.data-recovery",
+                        "JESD238B.01 section 6.3.3.4; Table 93",
+                    ),
+                }];
+                if address == 0 && issued.mr0 & 0x20 != 0 && value & 0x20 == 0 {
+                    requirements.push(crate::contracts::Requirement {
+                        capability: crate::contracts::Capability::DisableWriteParity,
+                        target: None,
+                        at: SimTime(issued.start),
+                        edge: crate::contracts::Edge::Rising,
+                        forecast: false,
+                        evidence: crate::contracts::RuleRef::new(
+                            "WPAR.disable",
+                            "JESD238B.01 section 6.4.2",
+                        ),
+                    });
+                }
+                Ok(requirements)
+            }
             Command::SelfRefreshEnter => Ok(vec![crate::column_plan::self_refresh_requirement(
                 issued.start,
             )]),
@@ -1748,6 +2802,10 @@ impl Simulator {
                 if let Command::PrechargeAll { pc } = peer.command {
                     for bank in self.pc_banks(pc)? {
                         history.push(Issued {
+                            parity_latency: self.registers.parity_latency().unwrap_or(0),
+                            mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+                            mr9: self.registers.read(9).ok().flatten(),
+                            mr8: self.registers.read(8).ok().flatten(),
                             command: Command::Precharge { bank },
                             ..peer.clone()
                         });
@@ -1799,12 +2857,20 @@ impl Simulator {
                 .check_snapshot(SimTime(self.now), |bank| self.bank(bank))?;
             data.push(match issued.command {
                 Command::Read { bank, .. } | Command::Write { bank, .. } => {
-                    let BankState::Active { row } = self.bank(bank) else {
+                    let row = if crate::ecc_test::enabled(issued.mr9) {
+                        0
+                    } else if let BankState::Active { row } = self.bank(bank) {
+                        row
+                    } else {
                         return Err("READ/WRITE requires active bank".into());
                     };
                     // This is only an input consistency preview. It registers
                     // no facts/IDs/events; the decoded operation owns its plan.
-                    Some(self.compile_column(issued, row, self.auto_ids.contains(&issued.id))?)
+                    Some(self.compile_column(
+                        issued,
+                        row,
+                        self.auto_ids.contains(&issued.id) && !crate::ecc_test::enabled(issued.mr9),
+                    )?)
                 }
                 _ => None,
             });
@@ -1830,7 +2896,9 @@ impl Simulator {
             .ok_or_else(|| Failure::internal("event sequence overflow"))?;
         for (issued, prepared) in commands.into_iter().zip(prepared) {
             self.apply_prepared(prepared).map_err(Failure::internal)?;
-            let command = if self.auto_ids.contains(&issued.id) {
+            let command = if let Some(received) = issued.received_command {
+                received
+            } else if self.auto_ids.contains(&issued.id) {
                 match issued.command {
                     Command::Read { bank, column } => Command::ReadAuto { bank, column },
                     Command::Write { bank, column } => Command::WriteAuto { bank, column },
@@ -1850,8 +2918,38 @@ impl Simulator {
         Ok(())
     }
     fn apply_prepared(&mut self, prepared: PreparedCommand) -> Result<()> {
+        let ecs_effects: Vec<_> = prepared.history.iter().map(|i| i.command.clone()).collect();
+        if prepared.ecs_reset {
+            self.ecs.reset_logs();
+            self.sync_ecs_log();
+            self.observe(
+                "EcsLogReset",
+                "ECS",
+                "MR9 OP7 self-clearing reset of address/type logs; ERRCNT retained; Table 55"
+                    .into(),
+                None,
+                None,
+            );
+        }
+        if let Some(test) = prepared.ecc_test {
+            self.ecc_test = test;
+        }
+        if let Some(operation) = prepared.ecc_test_entry {
+            self.ecc_test.enter();
+            self.memory
+                .invalidate_for_ecc_test(&operation, SimTime(self.now));
+            self.observe("EccEngineTestEntered",&operation,
+                "array retention not guaranteed; SPEC digital policy invalidates array certainty; JESD238B.01 section 6.9.6".into(),None,None);
+        }
+        if let Some(raa) = prepared.raa {
+            self.raa = raa;
+        }
         self.banks.extend(prepared.banks);
         if let Some(value) = prepared.registers {
+            self.read_dbi = Default::default();
+            if !prepared.retain_ecc_outcomes {
+                self.ecc_reads.clear();
+            }
             self.registers = value;
         }
         if let Some(value) = prepared.lifecycle {
@@ -1875,6 +2973,30 @@ impl Simulator {
             self.queue.retain(|_, e| !matches!(e, Event::RefreshAudit));
         }
         if let Some(plan) = prepared.data {
+            if plan.is_write() {
+                self.read_dbi[usize::from(plan.address.pc)] = Default::default();
+                if plan.mode.mr0 & 0x20 != 0 {
+                    let delay = self
+                        .config
+                        .raw()
+                        .data_parity
+                        .as_ref()
+                        .unwrap()
+                        .report_delay
+                        .value;
+                    for group in 0..2 {
+                        let start = Self::add(
+                            plan.fact(FactKey::ParityStart).at.0,
+                            Self::add(u64::from(group) * self.ck(), delay)?,
+                        )?;
+                        let end = Self::add(start, self.ck())?;
+                        self.derr_windows
+                            .insert((plan.id.clone(), group), (start, end));
+                        self.schedule(start, 4, Event::DerrBoundary)?;
+                        self.schedule(end, 4, Event::DerrBoundary)?;
+                    }
+                }
+            }
             self.contracts.commit(plan)?;
         }
         for (at, phase, event) in prepared.events {
@@ -1882,6 +3004,21 @@ impl Simulator {
         }
         self.history.extend(prepared.history);
         self.observations.extend(prepared.observations);
+        self.synchronize_ecs_scan()?;
+        if let Some(scan) = &mut self.ecs.scan {
+            for command in ecs_effects {
+                match command {
+                    Command::RefreshAll { pc } if scan.view.modes & 0x10 != 0 => {
+                        scan.view.refab_count[pc as usize] = scan.view.refab_count[pc as usize]
+                            .checked_add(1)
+                            .ok_or("ECS REFab count overflow")?;
+                    }
+                    Command::SelfRefreshEnter => scan.suspend(SimTime(self.now)),
+                    Command::SelfRefreshExit => scan.resume(SimTime(self.now)),
+                    _ => {}
+                }
+            }
+        }
         Ok(())
     }
     /// Read-only query of the migrated data/recovery constraints. Other state,
@@ -1909,13 +3046,23 @@ impl Simulator {
         let mut requirements = vec![];
         let plan = match command {
             Command::Read { bank, .. } | Command::Write { bank, .. } => {
-                let BankState::Active { row } = self.bank(bank) else {
+                let row = if crate::ecc_test::enabled(self.registers.read(9)?) {
+                    0
+                } else if let BankState::Active { row } = self.bank(bank) {
+                    row
+                } else {
                     return Err("READ/WRITE requires active bank".into());
                 };
                 Some(
                     self.compile_column(
                         &Issued {
+                            parity_latency: self.registers.parity_latency().unwrap_or(0),
+                            mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+                            mr9: self.registers.read(9).ok().flatten(),
+                            mr8: self.registers.read(8).ok().flatten(),
+                            received_command: None,
                             id: input.id.clone(),
+                            mode_parameters: self.registers.column_parameters(&self.config),
                             start: at.0,
                             command,
                             write_latency: self.registers.cycles(1)?,
@@ -1988,7 +3135,10 @@ impl Simulator {
             Command::ModeRegisterSet { address, value } => {
                 Some(("ModeRegisterChanged", format!("MR{address}={value}")))
             }
-            Command::RefreshBank { .. } | Command::RefreshAll { .. } => Some((
+            Command::RefreshBank { .. }
+            | Command::RefreshAll { .. }
+            | Command::RefreshManagementBank { .. }
+            | Command::RefreshManagementAll { .. } => Some((
                 "CommandAccepted",
                 format!("{:?}; start_fs={}", issued.command, issued.start),
             )),
@@ -2007,6 +3157,12 @@ impl Simulator {
             let expanded: Vec<_> = banks
                 .iter()
                 .map(|&bank| Issued {
+                    parity_latency: self.registers.parity_latency().unwrap_or(0),
+                    mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+                    mr9: self.registers.read(9).ok().flatten(),
+                    mr8: self.registers.read(8).ok().flatten(),
+                    received_command: None,
+                    mode_parameters: issued.mode_parameters.clone(),
                     write_latency: issued.write_latency,
                     read_latency: issued.read_latency,
                     ap_wr: issued.ap_wr,
@@ -2084,6 +3240,8 @@ impl Simulator {
             | Command::ModeRegisterSet { .. }
             | Command::RefreshAll { .. }
             | Command::RefreshBank { .. }
+            | Command::RefreshManagementAll { .. }
+            | Command::RefreshManagementBank { .. }
             | Command::PrechargeAll { .. }
             | Command::ReadAuto { .. }
             | Command::WriteAuto { .. } => {
@@ -2256,6 +3414,24 @@ impl Simulator {
         }
         Ok(())
     }
+    fn refresh_obligation_rule(&self) -> crate::contracts::RuleRef {
+        let mut rule = crate::contracts::RuleRef::new(
+            "refresh.controller-obligation",
+            "JESD238B.01 section 6.3.2.5; SPEC section 9: fixed-temperature, declared-epoch refresh accounting",
+        );
+        if let Some(config) = &self.config.raw().refresh_accounting {
+            rule.parameters.push(crate::contracts::ParameterBinding {
+                name: "tREFI".into(),
+                value: config.interval.value,
+                unit: config.interval.unit,
+                origin: crate::contracts::ParameterOrigin::Profile {
+                    field: "refresh_accounting.interval".into(),
+                    evidence: Some(config.interval.evidence.clone()),
+                },
+            });
+        }
+        rule
+    }
     fn prepare_power_down(&self, issued: &Issued, prepared: &mut PreparedCommand) -> Result<bool> {
         if !matches!(
             issued.command,
@@ -2321,6 +3497,9 @@ impl Simulator {
             Command::RefreshAll { .. } | Command::RefreshBank { .. } => {
                 ("refresh feature not enabled", c.refresh.is_some())
             }
+            Command::RefreshManagementBank { .. } | Command::RefreshManagementAll { .. } => {
+                ("RFM feature not enabled", c.rfm.is_some())
+            }
             Command::ModeRegisterSet { .. } => ("MRS feature not enabled", c.mrs.is_some()),
             Command::TestPort { .. } => (
                 "MBIST/IEEE1500 feature not enabled",
@@ -2337,7 +3516,8 @@ impl Simulator {
         if enabled { Ok(()) } else { Err(message.into()) }
     }
     fn validate_command_address(&self, command: &Command, catalog: &Catalog) -> Result<()> {
-        if matches!(command, Command::PrechargeAll { pc } | Command::RefreshAll { pc } if *pc > 1) {
+        if matches!(command, Command::PrechargeAll { pc } | Command::RefreshAll { pc } | Command::RefreshManagementAll { pc } if *pc > 1)
+        {
             return Err("PC out of range".into());
         }
         let bank = match command {
@@ -2379,7 +3559,10 @@ impl Simulator {
         ) {
             return Ok([self.pc_banks(0)?, self.pc_banks(1)?].concat());
         }
-        if let Command::PrechargeAll { pc } | Command::RefreshAll { pc } = command {
+        if let Command::PrechargeAll { pc }
+        | Command::RefreshAll { pc }
+        | Command::RefreshManagementAll { pc } = command
+        {
             return self.pc_banks(*pc);
         }
         Ok(bank_of(command).into_iter().collect())
@@ -2404,8 +3587,167 @@ fn bank_of(command: &Command) -> Option<BankKey> {
         | Command::Read { bank, .. }
         | Command::Write { bank, .. }
         | Command::Precharge { bank }
-        | Command::RefreshBank { bank } => Some(*bank),
+        | Command::RefreshBank { bank }
+        | Command::RefreshManagementBank { bank } => Some(*bank),
         _ => None,
+    }
+}
+
+impl Simulator {
+    fn complete_parity(&mut self, operation: &str, index: u8) -> ExecutionResult<()> {
+        let plan = self.contracts.get(operation).map_err(Failure::internal)?;
+        let obligation = &plan.obligations[usize::from(index)];
+        let parity = obligation.parity.as_ref().expect("parity obligation");
+        let write = plan.is_write();
+        let rule = obligation.evidence.clone();
+        let expected = if write {
+            // Complementing a byte flips eight bits, so decoded DQ has the
+            // same DWORD parity as wire DQ. The DBI bits themselves still count.
+            let dbi = if plan.mode.mr0 & 2 != 0 {
+                Some(parity.dbi.unwrap_or([crate::pins::Logic::X; 4]))
+            } else {
+                None
+            };
+            parity.data.map_or(crate::pins::Logic::X, |data| {
+                crate::data_parity::generate(data, dbi)
+            })
+        } else {
+            parity.expected.unwrap_or(crate::pins::Logic::X)
+        };
+        let received = parity.received.unwrap_or(crate::pins::Logic::X);
+        let sampling = parity.sampling.clone();
+        self.contracts
+            .fulfill(operation, index, SimTime(self.now))?;
+        self.contracts
+            .set_parity_expected(operation, index, expected);
+        self.observe(
+            if write {
+                "WriteParityChecked"
+            } else {
+                "ReadParityProduced"
+            },
+            operation,
+            serde_json::to_string(&(
+                index - 8,
+                expected,
+                if write { Some(received) } else { None },
+            ))
+            .map_err(|e| e.to_string())?,
+            None,
+            Some(index - 8),
+        );
+        if write {
+            let error = crate::data_parity::mismatch(expected, received);
+            if error != crate::pins::Logic::Zero {
+                let reference = ObligationRef {
+                    operation: operation.into(),
+                    index,
+                };
+                self.record_diagnostic(Diagnostic {
+                    schema: DIAGNOSTIC_SCHEMA.into(),
+                    id: 0,
+                    at: SimTime(self.now),
+                    kind: DiagnosticKind::DataParity,
+                    causes: vec![
+                        Cause::Obligation(reference.clone()),
+                        Cause::InputBeat(reference.clone()),
+                    ]
+                    .into_iter()
+                    .chain(sampling.clone().map(Cause::Sampling))
+                    .collect(),
+                    rules: vec![rule],
+                    evidence_complete: true,
+                    consequence: DeviceConsequence::ParityReported {
+                        obligation: reference,
+                        expected,
+                        received,
+                    },
+                    host_action: match self.report_policy {
+                        ReportPolicy::Continue => HostAction::Continue,
+                        ReportPolicy::Pause => HostAction::Pause,
+                    },
+                    message: if error == crate::pins::Logic::One {
+                        "WRITE parity error; data transaction retained; DERR follows tPARDQ"
+                    } else {
+                        "WRITE parity result unknown; data transaction retained"
+                    }
+                    .into(),
+                    timing: vec![],
+                    decision: None,
+                })
+                .map_err(Failure::internal)?;
+            }
+        }
+        self.update_derr().map_err(Failure::internal)
+    }
+    fn reset_derr(&mut self) {
+        self.drive_derr(crate::pins::Logic::Zero, "reset");
+    }
+    fn drive_derr(&mut self, value: crate::pins::Logic, reason: &str) {
+        for pc in 0..2 {
+            if self.derr[pc] != value {
+                self.derr[pc] = value;
+                self.observe(
+                    "DerrChanged",
+                    "",
+                    serde_json::to_string(&crate::data_parity::DerrOutput {
+                        pc: pc as u8,
+                        value,
+                        reason: Some(reason.into()),
+                    })
+                    .expect("serializable DERR transition"),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    fn update_derr(&mut self) -> Result<()> {
+        use crate::pins::Logic;
+        self.derr_windows.retain(|_, (_, end)| *end > self.now);
+        let mut next = [Logic::Zero; 2];
+        for ((id, group), (start, end)) in &self.derr_windows {
+            if *start > self.now || self.now >= *end {
+                continue;
+            }
+            let plan = self.contracts.get(id)?;
+            let pc = usize::from(plan.address.pc);
+            for index in 8 + group * 4..12 + group * 4 {
+                let o = &plan.obligations[usize::from(index)];
+                let parity = o.parity.as_ref().unwrap();
+                let error = if o.status == crate::contracts::Status::Confirmed {
+                    crate::data_parity::mismatch(
+                        parity.expected.unwrap_or(Logic::X),
+                        parity.received.unwrap_or(Logic::X),
+                    )
+                } else {
+                    Logic::X
+                };
+                next[pc] = match (next[pc], error) {
+                    (Logic::One, _) | (_, Logic::One) => Logic::One,
+                    (Logic::X, _) | (_, Logic::X) => Logic::X,
+                    _ => Logic::Zero,
+                };
+            }
+        }
+        for (pc, value) in next.into_iter().enumerate() {
+            if self.derr[pc] != value {
+                self.derr[pc] = value;
+                self.observe(
+                    "DerrChanged",
+                    "",
+                    serde_json::to_string(&crate::data_parity::DerrOutput {
+                        pc: pc as u8,
+                        value,
+                        reason: None,
+                    })
+                    .expect("serializable DERR transition"),
+                    None,
+                    None,
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2436,6 +3778,9 @@ mod response_tests {
                     (100 * CK, "write", Command::Write { bank, column: 0 }),
                 ] {
                     s.enqueue_batch(InputBatch {
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                        parities: vec![],
                         at: SimTime(at),
                         commands: vec![CommandInput {
                             id: id.into(),
@@ -2446,6 +3791,9 @@ mod response_tests {
                     .unwrap();
                 }
                 s.enqueue_batch(InputBatch {
+                    ecc_reads: vec![],
+                    ecs_cycles: vec![],
+                    parities: vec![],
                     at: SimTime(104 * CK),
                     commands: vec![],
                     writes: vec![WriteInput {
@@ -2454,6 +3802,7 @@ mod response_tests {
                         beat: Beat {
                             value: 0x1234,
                             known_mask: u32::MAX,
+                            ..Default::default()
                         },
                     }],
                 })
@@ -2499,7 +3848,8 @@ mod response_tests {
                     s.read_memory(plan.address)[0],
                     Beat {
                         value: 0x1234,
-                        known_mask: u32::MAX
+                        known_mask: u32::MAX,
+                        ..Default::default()
                     }
                 );
                 assert!(

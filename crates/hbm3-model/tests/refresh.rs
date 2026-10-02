@@ -32,6 +32,9 @@ fn sim() -> Simulator {
 }
 fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(t * CK),
         commands: vec![CommandInput {
             id: id.into(),
@@ -200,6 +203,9 @@ fn refpb_to_other_bank_act_checks_rrefd() {
 fn refpb_cannot_issue_on_falling_edge() {
     let mut s = sim();
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(CK / 2),
         commands: vec![CommandInput {
             id: "bad".into(),
@@ -217,6 +223,9 @@ fn refab_padding_forbids_precharge_in_same_pc() {
     let mut s = sim();
     issue(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
     s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
         at: SimTime(CK / 2),
         commands: vec![CommandInput {
             id: "bad".into(),

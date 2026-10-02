@@ -2,6 +2,14 @@
 //! PowerStable is an external assertion that analog supply sequencing already satisfied Table 8.
 use crate::Result;
 use serde::{Deserialize, Serialize};
+/// Table10: MR10/12 require vendor semantics and MR13 is RFU.
+pub(crate) const SUPPORTED_MRS_MASK: u16 = 0xcbff;
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum ResetSource {
+    PowerUp,
+    ResetN,
+    HbmReset,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitAction {
     PowerStable { reset_low: bool, wrst_low: bool },
@@ -12,6 +20,7 @@ pub enum InitAction {
     StartClock,
     ExitPowerDown { wdqs_static: bool },
     Complete,
+    ClockUnstable,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitState {
@@ -37,8 +46,9 @@ pub struct Lifecycle {
     pde_at: Option<u64>,
     clock_at: Option<u64>,
     mrs_after: u64,
-    programmed: u8,
+    programmed: u16,
     last_mrs: Option<u64>,
+    wrapper_mode_delay: Option<u64>,
     last_time: u64,
     cattrip: bool,
     reset_n_at: Option<u64>,
@@ -61,6 +71,7 @@ impl Lifecycle {
             mrs_after: 0,
             programmed: 0,
             last_mrs: None,
+            wrapper_mode_delay: None,
             last_time: 0,
             cattrip: false,
             reset_n_at: None,
@@ -85,6 +96,20 @@ impl Lifecycle {
             return Err(format!("{name} initialization timing not met"));
         }
         Ok(())
+    }
+    /// §4.1 step 5 / Table 7: tINIT4 ends at the actual R[3:0]
+    /// drive, before the later setup/hold-confirmed PDX sample.
+    pub(crate) fn validate_exit_drive(&self, at: u64, ck: u64) -> Result<()> {
+        if self.state != InitState::PrechargedPowerDown {
+            return Err("initial PDX drive requires precharged power-down".into());
+        }
+        Self::elapsed(
+            at,
+            self.clock_at
+                .ok_or("CK not started before initial PDX drive")?,
+            ck.checked_mul(10).ok_or("tINIT4 overflow")?,
+            "tINIT4 before R[3:0] HIGH; section 4.1 step 5 / Table 7",
+        )
     }
     pub fn apply(&mut self, at: u64, action: &InitAction, ck: u64, mode_delay: u64) -> Result<()> {
         self.apply_with_test_reset(at, action, ck, mode_delay, false)
@@ -121,14 +146,18 @@ impl Lifecycle {
                 }
                 next.begin_functional_reset(at)?;
                 next.reset_n_at.get_or_insert(at);
-                // This control action also asserts WRST_n and clears its WDR.
-                next.test_reset_at = None;
             }
             InitAction::ClockStatic => {
                 if self.state != InitState::ResetHeld {
                     return Err("static CK required during reset".into());
                 }
                 next.static_at = Some(at);
+            }
+            InitAction::ClockUnstable => {
+                if self.state != InitState::ResetHeld {
+                    return Err("unstable CK evidence requires reset".into());
+                }
+                next.static_at = None;
             }
             InitAction::ReleaseReset => {
                 if self.state != InitState::ResetHeld {
@@ -183,12 +212,24 @@ impl Lifecycle {
                 next.state = InitState::AwaitMrs;
             }
             InitAction::Complete => {
-                if self.state != InitState::AwaitMrs || self.programmed != 0x7f {
+                if at < self.mrs_after {
+                    return Err("tINIT5 initialization timing not met".into());
+                }
+                if self.state != InitState::AwaitMrs || self.programmed & 0x7f != 0x7f {
                     return Err(
                         "initialization requires explicit supported MR0..MR6 programming".into(),
                     );
                 }
-                Self::elapsed(at, self.last_mrs.ok_or("no MRS")?, mode_delay, "tMOD")?;
+                Self::elapsed(
+                    at,
+                    self.last_mrs.ok_or("no mode programming")?,
+                    self.wrapper_mode_delay.unwrap_or(mode_delay),
+                    if self.wrapper_mode_delay.is_some() {
+                        "tUPDMRS"
+                    } else {
+                        "tMOD"
+                    },
+                )?;
                 next.state = InitState::Ready;
             }
         }
@@ -254,6 +295,33 @@ impl Lifecycle {
         *self = next;
         Ok(newly_asserted)
     }
+    pub(crate) fn initialization_complete_at(
+        &self,
+        mode_delay: u64,
+        required: u16,
+    ) -> Result<Option<u64>> {
+        if self.state != InitState::AwaitMrs || self.programmed & required != required {
+            return Ok(None);
+        }
+        let ready = self
+            .last_mrs
+            .ok_or("no mode programming")?
+            .checked_add(self.wrapper_mode_delay.unwrap_or(mode_delay))
+            .ok_or("initialization ready overflow")?;
+        Ok(Some(ready.max(self.mrs_after)))
+    }
+    pub(crate) fn allow_wrapper_instruction(&self, at: u64) -> Result<()> {
+        // HBM_RESET leaves the live WSP intact, including the path that
+        // clears its own WDR bit. External reset still gates mission work.
+        if self.state == InitState::Ready || self.test_reset_at.is_some() {
+            return Ok(());
+        }
+        if let Some(released) = self.released {
+            return Self::elapsed(at, released, 4_000_000_000_000, "IEEE1500 tINIT3")
+                .map_err(|_| "IEEE1500 instruction before documented tINIT3 window is unsupported; sections 4.1/4.4 do not enumerate an earlier subset".into());
+        }
+        Err("IEEE1500 instruction before reset release / tINIT3; section 4.4".into())
+    }
     pub fn allow_command(&self, start: u64, mrs: bool, nop: bool) -> Result<()> {
         if self.command_readiness(start, mrs, nop) == CommandReadiness::Ready {
             Ok(())
@@ -274,10 +342,23 @@ impl Lifecycle {
             CommandReadiness::NeedsInitialization(self.state.clone())
         }
     }
+    pub(crate) fn record_wrapper_modes(&mut self, at: u64, delay: u64) {
+        if matches!(
+            self.state,
+            InitState::PrechargedPowerDown | InitState::AwaitMrs
+        ) {
+            self.programmed = SUPPORTED_MRS_MASK;
+            self.last_mrs = Some(at);
+            self.wrapper_mode_delay = Some(delay);
+        }
+    }
     pub fn record_mrs(&mut self, address: u8, start: u64) {
-        if self.state == InitState::AwaitMrs && address < 7 {
-            self.programmed |= 1 << address;
+        if self.state == InitState::AwaitMrs {
+            if address < 16 {
+                self.programmed |= 1 << address;
+            }
             self.last_mrs = Some(start);
+            self.wrapper_mode_delay = None;
         }
     }
 }

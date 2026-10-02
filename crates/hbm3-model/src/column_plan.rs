@@ -34,7 +34,7 @@ fn rule(id: &str, source: &str) -> RuleRef {
 pub(crate) fn close_requirement(
     bank: BankKey,
     at: u64,
-    ck: u64,
+    grid: crate::config::CkGrid,
     id: &str,
     source: &str,
 ) -> Requirement {
@@ -42,7 +42,7 @@ pub(crate) fn close_requirement(
         capability: Capability::CloseRow,
         target: Some(bank),
         at: SimTime(at),
-        edge: if at.is_multiple_of(ck) {
+        edge: if grid.rising(at) {
             Edge::Rising
         } else {
             Edge::Falling
@@ -639,10 +639,14 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             vec![Dependency::Fact(FactKey::AutoPrechargeStart)],
             rule("AP.tRP", "JESD238B.01 Table 33 note 8"),
         );
+        let grid = crate::config::CkGrid {
+            origin: input.mode.ck_origin_fs,
+            ck,
+        };
         let mut future_close = close_requirement(
             bank,
             start,
-            ck,
+            grid,
             "AP.future_close",
             "JESD238B.01 section 6.3.2.3.1; Figure 44; prior row recovery",
         );
@@ -654,7 +658,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             plan.requirements.push(close_requirement(
                 bank,
                 add(input.start, timing(Timing::Rtp)?)?,
-                ck,
+                grid,
                 "Table33.WRITE_RDA",
                 "JESD238B.01 Table 33 WRITE to READ with AP (same bank)",
             ));

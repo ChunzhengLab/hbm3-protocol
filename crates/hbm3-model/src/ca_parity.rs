@@ -50,6 +50,13 @@ pub struct CaParity {
     outputs: Vec<CaParityOutput>,
 }
 impl CaParity {
+    pub(crate) fn set_ck(&mut self, ck_fs: u64) -> Result<()> {
+        if ck_fs == 0 || !ck_fs.is_multiple_of(2) {
+            return Err("CA parity requires integer half CK".into());
+        }
+        self.ck_fs = ck_fs;
+        Ok(())
+    }
     pub fn new(ck_fs: u64, report_delay: Parameter, enabled: bool) -> Result<Self> {
         if ck_fs == 0 || !ck_fs.is_multiple_of(2) {
             return Err("CA parity requires integer half CK".into());

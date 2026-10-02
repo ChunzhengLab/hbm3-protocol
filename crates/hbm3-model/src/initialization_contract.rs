@@ -178,11 +178,12 @@ impl Lifecycle {
         &self,
         at: u64,
         action: &InitAction,
-        ck: u64,
+        grid: crate::config::CkGrid,
         mut mode_delay: ParameterBinding,
         test_reset: bool,
         origin: FactRef,
     ) -> Preparation {
+        let ck = grid.ck;
         let mut checks = Checks::new(at);
         let mut next = self.clone();
         checks.needs(
@@ -285,7 +286,7 @@ impl Lifecycle {
                     self.origin(Origin::State),
                 );
                 checks.check(
-                    ck != 0 && at.is_multiple_of(ck),
+                    ck != 0 && grid.rising(at),
                     if ck == 0 {
                         S::Unsupported
                     } else {

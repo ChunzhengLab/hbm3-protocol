@@ -207,7 +207,10 @@ fn kernel_orders_by_time_delta_region_under_random_interleaving() {
                 assert_eq!(scheduled.delta, expected, "seed {seed}");
             }
             if key.at.0 > 0 {
-                assert!(k.schedule(SimTime(key.at.0 - 1), Region::Wrapper, 0).is_err());
+                assert!(
+                    k.schedule(SimTime(key.at.0 - 1), Region::Wrapper, 0)
+                        .is_err()
+                );
             }
             executed += 1;
             last = Some(key);

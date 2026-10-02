@@ -267,7 +267,11 @@ fn refresh_audit_fails_at_its_own_time_regardless_of_host_polling() {
             .into_iter()
             .find(|o| o.kind == "PinViolation")
             .unwrap();
-        (wake, violation.at, serde_json::to_value(s.inspect_core()).unwrap())
+        (
+            wake,
+            violation.at,
+            serde_json::to_value(s.inspect_core()).unwrap(),
+        )
     };
     let (wake, at, state) = run(false);
     assert_eq!(at, wake);

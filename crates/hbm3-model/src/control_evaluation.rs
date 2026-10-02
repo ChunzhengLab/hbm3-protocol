@@ -59,10 +59,16 @@ impl Simulator {
                 },
             })
             .collect::<Vec<_>>();
+        // tCKSR = tCPDED + 6 tCK in the entry epoch (Table 93).
         let minimum_until = if suspends {
             Some(SimTime(Self::add(
                 issued.start,
-                durations.iter().map(|(_, p)| p.value).max().unwrap(),
+                self.config
+                    .raw()
+                    .self_refresh
+                    .as_ref()
+                    .ok_or("self refresh not enabled")?
+                    .stay(self.ck())?,
             )?))
         } else {
             None

@@ -161,6 +161,64 @@ pub struct SelfRefreshConfig {
     pub exit_mrs_delay: Parameter,
     pub read_to_entry: Parameter,
     pub command_disable: Parameter,
+    /// Vendor tXSMRSF (Table 93 leaves it blank): SRX to MRS after a CK
+    /// frequency change. Absent, such an MRS is Indeterminate.
+    #[serde(default)]
+    pub exit_mrs_delay_after_frequency_change: Option<Parameter>,
+}
+/// Table 93 low-power bounds as functions of the clock epoch's tCK. Profile
+/// values are the time terms; the standard's cycle terms use `ck`:
+/// tCPDED = MAX(10 tCK, t), tPD/tCKSR = tCPDED + 6 tCK, tXP = MAX(10 tCK, t),
+/// tXS = MAX(10 tCK, t), tXSMRS = MAX(10 tCK, t), tCKPDE/tCKSRE =
+/// RU(tCPDED/tCK) + 1 cycles.
+pub fn ten_cycles_or(time: u64, ck: u64) -> Result<u64> {
+    Ok(ck.checked_mul(10).ok_or("tCK bound overflow")?.max(time))
+}
+pub fn low_power_stay(stay: u64, command_disable: u64, ck: u64) -> Result<u64> {
+    Ok(ten_cycles_or(command_disable, ck)?
+        .checked_add(ck.checked_mul(6).ok_or("tCK bound overflow")?)
+        .ok_or("tCK bound overflow")?
+        .max(stay))
+}
+pub fn clock_stop_cycles(command_disable: u64, ck: u64) -> Result<u64> {
+    ten_cycles_or(command_disable, ck)?
+        .div_ceil(ck)
+        .checked_add(1)
+        .ok_or_else(|| "tCKPDE/tCKSRE overflow".into())
+}
+impl SelfRefreshConfig {
+    pub fn cpded(&self, ck: u64) -> Result<u64> {
+        ten_cycles_or(self.command_disable.value, ck)
+    }
+    pub fn stay(&self, ck: u64) -> Result<u64> {
+        low_power_stay(self.minimum_stay.value, self.command_disable.value, ck)
+    }
+    pub fn exit(&self, ck: u64) -> Result<u64> {
+        ten_cycles_or(self.exit_delay.value, ck)
+    }
+    pub fn exit_mrs(&self, ck: u64) -> Result<u64> {
+        ten_cycles_or(self.exit_mrs_delay.value, ck)
+    }
+}
+impl PowerDownConfig {
+    pub fn cpded(&self, ck: u64) -> Result<u64> {
+        ten_cycles_or(self.command_disable.value, ck)
+    }
+    pub fn stay(&self, ck: u64) -> Result<u64> {
+        low_power_stay(self.minimum_stay.value, self.command_disable.value, ck)
+    }
+    pub fn exit(&self, ck: u64) -> Result<u64> {
+        ten_cycles_or(self.exit_delay.value, ck)
+    }
+}
+/// CK periods the controller may use (sections 6.3.4.2, 6.5): the profile's
+/// `ck_period_fs` must be one of them; a self-refresh frequency change may
+/// move to another. Absent, the clock period cannot change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockEpochConfig {
+    pub periods_fs: Vec<u64>,
+    pub evidence: Evidence,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,12 +270,18 @@ pub struct Config {
     pub duty_cycle: Option<crate::duty_cycle::DutyConfig>,
     #[serde(default)]
     pub device_identity: Option<crate::device_id::DeviceIdentity>,
+    #[serde(default)]
+    pub clock_epochs: Option<ClockEpochConfig>,
     pub schema: String,
     pub standard: String,
     pub source_sha256: String,
     pub kind: ProfileKind,
     pub density_code: String,
     pub ck_period_fs: u64,
+    /// Phase reference of the current clock epoch: a CK rising edge. Zero
+    /// for the profile's initial epoch; set by a clock epoch change.
+    #[serde(default)]
+    pub ck_origin_fs: u64,
     pub read_latency: Parameter,
     pub write_latency: Parameter,
     pub timings: BTreeMap<Timing, Parameter>,
@@ -256,7 +320,37 @@ pub struct ValidatedConfig {
     raw: Config,
     timings: BTreeMap<Timing, SimDuration>,
 }
+/// CK edge grid of one clock epoch: rising edges at `origin + k * ck`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CkGrid {
+    pub origin: u64,
+    pub ck: u64,
+}
+impl CkGrid {
+    /// Whether `t` lies on the `grid`-spaced edges of this epoch.
+    pub fn on(&self, t: u64, grid: u64) -> bool {
+        t >= self.origin && (t - self.origin).is_multiple_of(grid)
+    }
+    pub fn rising(&self, t: u64) -> bool {
+        self.on(t, self.ck)
+    }
+    /// The first `grid` edge at or after `t`.
+    pub fn next(&self, t: u64, grid: u64) -> Result<u64> {
+        if t <= self.origin {
+            return Ok(self.origin);
+        }
+        let rem = (t - self.origin) % grid;
+        t.checked_add(if rem == 0 { 0 } else { grid - rem })
+            .ok_or_else(|| "CK grid overflow".into())
+    }
+}
 impl Config {
+    pub fn ck_grid(&self) -> CkGrid {
+        CkGrid {
+            origin: self.ck_origin_fs,
+            ck: self.ck_period_fs,
+        }
+    }
     pub fn validate(self) -> Result<ValidatedConfig> {
         if self.schema != "hbm3-profile-0.1"
             || self.standard != "JESD238B.01"
@@ -268,6 +362,19 @@ impl Config {
         let p = c.profile(&self.density_code)?;
         if self.ck_period_fs == 0 || !self.ck_period_fs.is_multiple_of(4) {
             return Err("command clock requires positive integer-fs quarter periods; use explicit rational clock adapter otherwise".into());
+        }
+        if let Some(epochs) = &self.clock_epochs
+            && (!epochs.periods_fs.contains(&self.ck_period_fs)
+                || epochs
+                    .periods_fs
+                    .iter()
+                    .any(|p| *p == 0 || !p.is_multiple_of(4))
+                || epochs.evidence.document.trim().is_empty()
+                || epochs.evidence.locator.trim().is_empty())
+        {
+            return Err(
+                "clock_epochs requires sourced quarter-fs periods including ck_period_fs".into(),
+            );
         }
         if self.input_mode != InputMode::Command
             || self.features.iter().any(|f| {
@@ -692,13 +799,10 @@ impl Config {
                 }
             }
         }
+        // Profile values are Table 93 time terms; the cycle terms are applied
+        // per clock epoch at run time, so a declared period change cannot
+        // invalidate them.
         if let Some(sr) = &self.self_refresh {
-            let ten = ck.checked_mul(10).ok_or("SR bound overflow")?;
-            let stay = sr
-                .command_disable
-                .value
-                .checked_add(ck.checked_mul(6).ok_or("SR bound overflow")?)
-                .ok_or("SR bound overflow")?;
             let xs = self
                 .refresh
                 .as_ref()
@@ -706,21 +810,19 @@ impl Config {
                 .rfc_ab
                 .value
                 .checked_add(10_000_000)
-                .ok_or("SR bound overflow")?
-                .max(ten);
-            let read = self
-                .read_latency
-                .value
-                .checked_add(3)
-                .and_then(|v| v.checked_mul(ck))
                 .ok_or("SR bound overflow")?;
-            if sr.command_disable.value < ten.max(7_500_000)
-                || sr.minimum_stay.value < stay
+            if sr.command_disable.value < 7_500_000
+                || sr.minimum_stay.value < sr.command_disable.value
                 || sr.exit_delay.value < xs
-                || sr.exit_mrs_delay.value < ten.max(15_000_000)
-                || sr.read_to_entry.value < read
+                || sr.exit_mrs_delay.value < 15_000_000
             {
                 return Err("self-refresh profile below Table 93 minima".into());
+            }
+            if let Some(p) = &sr.exit_mrs_delay_after_frequency_change {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("tXSMRSF requires fs".into());
+                }
             }
         }
         if self.features.iter().any(|f| f == "power_down") != self.power_down.is_some() {
@@ -737,17 +839,9 @@ impl Config {
             if pd.read_tail_cycles.unit != Unit::CkCycles {
                 return Err("power-down read tail requires cycles".into());
             }
-            let minimum = ck
-                .checked_mul(10)
-                .ok_or("power-down bound overflow")?
-                .max(7_500_000);
-            if pd.command_disable.value < minimum
-                || pd.exit_delay.value < minimum
-                || pd.minimum_stay.value
-                    < pd.command_disable
-                        .value
-                        .checked_add(ck.checked_mul(6).ok_or("PD overflow")?)
-                        .ok_or("PD overflow")?
+            if pd.command_disable.value < 7_500_000
+                || pd.exit_delay.value < 7_500_000
+                || pd.minimum_stay.value < pd.command_disable.value
             {
                 return Err("power-down timings below Table 93 minima".into());
             }
@@ -783,6 +877,26 @@ pub(crate) fn validate_parameter_source(p: &Parameter, kind: ProfileKind) -> Res
 impl ValidatedConfig {
     pub fn raw(&self) -> &Config {
         &self.raw
+    }
+    /// The same profile in a clock epoch of `period_fs` whose rising edges
+    /// are referenced to `origin_fs`; a changed period must be declared, and
+    /// cycle-denominated timings are recompiled.
+    pub fn with_clock_epoch(&self, origin_fs: u64, period_fs: u64) -> Result<Self> {
+        if period_fs != self.raw.ck_period_fs
+            && !self
+                .raw
+                .clock_epochs
+                .as_ref()
+                .is_some_and(|e| e.periods_fs.contains(&period_fs))
+        {
+            return Err(format!(
+                "CK period {period_fs} fs is not a declared clock_epochs period"
+            ));
+        }
+        let mut raw = self.raw.clone();
+        raw.ck_period_fs = period_fs;
+        raw.ck_origin_fs = origin_fs;
+        raw.validate()
     }
     pub fn timing(&self, t: Timing) -> Result<SimDuration> {
         self.timings

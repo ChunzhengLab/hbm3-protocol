@@ -367,6 +367,7 @@ fn self_refresh_reset_requires_the_declared_duration_and_snapshot_is_stable() {
             exit_mrs_delay: timing(15),
             read_to_entry: timing(10),
             command_disable: timing(10),
+            exit_mrs_delay_after_frequency_change: None,
         });
         let mut s = Simulator::new(c.validate().unwrap());
         activate_cycles(&mut s, bank(0, 0), 0, 5);

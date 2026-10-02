@@ -29,6 +29,7 @@ fn config() -> Config {
         exit_mrs_delay: p(15),
         read_to_entry: p(10),
         command_disable: p(10),
+        exit_mrs_delay_after_frequency_change: None,
     });
     c
 }

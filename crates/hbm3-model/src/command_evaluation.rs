@@ -805,13 +805,13 @@ impl Simulator {
         // Perceived RNOP changes effects, not the received opcode's edge rule.
         let received = issued.received_command.as_ref().unwrap_or(&issued.command);
         let grid = self.command_grid(received);
-        if !issued.start.is_multiple_of(grid) {
+        if !self.grid().on(issued.start, grid) {
             gate(
                 out,
                 S::BlockedUntil,
                 "command edge",
                 "JESD238B.01 Tables 29,30,32",
-                Some(Self::add(issued.start, grid - issued.start % grid)?),
+                Some(self.grid().next(issued.start, grid)?),
                 "command on invalid CK edge",
                 vec![Cause::Fact(self.lifecycle.configuration_origin())],
             );
@@ -893,7 +893,7 @@ impl Simulator {
                 }
             }
         }
-        if !issued.start.is_multiple_of(self.ck()) {
+        if !self.grid().rising(issued.start) {
             for prior in &self.history {
                 let reference = if matches!(prior.command, Command::Activate { .. }) {
                     Self::add(prior.start, self.ck())?
@@ -976,8 +976,7 @@ impl Simulator {
                     .power_down
                     .as_ref()
                     .ok_or("PD config missing")?
-                    .exit_delay
-                    .value,
+                    .exit(self.power_down_exit_ck.unwrap_or(self.ck()))?,
             )?;
             if issued.start < until {
                 gate(
@@ -1019,23 +1018,74 @@ impl Simulator {
                 .self_refresh
                 .as_ref()
                 .ok_or("self refresh config missing")?;
+            let mrs = matches!(command, Command::ModeRegisterSet { .. });
+            let delay = if mrs && self.self_refresh_frequency_changed {
+                // Table 93 tXSMRSF has no standard value.
+                c.exit_mrs_delay_after_frequency_change
+                    .as_ref()
+                    .map(|p| p.value)
+            } else if mrs {
+                Some(c.exit_mrs(self.self_refresh_exit_ck.unwrap_or(self.ck()))?)
+            } else {
+                Some(c.exit(self.self_refresh_exit_ck.unwrap_or(self.ck()))?)
+            };
+            match delay {
+                None => gate(
+                    out,
+                    S::Indeterminate,
+                    "tXSMRSF",
+                    "JESD238B.01 section 6.3.4.2 Figure 56 note 1; Table 41; Table 93",
+                    None,
+                    "MRS after a self-refresh frequency change needs vendor tXSMRSF, which the profile does not declare",
+                    vec![self.source_cause(StateSubject::SelfRefresh)],
+                ),
+                Some(delay) => {
+                    let until = Self::add(exit, delay)?;
+                    if issued.start < until {
+                        gate(
+                            out,
+                            S::BlockedUntil,
+                            if mrs && self.self_refresh_frequency_changed {
+                                "tXSMRSF"
+                            } else {
+                                "tXS/tXSMRS"
+                            },
+                            "JESD238B.01 Figure 18 note 4; section 6.3.4.2",
+                            Some(until),
+                            "tXS/tXSMRS(F) not satisfied at command FIRST edge",
+                            vec![self.source_cause(StateSubject::SelfRefresh)],
+                        );
+                    }
+                }
+            }
+        }
+        // A CK restarted during the stay must have run tCKPDX/tCKSRX = 5
+        // valid cycles before the exit (Table 93; Figures 48/56). The pin
+        // monitor counts edges; the command-level ideal clock compiles them.
+        if matches!(command, Command::PowerDownExit | Command::SelfRefreshExit)
+            && let Some(origin) = self.low_power_restart
+        {
             let until = Self::add(
-                exit,
-                if matches!(command, Command::ModeRegisterSet { .. }) {
-                    c.exit_mrs_delay.value
-                } else {
-                    c.exit_delay.value
-                },
+                origin,
+                self.ck()
+                    .checked_mul(crate::clock_monitor::EXIT_STABLE_CYCLES)
+                    .ok_or("tCKSRX overflow")?,
             )?;
             if issued.start < until {
                 gate(
                     out,
                     S::BlockedUntil,
-                    "tXS/tXSMRS",
-                    "JESD238B.01 Figure 18 note 4; section 6.3.4.2",
+                    "tCKPDX/tCKSRX",
+                    "JESD238B.01 sections 6.3.4.1/6.3.4.2; Table 93; Figures 48/56",
                     Some(until),
-                    "tXS/tXSMRS not satisfied at command FIRST edge",
-                    vec![self.source_cause(StateSubject::SelfRefresh)],
+                    "restarted CK needs 5 stable cycles before low-power exit",
+                    vec![
+                        self.source_cause(if matches!(command, Command::PowerDownExit) {
+                            StateSubject::PowerDown
+                        } else {
+                            StateSubject::SelfRefresh
+                        }),
+                    ],
                 );
             }
         }
@@ -1048,8 +1098,7 @@ impl Simulator {
                         .power_down
                         .as_ref()
                         .ok_or("PD config missing")?
-                        .minimum_stay
-                        .value,
+                        .stay(self.ck())?,
                 )?;
                 if issued.start < until {
                     gate(
@@ -1083,7 +1132,7 @@ impl Simulator {
                     Command::Activate { .. } => (Self::add(prior.start, self.ck())?, self.ck()),
                     Command::Precharge { .. } => (
                         prior.start,
-                        if prior.start.is_multiple_of(self.ck()) {
+                        if self.grid().rising(prior.start) {
                             self.ck()
                         } else {
                             self.ck() + self.ck() / 2
@@ -1126,7 +1175,7 @@ impl Simulator {
     ) -> Result<()> {
         out.coverage.evaluated_domains.push(Domain::PendingCommands);
         let grid = self.command_grid(&issued.command);
-        if !issued.start.is_multiple_of(grid) {
+        if !self.grid().on(issued.start, grid) {
             return Ok(());
         }
         let (column, slots) = self.command_slots(&issued.command, issued.start)?;

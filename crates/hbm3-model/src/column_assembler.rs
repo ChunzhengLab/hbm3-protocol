@@ -23,6 +23,13 @@ pub struct ColumnAssembler {
     frontier: Option<SimTime>,
 }
 impl ColumnAssembler {
+    pub(crate) fn set_half_period(&mut self, half: SimDuration) -> Result<()> {
+        if half.0 == 0 {
+            return Err("column half period must be positive".into());
+        }
+        self.half = half;
+        Ok(())
+    }
     pub fn new(density: &str, half: SimDuration) -> Result<Self> {
         let catalog = Catalog::embedded()?;
         catalog.profile(density)?;

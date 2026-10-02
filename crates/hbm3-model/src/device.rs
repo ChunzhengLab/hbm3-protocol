@@ -253,6 +253,11 @@ enum Event {
         until: u64,
     },
     ChannelIdOutput,
+    /// A new CK epoch (phase reference and period) from this time on.
+    ClockEpoch {
+        origin: u64,
+        period_fs: u64,
+    },
     DerrBoundary,
     RefreshAudit,
     RefreshDone {
@@ -404,6 +409,27 @@ pub struct Simulator {
     self_refresh_exited: Option<u64>,
     power_down_entered: Option<u64>,
     power_down_exited: Option<u64>,
+    /// tCK of the clock epoch in which the current PDE/SRE was registered;
+    /// entry-bound quantities (tCPDED, tCKPDE/tCKSRE, tPD/tCKSR) keep it.
+    #[serde(default)]
+    low_power_ck: Option<u64>,
+    /// A CK period change happened in the current or last self refresh
+    /// (MRS after its SRX then needs tXSMRSF).
+    #[serde(default)]
+    self_refresh_frequency_changed: bool,
+    /// Clock epochs started since the profile's initial one.
+    #[serde(default)]
+    clock_epoch: u64,
+    /// Origin of a clock epoch started during the current low-power stay:
+    /// PDX/SRX needs tCKPDX/tCKSRX cycles of it (Table 93).
+    #[serde(default)]
+    low_power_restart: Option<u64>,
+    /// tCK of the epoch in which the last PDX / SRX was registered; its
+    /// tXP / tXS / tXSMRS recovery keeps that tCK.
+    #[serde(default)]
+    power_down_exit_ck: Option<u64>,
+    #[serde(default)]
+    self_refresh_exit_ck: Option<u64>,
 }
 impl Simulator {
     fn rfm_level(&self) -> u8 {
@@ -522,6 +548,12 @@ impl Simulator {
             self_refresh_exited: None,
             power_down_entered: None,
             power_down_exited: None,
+            low_power_ck: None,
+            self_refresh_frequency_changed: false,
+            clock_epoch: 0,
+            low_power_restart: None,
+            power_down_exit_ck: None,
+            self_refresh_exit_ck: None,
         };
         simulator
             .contracts
@@ -627,10 +659,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-12\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-13\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-12\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-13\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -736,6 +768,9 @@ impl Simulator {
     }
     fn ck(&self) -> u64 {
         self.config.raw().ck_period_fs
+    }
+    fn grid(&self) -> crate::config::CkGrid {
+        self.config.raw().ck_grid()
     }
     fn delay(&self, t: Timing) -> Result<u64> {
         Ok(self.config.timing(t)?.0)
@@ -1073,6 +1108,21 @@ impl Simulator {
     /// once tCKPDE/tCKSRE (RU(tCPDED/tCK)+1 cycles) has elapsed. Derived from
     /// the core's own low-power entry fact; None while CK is required.
     pub(crate) fn clock_stop_permitted_after(&self) -> Result<Option<SimTime>> {
+        let Some((start, cycles)) = self.clock_stop_rule()? else {
+            return Ok(None);
+        };
+        let ck = self.low_power_ck.unwrap_or(self.ck());
+        let after = cycles
+            .checked_mul(ck)
+            .and_then(|span| start.checked_add(span))
+            .ok_or("tCKPDE/tCKSRE overflow")?;
+        Ok(Some(SimTime(after)))
+    }
+    /// The registered low-power entry and its tCKPDE/tCKSRE valid-cycle count
+    /// in the entry epoch. The pin monitor counts these edges; the
+    /// command-level ideal clock compiles them to time (SPEC section 6).
+    pub(crate) fn clock_stop_rule(&self) -> Result<Option<(u64, u64)>> {
+        let ck = self.low_power_ck.unwrap_or(self.ck());
         let (start, disable) = if let Some(start) = self.self_refresh_entered {
             (
                 start,
@@ -1098,16 +1148,85 @@ impl Simulator {
         } else {
             return Ok(None);
         };
-        let ck = self.ck();
-        let cycles = disable
-            .div_ceil(ck)
+        Ok(Some((
+            start,
+            crate::config::clock_stop_cycles(disable, ck)?,
+        )))
+    }
+    /// The controller (re)starts CK at the rising edge `at` with `period_fs`
+    /// (command-level ideal clock). Only a declared period is accepted as
+    /// input; whether the new epoch is legal is decided when it executes.
+    pub fn start_clock_epoch(&mut self, at: SimTime, period_fs: u64) -> Result<()> {
+        self.enqueue_clock_epoch(at, at, period_fs)
+    }
+    /// A clock epoch with rising-edge reference `origin`, known at `at` (the
+    /// pin path learns a restart's period at its first falling edge).
+    pub(crate) fn enqueue_clock_epoch(
+        &mut self,
+        at: SimTime,
+        origin: SimTime,
+        period_fs: u64,
+    ) -> Result<()> {
+        if self.stopped || self.closed.is_some_and(|t| at.0 <= t) || origin > at {
+            return Err(
+                "clock epoch at closed frontier, before its origin or in a stopped session".into(),
+            );
+        }
+        self.config.with_clock_epoch(origin.0, period_fs)?;
+        self.schedule(
+            at.0,
+            Region::Sample,
+            Event::ClockEpoch {
+                origin: origin.0,
+                period_fs,
+            },
+        )
+    }
+    /// A new epoch is legal once CK may stop after a low-power entry
+    /// (tCKPDE/tCKSRE, sections 6.3.4.1/2); a different period additionally
+    /// needs self refresh (section 6.5). The same grid is no change.
+    fn execute_clock_epoch(&mut self, origin: u64, period_fs: u64) -> Result<()> {
+        let from = self.ck();
+        let grid = self.grid();
+        if period_fs == from && grid.rising(origin) {
+            return Ok(());
+        }
+        let permitted = self.clock_stop_permitted_after()?;
+        let low_power = self.self_refresh_entered.is_some() || self.power_down_entered.is_some();
+        let frequency_ok = period_fs == from || self.self_refresh_entered.is_some();
+        if !low_power || !frequency_ok || permitted.is_none_or(|t| origin < t.0) {
+            return self.fail_clock(crate::clock_monitor::ClockFault {
+                kind: crate::clock_monitor::ClockFaultKind::FrequencyChange,
+                expected_at: permitted,
+                expected_edge: None,
+                actual_edge: None,
+                detected_at: SimTime(self.now),
+                half_period_fs: period_fs / 2,
+                source:
+                    "JESD238B.01 section 6.5 (self refresh only); section 6.3.4.2 (after tCKSRE)"
+                        .into(),
+            });
+        }
+        self.config = self.config.with_clock_epoch(origin, period_fs)?;
+        self.clock_epoch = self
+            .clock_epoch
             .checked_add(1)
-            .ok_or("tCKPDE/tCKSRE overflow")?;
-        let after = cycles
-            .checked_mul(ck)
-            .and_then(|span| start.checked_add(span))
-            .ok_or("tCKPDE/tCKSRE overflow")?;
-        Ok(Some(SimTime(after)))
+            .ok_or("clock epoch overflow")?;
+        self.low_power_restart = Some(origin);
+        if period_fs != from {
+            self.self_refresh_frequency_changed = true;
+        }
+        self.observe(
+            "ClockEpochStarted",
+            "CK",
+            format!(
+                "epoch {} from {origin} fs: CK period {from} fs -> {period_fs} fs; later commands use the new epoch; JESD238B.01 sections 6.3.4.1/6.3.4.2/6.5",
+                self.clock_epoch
+            ),
+            None,
+            None,
+        );
+        Ok(())
     }
     /// Record a channel CK fault reported by the pin monitor as a typed
     /// external obligation failure and stop execution.
@@ -1124,7 +1243,7 @@ impl Simulator {
                 crate::contracts::RuleRef::new("CK", &fault.source),
                 crate::contracts::RuleRef::new(
                     "model.clock.stop",
-                    "SPEC section 10: fixed nominal CK contract; stop at a CK fault, retain accepted effects; no clock continuation contract",
+                    "SPEC sections 6 (clock epochs) and 10: stop at a CK fault, retain accepted effects; no clock continuation contract",
                 ),
             ],
             evidence_complete: true,
@@ -1676,7 +1795,7 @@ impl Simulator {
             || act.decode_complete != act.actual_activation
             || complete != Self::add(act.start_rise.0, self.ck())?
             || act.confirmed_at.0 < complete
-            || !act.start_rise.0.is_multiple_of(self.ck())
+            || !self.grid().rising(act.start_rise.0)
         {
             return Err("invalid sampled ACT or closed protocol frontier".into());
         }
@@ -1738,7 +1857,7 @@ impl Simulator {
             || self.closed.is_some_and(|t| column.decode_complete.0 <= t)
             || id.is_empty()
             || self.ids.contains(&id)
-            || !column.start_rise.0.is_multiple_of(self.ck())
+            || !self.grid().rising(column.start_rise.0)
             || column.decode_complete.0 != Self::add(column.start_rise.0, self.ck() / 2)?
             || column.confirmed_at < column.decode_complete
         {
@@ -1872,7 +1991,7 @@ impl Simulator {
             || self.closed.is_some_and(|t| decoded.0 <= t)
             || id.is_empty()
             || self.ids.contains(&id)
-            || !start.0.is_multiple_of(self.ck())
+            || !self.grid().rising(start.0)
             || decoded.0 != Self::add(start.0, self.ck() / 2)?
             || confirmed < decoded
             || !matches!(
@@ -2161,10 +2280,7 @@ impl Simulator {
                         && plan.obligations.get(index as usize).is_some_and(|o| {
                             o.parity.is_some() == parity
                                 && o.at.0 == time
-                                && matches!(
-                                    o.status,
-                                    crate::contracts::Status::Cancelled { .. }
-                                )
+                                && matches!(o.status, crate::contracts::Status::Cancelled { .. })
                         })
                 })
             };
@@ -2272,6 +2388,14 @@ impl Simulator {
         if self.paused_after_report.is_some() {
             return Err("simulation paused after non-rejecting diagnostic".into());
         }
+        // An event that recorded its own stopping fault (a clock epoch the
+        // device cannot accept) reports that fault, not a generic stop.
+        if self.stopped {
+            return Err(self.diagnostics.last().map_or_else(
+                || "simulation stopped after violation".into(),
+                |d| d.message.clone(),
+            ));
+        }
         Ok(())
     }
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {
@@ -2323,6 +2447,9 @@ impl Simulator {
                 Ok(())
             }
             Event::SampledWrites { .. } | Event::SampledParities { .. } => Ok(()),
+            Event::ClockEpoch { origin, period_fs } => {
+                Ok(self.execute_clock_epoch(origin, period_fs)?)
+            }
             Event::Decode(issued) => self.commit_decodes(vec![issued]),
             Event::PrechargeDone { bank, until } => {
                 if self.bank(bank) == (BankState::Precharging { until }) {
@@ -2765,6 +2892,9 @@ impl Simulator {
         self.self_refresh_exited = None;
         self.power_down_entered = None;
         self.power_down_exited = None;
+        self.low_power_ck = None;
+        self.low_power_restart = None;
+        self.self_refresh_frequency_changed = false;
         self.memory = SparseMemory::default(); // Explicit reset fault policy: contents become unknown.
         self.queue.retain(|_, e| {
             matches!(
@@ -3096,7 +3226,8 @@ impl Simulator {
                     mr9: issued.mr9,
                     parameters: issued.mode_parameters.clone(),
                     ck_fs: self.ck(),
-                    clock_epoch: 0,
+                    clock_epoch: self.clock_epoch,
+                    ck_origin_fs: self.config.raw().ck_origin_fs,
                     pl_cycles: issued.parity_latency,
                     wl_cycles: issued.write_latency,
                     rl_cycles: issued.read_latency,
@@ -3147,7 +3278,7 @@ impl Simulator {
         );
         let half = self.ck() / 2;
         let edge = self.command_grid(command);
-        if !start.is_multiple_of(edge) {
+        if !self.grid().on(start, edge) {
             return Err("command on invalid CK edge".into());
         }
         let count = if matches!(command, Command::Activate { .. }) {
@@ -3281,7 +3412,7 @@ impl Simulator {
                     crate::column_plan::close_requirement(
                         bank,
                         issued.start,
-                        self.ck(),
+                        self.grid(),
                         "PRE recovery",
                         "JESD238B.01 Table 33; Figure 44; Table 93 note 32",
                     )
@@ -3572,6 +3703,13 @@ impl Simulator {
                     reference.clone(),
                 );
             }
+            if entered.is_some() {
+                self.low_power_ck = Some(self.ck());
+                self.low_power_restart = None;
+            }
+            if exited.is_some() {
+                self.power_down_exit_ck = Some(self.ck());
+            }
             self.power_down_entered = entered;
             self.power_down_exited = exited;
         }
@@ -3581,6 +3719,14 @@ impl Simulator {
                     crate::contracts::StateSubject::SelfRefresh,
                     reference.clone(),
                 );
+            }
+            if entered.is_some() {
+                self.low_power_ck = Some(self.ck());
+                self.low_power_restart = None;
+                self.self_refresh_frequency_changed = false;
+            }
+            if exited.is_some() {
+                self.self_refresh_exit_ck = Some(self.ck());
             }
             self.self_refresh_entered = entered;
             self.self_refresh_exited = exited;
@@ -3714,7 +3860,7 @@ impl Simulator {
                     requirements.push(crate::column_plan::close_requirement(
                         bank,
                         at.0,
-                        self.ck(),
+                        self.grid(),
                         "PRE recovery",
                         "JESD238B.01 Table 33; Figure 44; Table 93 note 32",
                     ));
@@ -4786,24 +4932,39 @@ mod cosim_tests {
             s.enqueue_batch(activate(at, "act")).unwrap();
         }
         opened.open_through(SimTime(at)).unwrap();
-        assert!(opened.inspect().closed_through.is_none_or(|t| t < SimTime(at)));
+        assert!(
+            opened
+                .inspect()
+                .closed_through
+                .is_none_or(|t| t < SimTime(at))
+        );
         assert_eq!(opened.inspect().now, SimTime(at));
         let reaction = opened
             .queue
-            .schedule(SimTime(at), Region::Sample, Event::Batch(InputBatch {
-                commands: vec![],
-                ..activate(at, "unused")
-            }))
+            .schedule(
+                SimTime(at),
+                Region::Sample,
+                Event::Batch(InputBatch {
+                    commands: vec![],
+                    ..activate(at, "unused")
+                }),
+            )
             .unwrap();
         // The ACT decoded in Evaluate; a Sample reaction runs in the next delta.
         assert_eq!(reaction.delta, 1);
-        assert!(opened.seal(SimTime(at)).is_err(), "pending events block the seal");
+        assert!(
+            opened.seal(SimTime(at)).is_err(),
+            "pending events block the seal"
+        );
         opened.open_through(SimTime(at)).unwrap();
         opened.seal(SimTime(at)).unwrap();
         closed.run_until(SimTime(at)).unwrap();
         assert_eq!(opened.inspect().closed_through, Some(SimTime(at)));
         assert!(opened.enqueue_batch(activate(at, "late")).is_err());
-        assert!(opened.seal(SimTime(at - 1)).is_err(), "frontiers never move back");
+        assert!(
+            opened.seal(SimTime(at - 1)).is_err(),
+            "frontiers never move back"
+        );
         assert_eq!(
             serde_json::to_value(opened.inspect()).unwrap(),
             serde_json::to_value(closed.inspect()).unwrap()

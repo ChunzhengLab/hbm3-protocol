@@ -222,7 +222,11 @@ pub struct ResourceClaim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeSnapshot {
     pub ck_fs: u64,
+    /// Index of the clock epoch the operation was accepted in.
     pub clock_epoch: u64,
+    /// That epoch's CK rising-edge reference.
+    #[serde(default)]
+    pub ck_origin_fs: u64,
     pub pl_cycles: u64,
     pub mr0: u8,
     pub mr9: Option<u8>,

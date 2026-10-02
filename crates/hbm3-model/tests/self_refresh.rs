@@ -33,6 +33,7 @@ fn config() -> Config {
         exit_mrs_delay: param(15 * CK),
         read_to_entry: param(10 * CK),
         command_disable: param(10 * CK),
+        exit_mrs_delay_after_frequency_change: None,
     });
     c
 }

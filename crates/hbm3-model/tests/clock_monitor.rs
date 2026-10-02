@@ -1,11 +1,11 @@
 use hbm3_model::{
-    clock_monitor::FixedClockMonitor,
+    clock_monitor::ClockMonitor,
     pins::Edge,
     types::{SimDuration, SimTime},
 };
 #[test]
 fn exact_edges_no_early_timeout_and_missing_edge_at_deadline() {
-    let mut clock = FixedClockMonitor::new(SimDuration(5)).unwrap();
+    let mut clock = ClockMonitor::new(SimDuration(5)).unwrap();
     clock.advance(SimTime(0), None).unwrap();
     assert_eq!(clock.next_deadline(), None);
     clock.advance(SimTime(10), Some(Edge::Rising)).unwrap();
@@ -24,15 +24,15 @@ fn exact_edges_no_early_timeout_and_missing_edge_at_deadline() {
 }
 #[test]
 fn phase_polarity_overflow_and_duplicate_timestamp_are_rejected() {
-    let mut clock = FixedClockMonitor::new(SimDuration(5)).unwrap();
+    let mut clock = ClockMonitor::new(SimDuration(5)).unwrap();
     assert!(clock.advance(SimTime(9), Some(Edge::Rising)).is_err());
     clock.advance(SimTime(10), Some(Edge::Rising)).unwrap();
     assert!(clock.advance(SimTime(10), None).is_err());
     assert!(clock.advance(SimTime(14), Some(Edge::Falling)).is_err());
     assert!(clock.advance(SimTime(15), Some(Edge::Rising)).is_err());
     clock.advance(SimTime(15), Some(Edge::Falling)).unwrap();
-    assert!(FixedClockMonitor::new(SimDuration(u64::MAX)).is_err());
-    let mut clock = FixedClockMonitor::new(SimDuration(1)).unwrap();
+    assert!(ClockMonitor::new(SimDuration(u64::MAX)).is_err());
+    let mut clock = ClockMonitor::new(SimDuration(1)).unwrap();
     assert!(
         clock
             .advance(SimTime(u64::MAX), Some(Edge::Falling))

@@ -916,7 +916,11 @@ fn late_host_poll_audits_missing_wdqs_at_its_own_deadline() {
         let mut s = session();
         for (at, drives) in &input {
             if poll_deadline && *at > expected && !s.stopped() {
-                assert!(s.advance(SimTime(expected), &[]).unwrap_err().contains("missing WDQS"));
+                assert!(
+                    s.advance(SimTime(expected), &[])
+                        .unwrap_err()
+                        .contains("missing WDQS")
+                );
             }
             if s.stopped() {
                 break;

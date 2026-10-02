@@ -166,6 +166,9 @@ pub(crate) struct Monitor {
     frontier: Option<SimTime>,
 }
 impl Monitor {
+    pub(crate) fn set_ck(&mut self, ck: u64) {
+        self.period = ck / 2;
+    }
     pub(crate) fn new(config: DutyConfig, ck: u64) -> Self {
         Self {
             config,

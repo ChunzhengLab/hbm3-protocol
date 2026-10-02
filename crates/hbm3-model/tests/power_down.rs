@@ -219,30 +219,58 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
         }
     }
 }
+/// Profile values are the Table 93 time terms (checked at validation); the
+/// 10 tCK / 6 tCK cycle terms belong to the clock epoch and are applied at
+/// run time, so a value between the time term and 10 tCK still yields 10 tCK.
 #[test]
 fn low_power_configuration_enforces_known_standard_minima() {
     for field in 0..3 {
         let mut c = config();
         let pd = c.power_down.as_mut().unwrap();
         match field {
-            0 => pd.command_disable.value = 10 * CK - 1,
-            1 => pd.minimum_stay.value = 16 * CK - 1,
-            _ => pd.exit_delay.value = 10 * CK - 1,
+            0 => pd.command_disable.value = 7_500_000 - 1,
+            1 => pd.minimum_stay.value = 10 * CK - 1,
+            _ => pd.exit_delay.value = 7_500_000 - 1,
         }
         assert!(c.validate().unwrap_err().contains("Table 93"));
     }
-    for field in 0..5 {
+    let mut c = config();
+    let pd = c.power_down.as_mut().unwrap();
+    pd.command_disable.value = 7_500_000;
+    pd.minimum_stay.value = 7_500_000;
+    pd.exit_delay.value = 7_500_000;
+    let c = c.validate().unwrap();
+    let mut s = Simulator::new(c.clone());
+    issue(&mut s, 0, "pde", Command::PowerDownEnter);
+    // tPD = MAX(10 tCK, 7.5 ns) + 6 tCK = 16 tCK, not 7.5 ns.
+    issue(&mut s, 15, "pdx", Command::PowerDownExit);
+    assert!(s.run_until(SimTime(16 * CK)).unwrap_err().contains("tPD"));
+    let mut s = Simulator::new(c);
+    issue(&mut s, 0, "pde", Command::PowerDownEnter);
+    issue(&mut s, 16, "pdx", Command::PowerDownExit);
+    // tXP = MAX(10 tCK, 7.5 ns) = 10 tCK.
+    issue(
+        &mut s,
+        25,
+        "a",
+        Command::Activate {
+            bank: bank(),
+            row: 1,
+        },
+    );
+    assert!(s.run_until(SimTime(26 * CK)).unwrap_err().contains("tXP"));
+    for field in 0..4 {
         let mut c: Config = serde_json::from_str(include_str!(
             "../../../profiles/synthetic-self-refresh.json"
         ))
         .unwrap();
         let sr = c.self_refresh.as_mut().unwrap();
+        // tRDSRE is RL + PL + 3 nCK only; its cycle floor applies at run time.
         match field {
-            0 => sr.command_disable.value = 10 * CK - 1,
-            1 => sr.minimum_stay.value = 16 * CK - 1,
+            0 => sr.command_disable.value = 7_500_000 - 1,
+            1 => sr.minimum_stay.value = 10 * CK - 1,
             2 => sr.exit_delay.value = 50 * CK - 1,
-            3 => sr.exit_mrs_delay.value = 15 * CK - 1,
-            _ => sr.read_to_entry.value = 9 * CK - 1,
+            _ => sr.exit_mrs_delay.value = 15 * CK - 1,
         }
         assert!(c.validate().unwrap_err().contains("Table 93"));
     }

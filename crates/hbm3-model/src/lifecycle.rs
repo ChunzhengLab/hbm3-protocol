@@ -132,7 +132,7 @@ impl Lifecycle {
         let prepared = self.prepare_action(
             at,
             action,
-            ck,
+            crate::config::CkGrid { origin: 0, ck },
             ParameterBinding {
                 name: if self.mode_delay_is_wrapper() {
                     "tUPDMRS"

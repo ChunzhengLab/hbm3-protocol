@@ -44,8 +44,7 @@ impl Episode {
                     .power_down
                     .as_ref()
                     .ok_or("missing PDE config")?
-                    .command_disable
-                    .value,
+                    .cpded(config.ck_period_fs)?,
             ),
             Command::SelfRefreshEnter => (
                 Kind::SelfRefresh,
@@ -53,8 +52,7 @@ impl Episode {
                     .self_refresh
                     .as_ref()
                     .ok_or("missing SRE config")?
-                    .command_disable
-                    .value,
+                    .cpded(config.ck_period_fs)?,
             ),
             _ => return Err("not a low-power entry".into()),
         };

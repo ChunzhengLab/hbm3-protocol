@@ -24,6 +24,14 @@ pub struct ActAssembler {
     frontier: Option<SimTime>,
 }
 impl ActAssembler {
+    /// Rebind to a new clock epoch's half period (no ACT may be pending).
+    pub(crate) fn set_half_period(&mut self, half_period: SimDuration) -> Result<()> {
+        if half_period.0 == 0 || !self.pending.is_empty() {
+            return Err("ACT half period change with a pending ACT".into());
+        }
+        self.half_period = half_period;
+        Ok(())
+    }
     pub fn new(density: &str, half_period: SimDuration) -> Result<Self> {
         let catalog = Catalog::embedded()?;
         catalog.profile(density)?;

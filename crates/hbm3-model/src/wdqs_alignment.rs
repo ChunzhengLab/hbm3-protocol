@@ -77,6 +77,9 @@ pub(crate) struct Alignment {
     frontier: Option<SimTime>,
 }
 impl Alignment {
+    pub(crate) fn set_ck(&mut self, ck: u64) {
+        self.ck = ck;
+    }
     pub(crate) fn new(config: AlignmentConfig, ck: u64) -> Self {
         let detectors = std::array::from_fn(|pc| DetectorView {
             pulses: 0,

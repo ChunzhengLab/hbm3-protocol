@@ -41,6 +41,11 @@ impl RowAssembler {
             power: None,
         })
     }
+    pub(crate) fn set_half_period(&mut self, half: SimDuration) -> Result<()> {
+        self.act.set_half_period(half)?;
+        self.half = half;
+        Ok(())
+    }
     pub fn invalidate_clock(&mut self) {
         self.act.invalidate_clock();
         self.power = None;

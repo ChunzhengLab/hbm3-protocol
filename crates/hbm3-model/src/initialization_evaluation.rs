@@ -110,7 +110,7 @@ impl Simulator {
         let preparation = self.lifecycle.prepare_action(
             at,
             action,
-            self.ck(),
+            self.grid(),
             parameter.clone(),
             self.test_port.hbm_reset,
             reference.clone(),

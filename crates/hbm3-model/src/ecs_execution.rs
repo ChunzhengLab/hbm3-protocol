@@ -232,7 +232,7 @@ impl Simulator {
             );
             // Supply is a PC-level host contract. Do not duplicate it for SID.
             if assessment.refab_supply_met == Some(false) && assessment.sid == 0 {
-                self.record_diagnostic(Diagnostic{schema:DIAGNOSTIC_SCHEMA.into(),id:0,at:SimTime(self.now),kind:DiagnosticKind::EcsSupply,causes:vec![Cause::EcsScan(assessment.clone())],rules:vec![assessment.evidence.clone()],evidence_complete:true,consequence:DeviceConsequence::EcsSupplyInsufficient{assessment},host_action:match self.report_policy {ReportPolicy::Continue=>HostAction::Continue,ReportPolicy::Pause=>HostAction::Pause},message:"average REFab supply insufficient for configured tECS coverage guarantee; refresh credit and array contents retained".into(),timing:vec![],decision:None})?;
+                self.record_diagnostic(Diagnostic{schema:DIAGNOSTIC_SCHEMA.into(),id:0,at:SimTime(self.now),kind:DiagnosticKind::EcsSupply,causes:vec![Cause::EcsScan(assessment.clone())],rules:vec![assessment.evidence.clone()],evidence_complete:true,evidence_limit:None,consequence:DeviceConsequence::EcsSupplyInsufficient{assessment},host_action:match self.report_policy {ReportPolicy::Continue=>HostAction::Continue,ReportPolicy::Pause=>HostAction::Pause},message:"average REFab supply insufficient for configured tECS coverage guarantee; refresh credit and array contents retained".into(),timing:vec![],decision:None})?;
             }
         }
         Ok(())

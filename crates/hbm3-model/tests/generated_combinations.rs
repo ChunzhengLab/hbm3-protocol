@@ -21,7 +21,7 @@ use hbm3_model::{
     config::{Config, Timing},
     device::{BankKey, BankState, Command, CommandInput, InputBatch, Simulator, WriteInput},
     memory::{Beat, BurstAddress},
-    response::DeviceConsequence,
+    response::{Cause, DeviceConsequence, DiagnosticKind},
     types::SimTime,
 };
 use std::collections::BTreeMap;
@@ -581,6 +581,9 @@ struct Outcome {
     reads: Vec<(u32, u8, u32, u32)>,
     banks: Vec<((u8, u8), BankState)>,
     memory: Vec<((u8, u8, u32, u8), Vec<(u32, u32)>)>,
+    /// A8: every diagnostic is complete with resolvable fact causes or names a
+    /// typed limit, and every rejection here is complete.
+    explained: bool,
 }
 fn id(name: u32, flip: bool) -> String {
     format!("c{:05}", if flip { 99_999 - name } else { name })
@@ -750,6 +753,27 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
     banks.dedup();
     memory.sort();
     memory.dedup();
+    let state = sim.inspect();
+    let explained = sim.diagnostics().iter().all(|d| {
+        let resolved = d.causes.iter().all(|c| match c {
+            // A rejected candidate's request is published in its decision.
+            Cause::Fact(r) => {
+                d.decision
+                    .as_ref()
+                    .and_then(|x| x.request.as_ref())
+                    .is_some_and(|f| &f.reference == r)
+                    || state.control_facts.iter().any(|f| &f.reference == r)
+                    || state
+                        .operations
+                        .iter()
+                        .any(|p| p.id == r.operation && p.facts.contains_key(&r.fact))
+            }
+            _ => true,
+        });
+        d.evidence_complete == d.evidence_limit.is_none()
+            && (!d.evidence_complete || resolved && d.rules.iter().all(|r| !r.source.is_empty()))
+            && (d.kind != DiagnosticKind::CandidateRejected || d.evidence_complete)
+    });
     let bytes = sim.snapshot_bytes("generated").unwrap();
     let message = sim
         .diagnostics()
@@ -763,6 +787,7 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
             reads,
             banks,
             memory,
+            explained,
         },
         bytes,
         message,
@@ -775,6 +800,11 @@ fn execute_explained(s: &Scenario, run: &Run) -> (Outcome, Vec<u8>, String) {
 /// Checks one scenario; returns the first violated relation.
 fn check(s: &Scenario, seed: u64) -> Result<(), String> {
     let (base, bytes, message) = execute_explained(s, &Run::default());
+    if !base.explained {
+        return Err(format!(
+            "evidence: incomplete or unresolved diagnostic: {message}"
+        ));
+    }
     match reference(s) {
         Verdict::Legal(expect) => {
             if let Some(f) = &base.failure {

@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.32";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.33";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -40,10 +40,16 @@ pub struct ObligationRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cause {
     EcsScan(crate::ecs::ScanAssessment),
-    Command { operation: String, start: SimTime },
+    Command {
+        operation: String,
+        start: SimTime,
+    },
     InputBeat(ObligationRef),
     Obligation(ObligationRef),
     Fact(FactRef),
+    /// A fact a same-time peer candidate would produce. It exists only in the
+    /// peer's proposed plan; the peer's receipt is the resolvable reference.
+    ProposedFact(FactRef),
     WriteFault(crate::data_trust::WriteFault),
     Sampling(crate::sampling::SampleReport),
     PhysicalWrite(crate::write_strobe::PhysicalWriteFault),
@@ -112,9 +118,12 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     pub causes: Vec<Cause>,
     pub rules: Vec<RuleRef>,
-    /// False while legacy command rules still return a string instead of all
-    /// rule/parameter/fact metadata. Presence of a record is not full A8 coverage.
+    /// True only when every cause resolves to a recorded fact (or the typed
+    /// evidence it names) and every rule carries its source. Otherwise
+    /// `evidence_limit` names why the explanation is partial.
     pub evidence_complete: bool,
+    #[serde(default)]
+    pub evidence_limit: Option<EvidenceLimit>,
     pub consequence: DeviceConsequence,
     pub host_action: HostAction,
     pub message: String,
@@ -122,6 +131,19 @@ pub struct Diagnostic {
     pub decision: Option<Box<crate::decision::CommandDecision>>,
 }
 
+/// Why a diagnostic cannot carry a complete fact-causal explanation. A limit
+/// is never a pass: the failure stands, only its explanation is partial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvidenceLimit {
+    /// A rule still reported as text: it names its source in the message but
+    /// carries no structured parameters or producing facts.
+    UnstructuredRule,
+    /// Rejected host evidence (beat, metadata, ECC/ECS outcome). Rejected
+    /// input never becomes a ledger fact; the input item itself is the cause.
+    InputEvidence,
+    /// A broken model invariant. It has no protocol cause by definition.
+    Internal,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureKind {
     Candidate,
@@ -142,8 +164,28 @@ pub(crate) struct Failure {
     pub confirmed_data: Option<Box<(crate::memory::Beat, crate::data_trust::DataEvidence)>>,
     pub timing: Vec<crate::timing::Violation>,
     pub decision: Option<Box<crate::decision::CommandDecision>>,
+    /// Structured evidence of a rejection that has no command decision, such
+    /// as a same-time peer conflict: its rules, resolvable facts, and facts
+    /// proposed by peers that were never committed.
+    pub rules: Vec<RuleRef>,
+    pub facts: Vec<FactRef>,
+    pub proposed: Vec<FactRef>,
 }
 impl Failure {
+    /// A candidate rejected by a structured rule outside a command decision.
+    pub fn conflict(
+        message: impl Into<String>,
+        rules: Vec<RuleRef>,
+        facts: Vec<FactRef>,
+        proposed: Vec<FactRef>,
+    ) -> Self {
+        Self {
+            rules,
+            facts,
+            proposed,
+            ..Self::candidate(message)
+        }
+    }
     pub fn decision(decision: crate::decision::CommandDecision) -> Self {
         Self {
             write_fault: None,
@@ -153,6 +195,9 @@ impl Failure {
             message: decision.message(),
             timing: decision.timing.violations.clone(),
             decision: Some(Box::new(decision)),
+            rules: vec![],
+            facts: vec![],
+            proposed: vec![],
         }
     }
 
@@ -165,6 +210,9 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
+            rules: vec![],
+            facts: vec![],
+            proposed: vec![],
         }
     }
     pub fn input(message: impl Into<String>) -> Self {
@@ -176,6 +224,9 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
+            rules: vec![],
+            facts: vec![],
+            proposed: vec![],
         }
     }
     pub fn missing_input(message: impl Into<String>) -> Self {
@@ -187,6 +238,9 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
+            rules: vec![],
+            facts: vec![],
+            proposed: vec![],
         }
     }
     pub fn invalid_write(message: impl Into<String>, fault: crate::data_trust::WriteFault) -> Self {
@@ -221,6 +275,9 @@ impl Failure {
             message: message.into(),
             timing: vec![],
             decision: None,
+            rules: vec![],
+            facts: vec![],
+            proposed: vec![],
         }
     }
     pub fn refresh(violations: Vec<crate::refresh::AccountingViolation>) -> Self {
@@ -261,6 +318,9 @@ impl Failure {
                 .join("; "),
             timing: violations,
             decision: None,
+            rules: vec![],
+            facts: vec![],
+            proposed: vec![],
         }
     }
 }

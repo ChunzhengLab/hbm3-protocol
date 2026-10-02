@@ -450,3 +450,141 @@ fn rejected_candidate_records_its_ids_and_shared_recovery_evidence() {
         );
     }
 }
+
+/// A8: every diagnostic is either complete (resolvable fact causes, sourced
+/// rules) or names a typed limit; a limit never coexists with completeness.
+fn explained(s: &Simulator) {
+    let state = s.inspect();
+    for d in s.diagnostics() {
+        assert_eq!(d.evidence_complete, d.evidence_limit.is_none(), "{d:?}");
+        if !d.evidence_complete {
+            continue;
+        }
+        assert!(!d.causes.is_empty() && !d.rules.is_empty(), "{d:?}");
+        assert!(d.rules.iter().all(|r| !r.source.is_empty()), "{d:?}");
+        for cause in &d.causes {
+            if let Cause::Fact(r) = cause {
+                // A rejected candidate's request is published in its decision.
+                let published = d
+                    .decision
+                    .as_ref()
+                    .and_then(|x| x.request.as_ref())
+                    .is_some_and(|f| &f.reference == r)
+                    || state.control_facts.iter().any(|f| &f.reference == r)
+                    || state
+                        .operations
+                        .iter()
+                        .any(|p| p.id == r.operation && p.facts.contains_key(&r.fact));
+                assert!(published, "unresolved cause {r:?} in {}", d.message);
+            }
+        }
+    }
+}
+fn receipt(id: &str) -> Cause {
+    Cause::Fact(hbm3_model::contracts::FactRef {
+        operation: id.into(),
+        fact: FactKey::InputObserved,
+    })
+}
+
+#[test]
+fn same_time_conflicts_carry_receipts_rules_and_proposed_peer_facts() {
+    use hbm3_model::response::EvidenceLimit;
+    // Two ACTs on one row-command edge: Tables 29/30 slot conflict.
+    let mut s = Simulator::new(config(ViolationPolicy::StrictStop).validate().unwrap());
+    s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
+        at: SimTime(70 * CK),
+        commands: vec![
+            CommandInput {
+                id: "act0".into(),
+                command: Command::Activate {
+                    bank: bank(0),
+                    row: 1,
+                },
+            },
+            CommandInput {
+                id: "act1".into(),
+                command: Command::Activate {
+                    bank: bank(1),
+                    row: 1,
+                },
+            },
+        ],
+        writes: vec![],
+    })
+    .unwrap();
+    assert!(s.run_until(SimTime(80 * CK)).is_err());
+    explained(&s);
+    let d = s.diagnostics().last().unwrap();
+    assert!(d.message.contains("shared R/C command slot conflict"));
+    assert!(d.evidence_complete);
+    assert!(d.causes.contains(&receipt("act0")) && d.causes.contains(&receipt("act1")));
+    assert!(d.rules.iter().any(|r| r.source.contains("Tables 29,30")));
+
+    // A same-decode READ and PRE: the PRE needs the READ's recovery fact,
+    // which exists only in the READ's proposed plan.
+    let mut s = Simulator::new(config(ViolationPolicy::StrictStop).validate().unwrap());
+    issue(
+        &mut s,
+        70 * CK,
+        "act",
+        Command::Activate {
+            bank: bank(0),
+            row: 7,
+        },
+    );
+    issue(
+        &mut s,
+        100 * CK,
+        "a_column",
+        Command::Read {
+            bank: bank(0),
+            column: 0,
+        },
+    );
+    issue(
+        &mut s,
+        100 * CK + CK / 2,
+        "z_pre",
+        Command::Precharge { bank: bank(0) },
+    );
+    assert!(s.run_until(SimTime(101 * CK)).is_err());
+    explained(&s);
+    let d = s.diagnostics().last().unwrap();
+    assert!(d.evidence_complete, "{d:?}");
+    assert!(d.causes.contains(&receipt("a_column")) && d.causes.contains(&receipt("z_pre")));
+    assert!(d.causes.iter().any(|c| matches!(c,
+        Cause::ProposedFact(r) if r.operation == "a_column")));
+
+    // A WRITE beat for no accepted WRITE is rejected host evidence: typed
+    // limit, never complete, the input item is the cause.
+    let mut s = Simulator::new(config(ViolationPolicy::StrictStop).validate().unwrap());
+    s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
+        at: SimTime(90 * CK),
+        commands: vec![],
+        writes: vec![WriteInput {
+            transfer: "ghost".into(),
+            index: 0,
+            beat: Beat::default(),
+        }],
+    })
+    .unwrap();
+    assert!(s.run_until(SimTime(91 * CK)).is_err());
+    explained(&s);
+    let d = s.diagnostics().last().unwrap();
+    assert_eq!(d.kind, DiagnosticKind::InputError);
+    assert_eq!(d.evidence_limit, Some(EvidenceLimit::InputEvidence));
+    assert!(!d.evidence_complete);
+    assert!(d.rules.iter().any(|r| r.rule == "model.input-evidence"));
+    assert!(
+        d.causes
+            .iter()
+            .any(|c| matches!(c, Cause::InputBeat(r) if r.operation == "ghost"))
+    );
+}

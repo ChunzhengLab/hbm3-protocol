@@ -48,7 +48,18 @@ impl StateContract {
         Ok(())
     }
 }
-pub(crate) fn check_peers(contracts: &[StateContract]) -> Result<()> {
+/// The receipt of a same-time candidate: the resolvable fact behind it.
+pub(crate) fn receipt(id: &str) -> crate::contracts::FactRef {
+    crate::contracts::FactRef {
+        operation: id.into(),
+        fact: crate::contracts::FactKey::InputObserved,
+    }
+}
+/// Conflicts carry both declarations' rules and both candidates' receipts.
+pub(crate) fn check_peers(
+    contracts: &[StateContract],
+) -> std::result::Result<(), crate::response::Failure> {
+    use crate::response::Failure;
     for (i, candidate) in contracts.iter().enumerate() {
         for (j, peer) in contracts.iter().enumerate() {
             if i == j {
@@ -60,17 +71,22 @@ pub(crate) fn check_peers(contracts: &[StateContract]) -> Result<()> {
                         && effect.at <= requirement.at
                         && !requirement.predicate.accepts(&effect.state)
                     {
-                        return Err(format!(
-                            "state prerequisite conflict: {} requires {:?} bank {:?} at_fs={}, producer={} changes it to {:?} at_fs={}; {} / {}",
-                            candidate.id,
-                            requirement.predicate,
-                            requirement.bank,
-                            requirement.at.0,
-                            peer.id,
-                            effect.state,
-                            effect.at.0,
-                            requirement.source.source,
-                            effect.source.source
+                        return Err(Failure::conflict(
+                            format!(
+                                "state prerequisite conflict: {} requires {:?} bank {:?} at_fs={}, producer={} changes it to {:?} at_fs={}; {} / {}",
+                                candidate.id,
+                                requirement.predicate,
+                                requirement.bank,
+                                requirement.at.0,
+                                peer.id,
+                                effect.state,
+                                effect.at.0,
+                                requirement.source.source,
+                                effect.source.source
+                            ),
+                            vec![requirement.source.clone(), effect.source.clone()],
+                            vec![receipt(&candidate.id), receipt(&peer.id)],
+                            vec![],
                         ));
                     }
                 }
@@ -78,9 +94,14 @@ pub(crate) fn check_peers(contracts: &[StateContract]) -> Result<()> {
             for a in &candidate.effects {
                 for b in &peer.effects {
                     if a.bank == b.bank && a.at == b.at && a.state != b.state {
-                        return Err(format!(
-                            "incompatible state effects: {} / {} on {:?}; {} / {}",
-                            candidate.id, peer.id, a.bank, a.source.source, b.source.source
+                        return Err(Failure::conflict(
+                            format!(
+                                "incompatible state effects: {} / {} on {:?}; {} / {}",
+                                candidate.id, peer.id, a.bank, a.source.source, b.source.source
+                            ),
+                            vec![a.source.clone(), b.source.clone()],
+                            vec![receipt(&candidate.id), receipt(&peer.id)],
+                            vec![],
                         ));
                     }
                 }
@@ -134,10 +155,9 @@ mod tests {
             state: BankState::Precharging { until: 20 },
             source: RuleRef::new("close", "state operator test"),
         });
-        assert!(
-            check_peers(&[a, b])
-                .unwrap_err()
-                .contains("state prerequisite conflict")
-        );
+        let conflict = check_peers(&[a, b]).unwrap_err();
+        assert!(conflict.message.contains("state prerequisite conflict"));
+        assert_eq!(conflict.facts, vec![receipt("a"), receipt("b")]);
+        assert_eq!(conflict.rules.len(), 2);
     }
 }

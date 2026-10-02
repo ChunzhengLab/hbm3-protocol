@@ -8,7 +8,8 @@ use crate::{
     memory::{Beat, BurstAddress, SparseMemory},
     response::{
         Cause, DIAGNOSTIC_SCHEMA, DataRegion, DeviceConsequence, Diagnostic, DiagnosticKind,
-        ExecutionResult, Failure, FailureKind, HostAction, ObligationRef, ReportPolicy,
+        EvidenceLimit, ExecutionResult, Failure, FailureKind, HostAction, ObligationRef,
+        ReportPolicy,
     },
     types::{Address, SimTime},
 };
@@ -595,10 +596,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-09\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-10\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-09\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-10\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -794,6 +795,19 @@ impl Simulator {
     }
     fn record_diagnostic(&mut self, mut diagnostic: Diagnostic) -> Result<()> {
         diagnostic.id = self.diagnostics.len() as u64;
+        // A8: an explanation is either complete (causes and sourced rules) or
+        // names its typed limit; never both, never neither.
+        if diagnostic.evidence_complete == diagnostic.evidence_limit.is_some()
+            || diagnostic.evidence_complete
+                && (diagnostic.causes.is_empty()
+                    || diagnostic.rules.is_empty()
+                    || diagnostic.rules.iter().any(|r| r.source.is_empty()))
+        {
+            return Err(format!(
+                "internal: diagnostic evidence invariant ({:?}, limit {:?})",
+                diagnostic.kind, diagnostic.evidence_limit
+            ));
+        }
         let detail = serde_json::to_string(&diagnostic).map_err(|e| e.to_string())?;
         self.observe(
             "Diagnostic",
@@ -857,6 +871,7 @@ impl Simulator {
                 ),
             ],
             evidence_complete: true,
+            evidence_limit: None,
             consequence: DeviceConsequence::MetadataCommitted {
                 obligation: reference,
                 unknown_mask: mask,
@@ -914,6 +929,7 @@ impl Simulator {
             causes,
             rules,
             evidence_complete: true,
+            evidence_limit: None,
             timing: vec![],
             decision: None,
             consequence: DeviceConsequence::DataCommitted { obligation: reference, unknown: DataRegion { address, index, mask } },
@@ -1085,6 +1101,7 @@ impl Simulator {
                 ),
             ],
             evidence_complete: true,
+            evidence_limit: None,
             timing: vec![],
             decision: None,
             consequence: DeviceConsequence::ClockFailed {
@@ -1198,6 +1215,7 @@ impl Simulator {
                     crate::contracts::RuleRef::new("model.write.abort-physical-train", "SPEC section 10: stop at physical WRITE fault; preserve confirmed effects, fail unfinished scoped work; no physical continuation contract")]
             },
             evidence_complete: true,
+            evidence_limit: None,
             consequence: DeviceConsequence::PhysicalWriteFailed { fault: fault.clone(), failed_obligations, dependent_facts, invalidated_data },
             host_action: HostAction::Stop,
             message: if read {
@@ -1466,7 +1484,34 @@ impl Simulator {
                     && v.facts.iter().all(&resolves)
             })
         });
-        evidence_complete |= timing_complete || decision_complete;
+        for rule in &failure.rules {
+            if !rules.contains(rule) {
+                rules.push(rule.clone());
+            }
+        }
+        for reference in &failure.facts {
+            let cause = Cause::Fact(reference.clone());
+            if !causes.contains(&cause) {
+                causes.push(cause);
+            }
+        }
+        causes.extend(failure.proposed.iter().cloned().map(Cause::ProposedFact));
+        let structured_complete = !failure.rules.is_empty()
+            && failure.rules.iter().all(|r| !r.source.is_empty())
+            && !failure.facts.is_empty()
+            && failure.facts.iter().all(&resolves);
+        evidence_complete |= timing_complete || decision_complete || structured_complete;
+        let evidence_limit = (!evidence_complete).then_some(match failure.kind {
+            FailureKind::Internal => EvidenceLimit::Internal,
+            FailureKind::Input | FailureKind::UnboundInput | FailureKind::TerminalWriteInput => {
+                rules.push(crate::contracts::RuleRef::new(
+                    "model.input-evidence",
+                    "SPEC sections 4.2/9/10: rejected input evidence never becomes a ledger fact; the input item is the cause",
+                ));
+                EvidenceLimit::InputEvidence
+            }
+            _ => EvidenceLimit::UnstructuredRule,
+        });
         let diagnostic_at = failure
             .write_fault
             .as_ref()
@@ -1480,6 +1525,7 @@ impl Simulator {
             causes,
             rules,
             evidence_complete,
+            evidence_limit,
             consequence,
             host_action,
             message: failure.message.clone(),
@@ -2796,20 +2842,37 @@ impl Simulator {
                 return Err(Failure::decision(decision));
             }
         }
-        let mut claimed = BTreeSet::new();
-        let slots = batch
-            .commands
-            .iter()
-            .map(|input| {
-                let (column, slots) = self.command_slots(&input.command, self.now)?;
-                for at in &slots {
-                    if self.slots.contains_key(&(column, *at)) || !claimed.insert((column, *at)) {
-                        return Err("shared R/C command slot conflict".into());
-                    }
+        let mut claimed = BTreeMap::new();
+        let mut slots = vec![];
+        for input in &batch.commands {
+            let (column, edges) = self.command_slots(&input.command, self.now)?;
+            for at in &edges {
+                let owner = self
+                    .slots
+                    .get(&(column, *at))
+                    .map(|claim| claim.owner.clone())
+                    .or_else(|| claimed.get(&(column, *at)).cloned());
+                if let Some(owner) = owner {
+                    return Err(Failure::conflict(
+                        format!(
+                            "shared R/C command slot conflict: {} and {} at_fs={}",
+                            input.id, owner, at
+                        ),
+                        vec![crate::contracts::RuleRef::new(
+                            "shared R/C command slot conflict",
+                            "JESD238B.01 Tables 29,30; Figure 18",
+                        )],
+                        vec![
+                            crate::transaction::receipt(&input.id),
+                            crate::transaction::receipt(&owner),
+                        ],
+                        vec![],
+                    ));
                 }
-                Ok((column, slots))
-            })
-            .collect::<Result<Vec<_>>>()?;
+                claimed.insert((column, *at), input.id.clone());
+            }
+            slots.push((column, edges));
+        }
         self.check_input_peers(&batch.commands)?;
         for (input, (column, slots)) in batch.commands.into_iter().zip(slots) {
             let complete = *slots.last().ok_or("internal: command without slots")?;
@@ -3145,16 +3208,37 @@ impl Simulator {
             }
             let requirements = self.command_data_requirements(issued, data[index].as_ref())?;
             let claims = data[index].as_ref().map_or(&[][..], |p| &p.resources);
-            peers
-                .evaluate(
-                    &issued.id,
-                    SimTime(issued.start),
-                    SimTime(self.now),
-                    &requirements,
-                    claims,
-                    data[index].as_ref(),
-                )?
-                .require_allowed()?;
+            let evaluation = peers.evaluate(
+                &issued.id,
+                SimTime(issued.start),
+                SimTime(self.now),
+                &requirements,
+                claims,
+                data[index].as_ref(),
+            )?;
+            if let Err(message) = evaluation.require_allowed() {
+                // The producers are facts peers would create; their receipts
+                // and both rules are the resolvable explanation.
+                let mut rules = vec![];
+                let mut facts = vec![crate::transaction::receipt(&issued.id)];
+                for blocker in &evaluation.blockers {
+                    for rule in [&blocker.rule, &blocker.producer_rule] {
+                        if !rules.contains(rule) {
+                            rules.push(rule.clone());
+                        }
+                    }
+                    let peer = crate::transaction::receipt(&blocker.producer.operation);
+                    if !facts.contains(&peer) {
+                        facts.push(peer);
+                    }
+                }
+                let proposed = evaluation
+                    .blockers
+                    .iter()
+                    .map(|b| b.producer.clone())
+                    .collect();
+                return Err(Failure::conflict(message, rules, facts, proposed));
+            }
             // These are the remaining explicit JEDEC interval bindings. They
             // consume a shared set of references, not a sequentially changed model.
             if let Command::PrechargeAll { pc } = issued.command {
@@ -4056,6 +4140,7 @@ impl Simulator {
                     .collect(),
                     rules: vec![rule],
                     evidence_complete: true,
+                    evidence_limit: None,
                     consequence: DeviceConsequence::ParityReported {
                         obligation: reference,
                         expected,

@@ -595,10 +595,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-07\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-08\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-07\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-08\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -953,6 +953,76 @@ impl Simulator {
     /// Whether accepted physical WRITE obligations remain unresolved on a PC.
     pub(crate) fn physical_write_pending(&self, pc: u8) -> bool {
         self.contracts.physical_write_pending(pc)
+    }
+    /// §6.3.4.1/6.3.4.2, Table 93: after an accepted PDE/SRE the CK may stop
+    /// once tCKPDE/tCKSRE (RU(tCPDED/tCK)+1 cycles) has elapsed. Derived from
+    /// the core's own low-power entry fact; None while CK is required.
+    pub(crate) fn clock_stop_permitted_after(&self) -> Result<Option<SimTime>> {
+        let (start, disable) = if let Some(start) = self.self_refresh_entered {
+            (
+                start,
+                self.config
+                    .raw()
+                    .self_refresh
+                    .as_ref()
+                    .ok_or("missing SRE config")?
+                    .command_disable
+                    .value,
+            )
+        } else if let Some(start) = self.power_down_entered {
+            (
+                start,
+                self.config
+                    .raw()
+                    .power_down
+                    .as_ref()
+                    .ok_or("missing PDE config")?
+                    .command_disable
+                    .value,
+            )
+        } else {
+            return Ok(None);
+        };
+        let ck = self.ck();
+        let cycles = disable
+            .div_ceil(ck)
+            .checked_add(1)
+            .ok_or("tCKPDE/tCKSRE overflow")?;
+        let after = cycles
+            .checked_mul(ck)
+            .and_then(|span| start.checked_add(span))
+            .ok_or("tCKPDE/tCKSRE overflow")?;
+        Ok(Some(SimTime(after)))
+    }
+    /// Record a channel CK fault reported by the pin monitor as a typed
+    /// external obligation failure and stop execution.
+    pub(crate) fn fail_clock(&mut self, fault: crate::clock_monitor::ClockFault) -> Result<()> {
+        self.stopped = true;
+        let at = fault.detected_at;
+        self.record_diagnostic(Diagnostic {
+            schema: DIAGNOSTIC_SCHEMA.into(),
+            id: 0,
+            at,
+            kind: DiagnosticKind::ExternalObligationFailed,
+            causes: vec![Cause::Clock(fault.clone())],
+            rules: vec![
+                crate::contracts::RuleRef::new("CK", &fault.source),
+                crate::contracts::RuleRef::new(
+                    "model.clock.stop",
+                    "SPEC section 10: fixed nominal CK contract; stop at a CK fault, retain accepted effects; no clock continuation contract",
+                ),
+            ],
+            evidence_complete: true,
+            timing: vec![],
+            decision: None,
+            consequence: DeviceConsequence::ClockFailed {
+                fault: fault.clone(),
+            },
+            host_action: HostAction::Stop,
+            message: fault.message(),
+        })?;
+        self.observations.last_mut().unwrap().at = at;
+        Ok(())
     }
     /// Whether a READ on a PC still owes WDQS edges or drives device outputs.
     pub(crate) fn physical_read_pending(&self, pc: u8, at: SimTime) -> bool {

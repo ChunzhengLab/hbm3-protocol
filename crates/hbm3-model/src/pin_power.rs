@@ -29,7 +29,14 @@ pub(crate) enum Transition {
     Resume(SimTime),
 }
 impl Episode {
-    pub fn new(command: &Command, start: SimTime, config: &Config) -> Result<Self> {
+    /// `buffers_off` is the core's clock-stop permission (tCKPDE/tCKSRE); the
+    /// buffer realization follows it instead of recomputing the protocol time.
+    pub fn new(
+        command: &Command,
+        start: SimTime,
+        config: &Config,
+        buffers_off: SimTime,
+    ) -> Result<Self> {
         let (kind, disable) = match command {
             Command::PowerDownEnter => (
                 Kind::PowerDown,
@@ -51,18 +58,14 @@ impl Episode {
             ),
             _ => return Err("not a low-power entry".into()),
         };
-        let cycles = disable
-            .div_ceil(config.ck_period_fs)
-            .checked_add(1)
-            .ok_or("tCKPDE/tCKSRE overflow")?;
-        let clock_stable = cycles
-            .checked_mul(config.ck_period_fs)
-            .ok_or("tCKPDE/tCKSRE overflow")?;
+        if buffers_off < start {
+            return Err("internal: clock-stop permission precedes low-power entry".into());
+        }
         Ok(Self {
             kind,
             start,
             parity_off: start.checked_add(SimDuration(disable))?,
-            buffers_off: start.checked_add(SimDuration(clock_stable))?,
+            buffers_off,
             exit: None,
             parity_suspended: false,
             outputs_disabled: false,

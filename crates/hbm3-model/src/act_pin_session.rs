@@ -68,10 +68,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE08\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE09\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE08\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE09\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -1684,10 +1684,14 @@ impl ActPinSession {
                             | crate::device::Command::SelfRefreshEnter
                                 if self.power.is_none() =>
                             {
+                                let permitted = self.core.clock_stop_permitted_after()?.ok_or(
+                                    "internal: low-power entry without core clock permission",
+                                )?;
                                 let power = crate::pin_power::Episode::new(
                                     &record.command,
                                     record.start,
                                     self.core.config().raw(),
+                                    permitted,
                                 )?;
                                 self.clock.low_power(power.buffers_off);
                                 self.power = Some(power);
@@ -2068,6 +2072,11 @@ impl ActPinSession {
                 data_evidence: None,
                 index: None,
             });
+            // A CK fault is a typed channel obligation failure in the common
+            // response, not only a pin-local violation string.
+            if let Some(fault) = self.clock.take_fault() {
+                self.core.fail_clock(fault)?;
+            }
         }
         result
     }

@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.31";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.32";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -47,6 +47,7 @@ pub enum Cause {
     WriteFault(crate::data_trust::WriteFault),
     Sampling(crate::sampling::SampleReport),
     PhysicalWrite(crate::write_strobe::PhysicalWriteFault),
+    Clock(crate::clock_monitor::ClockFault),
     PendingInput(crate::contracts::PendingInput),
     TimingReference(crate::timing::TimingEvent),
     RefreshAccounting(crate::refresh::AccountingViolation),
@@ -84,6 +85,11 @@ pub enum DeviceConsequence {
         failed_obligations: Vec<ObligationRef>,
         dependent_facts: Vec<FactRef>,
         invalidated_data: Vec<DataRegion>,
+    },
+    /// The channel CK contract failed; execution stops. Accepted effects are
+    /// retained; incomplete pin-level commands never reached the core.
+    ClockFailed {
+        fault: crate::clock_monitor::ClockFault,
     },
     MetadataCommitted {
         obligation: ObligationRef,

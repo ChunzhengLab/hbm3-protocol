@@ -173,10 +173,30 @@ fn missing_second_edge_times_out_without_later_input_and_leaves_bank_idle() {
     assert!(pins.stopped());
     assert_eq!(pins.bank(bank(9)), BankState::Idle);
     let trace = pins.drain_observations();
-    assert_eq!(trace.len(), 1);
+    // The pin violation is accompanied by the common typed CK failure; no
+    // half-received ACT ever reached the core as a command.
+    assert_eq!(trace.len(), 2);
     assert!(trace.iter().all(|event| event.command.is_none()));
-    assert_eq!(trace[0].kind, "PinViolation");
-    assert_eq!(trace[0].at, SimTime(3 * CK / 2));
+    assert!(trace.iter().all(|event| event.at == SimTime(3 * CK / 2)));
+    assert!(trace.iter().any(|event| event.kind == "PinViolation"));
+    let core = pins.inspect_core();
+    let diagnostic = core.diagnostics.last().unwrap();
+    assert_eq!(
+        diagnostic.host_action,
+        hbm3_model::response::HostAction::Stop
+    );
+    match &diagnostic.consequence {
+        hbm3_model::response::DeviceConsequence::ClockFailed { fault } => {
+            assert_eq!(
+                fault.kind,
+                hbm3_model::clock_monitor::ClockFaultKind::MissingEdge
+            );
+            assert_eq!(fault.expected_at, Some(SimTime(3 * CK / 2)));
+            assert_eq!(fault.expected_edge, Some(hbm3_model::pins::Edge::Falling));
+        }
+        other => panic!("unexpected consequence {other:?}"),
+    }
+    assert!(diagnostic.rules.iter().any(|r| r.rule == "CK"));
 }
 
 fn half(s: &mut ActPinSession, at: u64, pre: bool) -> Result<(), String> {

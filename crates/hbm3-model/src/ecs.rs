@@ -12,7 +12,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EcsConfig {
     pub initial_modes: Parameter,
@@ -21,6 +21,32 @@ pub struct EcsConfig {
     pub completion_max: Parameter,
     pub period: Parameter,
     pub threshold: Parameter,
+}
+impl EcsConfig {
+    pub(crate) fn parameter_bindings(&self) -> Vec<crate::contracts::ParameterBinding> {
+        use crate::contracts::{ParameterBinding, ParameterOrigin};
+        [
+            ("completion_max", &self.completion_max),
+            ("period", &self.period),
+            ("threshold", &self.threshold),
+        ]
+        .into_iter()
+        .chain(
+            self.refresh_interval
+                .as_ref()
+                .map(|p| ("refresh_interval", p)),
+        )
+        .map(|(name, p)| ParameterBinding {
+            name: name.into(),
+            value: p.value,
+            unit: p.unit,
+            origin: ParameterOrigin::Profile {
+                field: format!("ecs.{name}"),
+                evidence: Some(p.evidence.clone()),
+            },
+        })
+        .collect()
+    }
 }
 /// A completed vendor internal cycle, not a controller command. `trigger`
 /// names an accepted REFab or SRE. `started` is the vendor-observed start.
@@ -84,6 +110,7 @@ pub struct EcsState {
     pub logs_known: bool,
     pub(crate) scan: Option<Scan>,
     pub(crate) last_scan: Vec<ScanAssessment>,
+    pub(crate) last_cancelled_scan: Option<ScanView>,
     completed: BTreeSet<String>,
 }
 impl EcsState {
@@ -245,6 +272,8 @@ pub struct ScanAssessment {
     pub refab_required: Option<u64>,
     pub refab_supply_met: Option<bool>,
     pub vendor_codeword_coverage_checked: bool,
+    pub supply_status: Option<crate::contracts::Status>,
+    pub evidence: crate::contracts::RuleRef,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanView {
@@ -253,12 +282,18 @@ pub struct ScanView {
     pub accesses_required: u64,
     pub accesses_seen: [u64; 8],
     pub refab_count: [u64; 2],
+    pub refab_dependencies: [Vec<String>; 2],
     pub modes: u8,
     pub suspended_since: Option<SimTime>,
+    pub suspension_dependency: Option<String>,
+    pub status: crate::contracts::Status,
+    pub owner: crate::contracts::Responsibility,
+    pub evidence: crate::contracts::RuleRef,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Scan {
     pub view: ScanView,
+    pub bound_config: EcsConfig,
     physical_rows: u64,
     supported_sids: u8,
     self_refresh_time: u64,
@@ -282,14 +317,36 @@ impl Scan {
                 accesses_required: count,
                 accesses_seen: [0; 8],
                 refab_count: [0; 2],
+                refab_dependencies: Default::default(),
                 modes: modes & 0x30,
                 suspended_since: None,
+                suspension_dependency: None,
+                status: crate::contracts::Status::Planned,
+                owner: crate::contracts::Responsibility::Controller,
+                evidence:crate::contracts::RuleRef::new("ECS average REFab supply", "JESD238B.01 section 6.9.4; Table 55 notes 1/2; Table 56; SPEC fixed tECS checkpoint contract; SRF excluded from external REFab opportunity time").with_parameters(config.parameter_bindings()),
             },
+            bound_config: config.clone(),
             physical_rows: rows,
             supported_sids,
             self_refresh_time: 0,
             seen: std::array::from_fn(|_| vec![]),
         })
+    }
+    pub fn observe_background(&mut self, fact: &crate::contracts::BackgroundFact) -> Result<()> {
+        if fact.suspends_external_refresh {
+            self.suspend(fact.started);
+            self.view.suspension_dependency = Some(fact.operation.clone());
+        } else if fact.ecs.is_some()
+            && !fact.refresh_targets.is_empty()
+            && self.view.modes & 0x10 != 0
+            && let crate::contracts::Scope::Dword(pc) = fact.scope
+        {
+            self.view.refab_count[usize::from(pc)] = self.view.refab_count[usize::from(pc)]
+                .checked_add(1)
+                .ok_or("ECS REFab count overflow")?;
+            self.view.refab_dependencies[usize::from(pc)].push(fact.operation.clone());
+        }
+        Ok(())
     }
     pub fn record(&mut self, address: BurstAddress) {
         let scope = EcsState::index(address);
@@ -310,11 +367,13 @@ impl Scan {
         self.view.suspended_since.get_or_insert(at);
     }
     pub fn resume(&mut self, at: SimTime) {
+        self.view.suspension_dependency = None;
         if let Some(start) = self.view.suspended_since.take() {
             self.self_refresh_time += at.0 - start.0;
         }
     }
-    pub fn assessments(&self, at: SimTime, config: &EcsConfig) -> Vec<ScanAssessment> {
+    pub fn assessments(&self, at: SimTime) -> Vec<ScanAssessment> {
+        let config = &self.bound_config;
         let suspended =
             self.self_refresh_time + self.view.suspended_since.map_or(0, |start| at.0 - start.0);
         let active = at.0 - self.view.start.0 - suspended;
@@ -344,6 +403,19 @@ impl Scan {
                     refab_required: needed,
                     refab_supply_met: needed.map(|needed| self.view.refab_count[i % 2] >= needed),
                     vendor_codeword_coverage_checked: false,
+                    supply_status: needed.map(|needed| {
+                        if at < self.view.deadline {
+                            crate::contracts::Status::Planned
+                        } else if self.view.refab_count[i % 2] >= needed {
+                            crate::contracts::Status::Confirmed
+                        } else {
+                            crate::contracts::Status::Failed {
+                                reason: "average REFab supply insufficient at bound tECS deadline"
+                                    .into(),
+                            }
+                        }
+                    }),
+                    evidence: self.view.evidence.clone(),
                 }
             })
             .collect()
@@ -357,6 +429,7 @@ pub struct EcsView {
     pub logs_known: bool,
     pub scan: Option<ScanView>,
     pub last_scan: Vec<ScanAssessment>,
+    pub last_cancelled_scan: Option<ScanView>,
 }
 impl EcsState {
     pub fn view(&self) -> EcsView {
@@ -367,6 +440,7 @@ impl EcsState {
             logs_known: self.logs_known,
             scan: self.scan.as_ref().map(|s| s.view.clone()),
             last_scan: self.last_scan.clone(),
+            last_cancelled_scan: self.last_cancelled_scan.clone(),
         }
     }
 }

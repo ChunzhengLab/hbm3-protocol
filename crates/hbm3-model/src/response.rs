@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.28";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.29";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -52,6 +52,7 @@ pub enum Cause {
     RefreshAccounting(crate::refresh::AccountingViolation),
     RefreshManagement(crate::rfm::RaaViolation),
     RefreshManagementLevelChange(crate::rfm::RaaLevelChangeViolation),
+    EcsInput(crate::ecs::Cycle),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataRegion {

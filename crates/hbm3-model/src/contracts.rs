@@ -14,6 +14,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "background_facts.rs"]
+mod background;
+pub use background::{BackgroundFact, BackgroundKind, EcsBinding, EcsEffectFact};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum FactKey {
     DataStart,
@@ -420,6 +424,9 @@ pub(crate) struct Ledger {
     physical_edges: BTreeMap<(u8, SimTime), PhysicalEdgeObligation>,
     physical_samples: BTreeMap<(String, u8), PhysicalWriteSample>,
     physical_timing: BTreeMap<String, crate::write_strobe::WriteStrobeConfig>,
+    background: BTreeMap<String, BackgroundFact>,
+    self_refresh_fact: Option<String>,
+    ecs_effects: BTreeMap<String, EcsEffectFact>,
 }
 impl Ledger {
     /// Retire only proven completion, not elapsed deadlines. One completed
@@ -1724,6 +1731,16 @@ impl Ledger {
     }
     pub fn cancel_pending(&mut self, at: SimTime, reason: &str) -> Vec<String> {
         let mut cancelled = vec![];
+        self.self_refresh_fact = None;
+        for fact in self.background.values_mut() {
+            if fact.status == Status::Planned {
+                fact.status = Status::Cancelled {
+                    at,
+                    reason: reason.into(),
+                };
+                cancelled.push(fact.operation.clone());
+            }
+        }
         for edge in self.physical_edges.values_mut() {
             if edge.status == Status::Planned {
                 edge.status = Status::Cancelled {

@@ -253,3 +253,69 @@ fn physical_wsp_mbist_recovery_and_failed_reset_trace_replay_exactly() {
         }
     }
 }
+
+#[test]
+fn ecs_shared_facts_and_supply_failure_replay_exactly() {
+    for (name, profile, horizon, expected_effects) in [
+        ("ecs-rw-log", "synthetic-ecs", "1500000000", 3),
+        ("ecs-supply-gap", "synthetic-ecs-coverage", "1000000000", 0),
+    ] {
+        let f = Fixture::new(name, false);
+        fs::copy(model().join(format!("scenarios/{name}.jsonl")), &f.input).unwrap();
+        fs::copy(model().join(format!("profiles/{profile}.json")), &f.profile).unwrap();
+        let original = Command::new(env!("CARGO_BIN_EXE_hbm3"))
+            .arg("run")
+            .arg(&f.input)
+            .arg("--profile")
+            .arg(&f.profile)
+            .arg("--until-fs")
+            .arg(horizon)
+            .output()
+            .unwrap();
+        assert!(
+            original.status.success(),
+            "{}",
+            String::from_utf8_lossy(&original.stderr)
+        );
+        fs::write(&f.trace, &original.stdout).unwrap();
+        let records: Vec<Value> = String::from_utf8(original.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["kind"] == "EcsEffectConfirmed")
+                .count(),
+            expected_effects
+        );
+        assert!(records.iter().any(|r| r["kind"] == "BackgroundStarted"));
+        if name == "ecs-supply-gap" {
+            assert!(
+                records
+                    .iter()
+                    .filter(|r| r["kind"] == "Diagnostic")
+                    .any(|r| {
+                        let diagnostic: Value =
+                            serde_json::from_str(r["detail"].as_str().unwrap()).unwrap();
+                        diagnostic["kind"] == "EcsSupply" && diagnostic["host_action"] == "Continue"
+                    })
+            );
+        } else {
+            let reads: Vec<_> = records
+                .iter()
+                .filter(|r| r["kind"] == "ReadBeatProduced")
+                .collect();
+            assert_eq!(reads.len(), 8);
+            assert!(
+                reads
+                    .iter()
+                    .enumerate()
+                    .all(|(i, r)| r["beat"]["value"] == 200 + i
+                        && r["beat"]["known_mask"] == u32::MAX)
+            );
+        }
+        verified(f.replay(Some(&f.trace)), true);
+    }
+}

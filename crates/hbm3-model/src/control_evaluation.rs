@@ -3,6 +3,122 @@
 use super::*;
 
 impl Simulator {
+    fn background_fact(
+        &self,
+        issued: &Issued,
+        kind: crate::contracts::BackgroundKind,
+        scope: Scope,
+        until: Option<u64>,
+        targets: Vec<BankKey>,
+    ) -> Result<crate::contracts::BackgroundFact> {
+        use crate::contracts::{
+            BackgroundFact, BackgroundKind, EcsBinding, ParameterBinding, ParameterOrigin,
+        };
+        let suspends = kind == BackgroundKind::SelfRefresh;
+        let (rule, source, durations) = if suspends {
+            let c = self
+                .config
+                .raw()
+                .self_refresh
+                .as_ref()
+                .ok_or("self refresh not enabled")?;
+            (
+                "self refresh execution",
+                "JESD238B.01 sections 6.3.2.5/6.3.4.2; Table 93",
+                vec![
+                    ("self_refresh.minimum_stay", &c.minimum_stay),
+                    ("self_refresh.command_disable", &c.command_disable),
+                ],
+            )
+        } else {
+            let c = self
+                .config
+                .raw()
+                .refresh
+                .as_ref()
+                .ok_or("refresh not enabled")?;
+            (
+                "refresh execution",
+                "JESD238B.01 sections 6.3.2.5/6.3.2.6; Table 35",
+                vec![if kind == BackgroundKind::RefreshAll {
+                    ("refresh.rfc_ab", &c.rfc_ab)
+                } else {
+                    ("refresh.rfc_pb", &c.rfc_pb)
+                }],
+            )
+        };
+        let parameters = durations
+            .iter()
+            .map(|(field, p)| ParameterBinding {
+                name: (*field).into(),
+                value: p.value,
+                unit: p.unit,
+                origin: ParameterOrigin::Profile {
+                    field: (*field).into(),
+                    evidence: Some(p.evidence.clone()),
+                },
+            })
+            .collect::<Vec<_>>();
+        let minimum_until = if suspends {
+            Some(SimTime(Self::add(
+                issued.start,
+                durations.iter().map(|(_, p)| p.value).max().unwrap(),
+            )?))
+        } else {
+            None
+        };
+        let enabled = issued.mr9.is_some_and(|mode| {
+            !crate::ecc_test::enabled(Some(mode))
+                && mode
+                    & if suspends {
+                        0x20
+                    } else if kind == BackgroundKind::RefreshAll {
+                        0x10
+                    } else {
+                        0
+                    }
+                    != 0
+        });
+        let ecs = self
+            .config
+            .raw()
+            .ecs
+            .as_ref()
+            .filter(|_| enabled)
+            .map(|config| {
+                let mut parameters = config.parameter_bindings();
+                parameters.extend(
+                    self.registers
+                        .column_parameters(&self.config)
+                        .into_iter()
+                        .filter(|p| matches!(p.name.as_str(), "ECSREF" | "ECSSRF" | "ECSCEM")),
+                );
+                EcsBinding {
+                    mr9: issued.mr9.unwrap(),
+                    config: config.clone(),
+                    evidence: RuleRef::new(
+                        "Auto ECS execution opportunity",
+                        "JESD238B.01 section 6.9.4; Tables 55/56; Figure 74",
+                    )
+                    .with_parameters(parameters),
+                }
+            });
+        Ok(BackgroundFact {
+            operation: issued.id.clone(),
+            kind,
+            scope,
+            started: SimTime(issued.start),
+            until: until.map(SimTime),
+            minimum_until,
+            status: Status::Planned,
+            evidence: RuleRef::new(rule, source).with_parameters(parameters),
+            refresh_targets: targets,
+            suspends_external_refresh: suspends,
+            ecs,
+            ended_by: None,
+        })
+    }
+
     pub(in crate::device) fn assess_lifecycle(&self, issued: &Issued, out: &mut CommandDecision) {
         use crate::lifecycle::CommandReadiness as R;
         if !out
@@ -337,6 +453,35 @@ impl Simulator {
                     b.evidence = Evidence::RefreshRound(v);
                 }
                 let targets = self.affected_banks(&issued.command)?;
+                if !management {
+                    let (kind, scope) = match issued.command {
+                        Command::RefreshAll { pc } => (
+                            crate::contracts::BackgroundKind::RefreshAll,
+                            Scope::Dword(pc),
+                        ),
+                        Command::RefreshBank { bank } => (
+                            crate::contracts::BackgroundKind::RefreshBank,
+                            Scope::Bank(bank),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let fact = self.background_fact(
+                        issued,
+                        kind,
+                        scope,
+                        Some(Self::add(issued.start, recovery)?),
+                        targets.clone(),
+                    )?;
+                    proposed.events.push((
+                        fact.until.unwrap().0,
+                        0,
+                        Event::BackgroundDone {
+                            operation: fact.operation.clone(),
+                        },
+                    ));
+                    proposed.background = Some(fact);
+                }
+
                 if let Some(parameters) = self.rfm_parameters() {
                     out.coverage
                         .evaluated_domains
@@ -364,7 +509,7 @@ impl Simulator {
                 }
                 if !management && let Some(ledger) = &self.refresh_accounting {
                     let (accounting, violations) =
-                        ledger.prepare_service(issued.start, &targets)?;
+                        ledger.prepare_service_fact(proposed.background.as_ref().unwrap())?;
                     proposed.refresh_accounting = Some(accounting);
                     for v in violations {
                         gate(
@@ -398,7 +543,15 @@ impl Simulator {
                 out.coverage
                     .evaluated_domains
                     .extend([Domain::RefreshRounds, Domain::RefreshAccounting]);
-                if self.self_refresh_entered.is_some() {
+                let fact = self.background_fact(
+                    issued,
+                    crate::contracts::BackgroundKind::SelfRefresh,
+                    Scope::Channel,
+                    None,
+                    vec![],
+                )?;
+                proposed.background = Some(fact.clone());
+                if self.contracts.active_self_refresh().is_some() {
                     gate(
                         out,
                         S::NeedsAction,
@@ -411,7 +564,7 @@ impl Simulator {
                 } else if let Some(mut ledger) = self.refresh_accounting.clone() {
                     let violations = ledger.assess_deadlines(issued.start)?;
                     if violations.is_empty() {
-                        ledger.pause(issued.start)?;
+                        ledger.pause_for(&fact)?;
                         proposed.refresh_accounting = Some(ledger);
                     } else {
                         for v in violations {
@@ -442,17 +595,12 @@ impl Simulator {
                 out.coverage
                     .evaluated_domains
                     .push(Domain::RefreshAccounting);
-                if let Some(entry) = self.self_refresh_entered {
-                    let config = self
-                        .config
-                        .raw()
-                        .self_refresh
-                        .as_ref()
-                        .ok_or("self refresh not enabled")?;
-                    let until = Self::add(
-                        entry,
-                        config.minimum_stay.value.max(config.command_disable.value),
-                    )?;
+                if let Some(fact) = self.contracts.active_self_refresh() {
+                    let entry = fact.started.0;
+                    let until = fact
+                        .minimum_until
+                        .ok_or("missing self refresh stay fact")?
+                        .0;
                     if issued.start < until {
                         gate(
                             out,
@@ -461,21 +609,19 @@ impl Simulator {
                             "JESD238B.01 section 6.3.4.2; Figure 56; Table 93",
                             Some(until),
                             "tCKSR/tCPDED minimum self refresh stay not met",
-                            self.history
-                                .iter()
-                                .filter(|p| {
-                                    p.start == entry
-                                        && matches!(p.command, Command::SelfRefreshEnter)
-                                })
-                                .map(|p| Cause::Command {
-                                    operation: p.id.clone(),
-                                    start: SimTime(entry),
-                                })
-                                .collect(),
+                            vec![Cause::Command {
+                                operation: fact.operation.clone(),
+                                start: fact.started,
+                            }],
                         );
                     }
+                    proposed.background_exit = Some((
+                        fact.operation.clone(),
+                        issued.id.clone(),
+                        SimTime(issued.start),
+                    ));
                     if let Some(mut ledger) = self.refresh_accounting.clone() {
-                        ledger.resume(issued.start)?;
+                        ledger.resume_from(fact, SimTime(issued.start))?;
                         if let Some(next) = ledger.next_deadline() {
                             proposed.events.push((next, 4, Event::RefreshAudit));
                         }

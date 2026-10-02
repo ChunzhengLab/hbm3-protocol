@@ -104,10 +104,12 @@ struct Ledger {
     serviced: u64,
     last: u64,
     recent: std::collections::VecDeque<u64>,
+    service_dependency: Option<crate::contracts::BackgroundFact>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RefreshAccounting {
     paused: Option<u64>,
+    pause_dependency: Option<crate::contracts::BackgroundFact>,
     epoch: u64,
     interval: u64,
     banks: BTreeMap<BankKey, Ledger>,
@@ -141,6 +143,8 @@ pub struct RefreshObligation {
     pub serviced: u64,
     pub deadline: Option<crate::types::SimTime>,
     pub paused_at: Option<crate::types::SimTime>,
+    pub pause_dependency: Option<crate::contracts::BackgroundFact>,
+    pub service_dependency: Option<crate::contracts::BackgroundFact>,
     pub owner: crate::contracts::Responsibility,
     pub status: crate::contracts::Status,
     pub evidence: crate::contracts::RuleRef,
@@ -173,6 +177,7 @@ impl RefreshAccounting {
                         serviced: 0,
                         last: epoch,
                         recent: Default::default(),
+                        service_dependency: None,
                     },
                 )
                 .is_some()
@@ -182,6 +187,7 @@ impl RefreshAccounting {
         }
         Ok(Self {
             paused: None,
+            pause_dependency: None,
             epoch,
             interval,
             banks,
@@ -256,6 +262,8 @@ impl RefreshAccounting {
                         .ok()
                         .map(crate::types::SimTime),
                     paused_at: self.paused.map(crate::types::SimTime),
+                    pause_dependency: self.pause_dependency.clone(),
+                    service_dependency: ledger.service_dependency.clone(),
                     owner: crate::contracts::Responsibility::Controller,
                     status: failures
                         .first()
@@ -389,6 +397,48 @@ impl RefreshAccounting {
         self.paused = Some(at);
         Ok(())
     }
+    pub(crate) fn prepare_service_fact(
+        &self,
+        fact: &crate::contracts::BackgroundFact,
+    ) -> Result<(Self, Vec<AccountingViolation>)> {
+        if fact.status != crate::contracts::Status::Planned || fact.refresh_targets.is_empty() {
+            return Err("refresh service requires an accepted scoped supply fact".into());
+        }
+        let (mut next, violations) = self.prepare_service(fact.started.0, &fact.refresh_targets)?;
+        if violations.is_empty() {
+            for target in &fact.refresh_targets {
+                next.banks
+                    .get_mut(target)
+                    .ok_or("unknown refresh target")?
+                    .service_dependency = Some(fact.clone());
+            }
+        }
+        Ok((next, violations))
+    }
+    pub(crate) fn pause_for(&mut self, fact: &crate::contracts::BackgroundFact) -> Result<()> {
+        if !fact.suspends_external_refresh
+            || fact.scope != crate::contracts::Scope::Channel
+            || fact.status != crate::contracts::Status::Planned
+        {
+            return Err("refresh suspension requires active channel execution fact".into());
+        }
+        self.pause(fact.started.0)?;
+        self.pause_dependency = Some(fact.clone());
+        Ok(())
+    }
+    pub(crate) fn resume_from(
+        &mut self,
+        fact: &crate::contracts::BackgroundFact,
+        at: crate::types::SimTime,
+    ) -> Result<()> {
+        if self.pause_dependency.as_ref().is_none_or(|dependency| {
+            dependency.operation != fact.operation || dependency.started != fact.started
+        }) || fact.status != crate::contracts::Status::Planned
+        {
+            return Err("refresh resume requires matching active suspension fact".into());
+        }
+        self.resume(at.0)
+    }
     pub fn pause(&mut self, at: u64) -> Result<()> {
         if self.paused.is_some() {
             return Err("already in self refresh".into());
@@ -417,6 +467,7 @@ impl RefreshAccounting {
             }
         }
         next.paused = None;
+        next.pause_dependency = None;
         *self = next;
         Ok(())
     }

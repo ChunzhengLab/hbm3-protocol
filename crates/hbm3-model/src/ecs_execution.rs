@@ -33,58 +33,34 @@ impl Simulator {
         if cycles.is_empty() {
             return Ok(());
         }
-        let config = self
-            .config
-            .raw()
-            .ecs
-            .clone()
-            .ok_or("ECS outcomes require ECS support")?;
+        if self.config.raw().ecs.is_none() {
+            return Err("ECS outcomes require ECS support".into());
+        }
         if crate::ecc_test::enabled(self.registers.read(9)?) {
             return Err("ECS cannot run during ECC engine test".into());
         }
         let mut state = self.ecs.clone();
         let mut memory = self.memory.clone();
         let catalog = Catalog::embedded()?;
-        let mr9 = self.registers.read(9)?.ok_or("initialize MR9 before ECS")?;
+        let mut effects = vec![];
         for cycle in cycles {
             cycle.validate()?;
             cycle
                 .address
                 .validate(&catalog, &self.config.raw().density_code)?;
             state.assess(cycle)?;
-            let trigger = self
-                .history
-                .iter()
-                .find(|i| i.id == cycle.trigger)
-                .ok_or("ECS trigger must be an accepted REFab or SRE")?;
-            if cycle.started.0 < trigger.start
-                || at < cycle.started
-                || at.0 - cycle.started.0 > config.completion_max.value
-            {
-                return Err("ECS completion outside observed start/tECSC maximum".into());
-            }
-            match trigger.command {
-                Command::RefreshAll { pc } => {
-                    let end = Self::add(
-                        trigger.start,
-                        self.config.raw().refresh.as_ref().unwrap().rfc_ab.value,
-                    )?;
-                    if pc != cycle.address.pc
-                        || trigger.mr9.is_none_or(|m| m & 0x10 == 0)
-                        || at.0 > end
-                    {
-                        return Err("ECS REFab requires enabled ECSREF, same PC and completion during REFab".into());
-                    }
-                }
-                Command::SelfRefreshEnter => {
-                    if self.self_refresh_entered != Some(trigger.start)
-                        || trigger.mr9.is_none_or(|m| m & 0x20 == 0)
-                    {
-                        return Err("ECS self-refresh result requires active matching SRE with ECSSRF enabled".into());
-                    }
-                }
-                _ => return Err("REFpb/RFM/ordinary commands do not trigger Auto ECS".into()),
-            };
+            let trigger = self.contracts.background(&cycle.trigger)?;
+            let binding = trigger.ecs_binding(cycle.address, cycle.started, at)?;
+            let mr9 = binding.mr9;
+            effects.push(crate::contracts::EcsEffectFact {
+                operation: cycle.id.clone(),
+                trigger: trigger.operation.clone(),
+                at,
+                address: cycle.address,
+                status: crate::contracts::Status::Confirmed,
+                binding: binding.clone(),
+                vendor_source: cycle.source.clone(),
+            });
             if !memory.contains(cycle.address)
                 || memory.read_evidence(cycle.address).iter().any(|e| {
                     e.unknown.iter().any(|u| {
@@ -100,7 +76,7 @@ impl Simulator {
             {
                 return Err("ECS cannot guarantee valid parity before the array access has been written; section 6.9.4".into());
             }
-            state.record(cycle, &config)?;
+            state.record(cycle, &binding.config)?;
             if matches!(cycle.severity, Severity::Ces)
                 || cycle.severity == Severity::Cem && mr9 & 0x40 != 0
             {
@@ -140,6 +116,16 @@ impl Simulator {
                 }
             }
         }
+        for effect in effects {
+            self.contracts.confirm_ecs_effect(effect.clone())?;
+            self.observe(
+                "EcsEffectConfirmed",
+                &effect.operation,
+                serde_json::to_string(&effect).map_err(|e| Failure::internal(e.to_string()))?,
+                None,
+                None,
+            );
+        }
         self.ecs = state;
         self.memory = memory;
         self.queue
@@ -162,6 +148,25 @@ impl Simulator {
 }
 
 impl Simulator {
+    pub(super) fn cancel_ecs_scan(&mut self, reason: &str) -> Result<()> {
+        if let Some(mut scan) = self.ecs.scan.take() {
+            scan.view.status = crate::contracts::Status::Cancelled {
+                at: SimTime(self.now),
+                reason: reason.into(),
+            };
+            self.ecs.last_cancelled_scan = Some(scan.view.clone());
+            self.observe(
+                "EcsScanCancelled",
+                "ECS",
+                serde_json::to_string(&scan.view).map_err(|e| e.to_string())?,
+                None,
+                None,
+            );
+        }
+        self.queue
+            .retain(|_, event| !matches!(event, Event::EcsScanDue));
+        Ok(())
+    }
     /// Scan checkpoints use complete timestamp boundaries. This fixed-window
     /// realization checks average supply; it never caps each REFab gap.
     pub(super) fn synchronize_ecs_scan(&mut self) -> Result<()> {
@@ -181,26 +186,26 @@ impl Simulator {
         {
             return Ok(());
         }
-        if let Some(scan) = self.ecs.scan.take() {
-            self.observe(
-                "EcsScanCancelled",
-                "ECS",
-                serde_json::to_string(&scan.view).map_err(|e| e.to_string())?,
-                None,
-                None,
-            );
-        }
-        self.queue
-            .retain(|_, event| !matches!(event, Event::EcsScanDue));
+        self.cancel_ecs_scan("ECS modes or execution eligibility changed")?;
         if enabled {
             let catalog = Catalog::embedded()?;
-            let scan = crate::ecs::Scan::new(
+            let mut scan = crate::ecs::Scan::new(
                 SimTime(self.now),
                 &config,
                 catalog.profile(&self.config.raw().density_code)?,
                 self.test_port.supported_sids,
                 modes,
             )?;
+            scan.view.evidence.parameters.extend(
+                self.registers
+                    .column_parameters(&self.config)
+                    .into_iter()
+                    .filter(|p| matches!(p.name.as_str(), "ECSREF" | "ECSSRF" | "ECSCEM")),
+            );
+            if let Some(fact) = self.contracts.active_self_refresh() {
+                scan.suspend(SimTime(self.now));
+                scan.view.suspension_dependency = Some(fact.operation.clone());
+            }
             let deadline = scan.view.deadline;
             self.observe(
                 "EcsScanStarted",
@@ -211,28 +216,17 @@ impl Simulator {
             );
             self.ecs.scan = Some(scan);
             self.schedule(deadline.0, 4, Event::EcsScanDue)?;
-            if self.self_refresh_entered.is_some() {
-                self.ecs.scan.as_mut().unwrap().suspend(SimTime(self.now));
-            }
         }
         Ok(())
     }
     pub(super) fn audit_ecs_scan(&mut self) -> Result<()> {
-        use crate::contracts::{ParameterBinding, ParameterOrigin, RuleRef};
         let Some(scan) = self.ecs.scan.take() else {
             return Ok(());
         };
         if scan.view.deadline != SimTime(self.now) {
             return Err("internal ECS scan deadline mismatch".into());
         }
-        let config = self
-            .config
-            .raw()
-            .ecs
-            .as_ref()
-            .ok_or("ECS scan config missing")?
-            .clone();
-        let assessments = scan.assessments(SimTime(self.now), &config);
+        let assessments = scan.assessments(SimTime(self.now));
         self.ecs.last_scan = assessments.clone();
         self.synchronize_ecs_scan()?;
         for assessment in assessments {
@@ -245,31 +239,7 @@ impl Simulator {
             );
             // Supply is a PC-level host contract. Do not duplicate it for SID.
             if assessment.refab_supply_met == Some(false) && assessment.sid == 0 {
-                let mut parameters: Vec<ParameterBinding> =
-                    std::iter::once(("period", &config.period))
-                        .chain(
-                            config
-                                .refresh_interval
-                                .as_ref()
-                                .map(|p| ("refresh_interval", p)),
-                        )
-                        .map(|(name, p)| ParameterBinding {
-                            name: name.into(),
-                            value: p.value,
-                            unit: p.unit,
-                            origin: ParameterOrigin::Profile {
-                                field: format!("ecs.{name}"),
-                                evidence: Some(p.evidence.clone()),
-                            },
-                        })
-                        .collect();
-                parameters.extend(
-                    self.registers
-                        .column_parameters(&self.config)
-                        .into_iter()
-                        .filter(|p| matches!(p.name.as_str(), "ECSREF" | "ECSSRF")),
-                );
-                self.record_diagnostic(Diagnostic{schema:DIAGNOSTIC_SCHEMA.into(),id:0,at:SimTime(self.now),kind:DiagnosticKind::EcsSupply,causes:vec![Cause::EcsScan(assessment.clone())],rules:vec![RuleRef::new("ECS average REFab supply","JESD238B.01 section 6.9.4; Table 55 note 2 / Table 56; SPEC fixed tECS checkpoint contract; SRF excluded from external REFab opportunity time").with_parameters(parameters)],evidence_complete:true,consequence:DeviceConsequence::EcsSupplyInsufficient{assessment},host_action:match self.report_policy {ReportPolicy::Continue=>HostAction::Continue,ReportPolicy::Pause=>HostAction::Pause},message:"average REFab supply insufficient for configured tECS coverage guarantee; refresh credit and array contents retained".into(),timing:vec![],decision:None})?;
+                self.record_diagnostic(Diagnostic{schema:DIAGNOSTIC_SCHEMA.into(),id:0,at:SimTime(self.now),kind:DiagnosticKind::EcsSupply,causes:vec![Cause::EcsScan(assessment.clone())],rules:vec![assessment.evidence.clone()],evidence_complete:true,consequence:DeviceConsequence::EcsSupplyInsufficient{assessment},host_action:match self.report_policy {ReportPolicy::Continue=>HostAction::Continue,ReportPolicy::Pause=>HostAction::Pause},message:"average REFab supply insufficient for configured tECS coverage guarantee; refresh credit and array contents retained".into(),timing:vec![],decision:None})?;
             }
         }
         Ok(())

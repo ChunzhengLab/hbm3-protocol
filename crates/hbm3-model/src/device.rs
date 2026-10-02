@@ -161,6 +161,8 @@ pub struct Inspection {
     pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
     pub physical_samples: Vec<crate::contracts::PhysicalWriteSampleView>,
     pub refresh_obligations: Vec<crate::refresh::RefreshObligation>,
+    pub background_facts: Vec<crate::contracts::BackgroundFact>,
+    pub ecs_effects: Vec<crate::contracts::EcsEffectFact>,
     pub raa: Option<crate::rfm::RaaView>,
     pub test_port: crate::ieee1500::PortState,
     pub derr: [crate::pins::Logic; 2],
@@ -206,6 +208,9 @@ enum Event {
     EcsCycles(Vec<crate::ecs::Cycle>),
     EcsPeriod,
     EcsScanDue,
+    BackgroundDone {
+        operation: String,
+    },
     SampledWrites {
         at: SimTime,
         beats: Vec<crate::write_strobe::ReceivedWriteBeat>,
@@ -257,6 +262,7 @@ impl Event {
                         index: p.index.saturating_add(8),
                     })
                 }))
+                .chain(batch.ecs_cycles.iter().cloned().map(Cause::EcsInput))
                 .collect(),
             Self::SampledWrites { beats, .. } => beats
                 .iter()
@@ -273,6 +279,7 @@ impl Event {
                     start: *at,
                 }]
             }
+            Self::EcsCycles(cycles) => cycles.iter().cloned().map(Cause::EcsInput).collect(),
             Self::Decode(issued) => vec![Cause::Command {
                 operation: issued.id.clone(),
                 start: SimTime(issued.start),
@@ -298,6 +305,8 @@ struct PreparedCommand {
     ecc_test_entry: Option<String>,
     ecs_reset: bool,
     retain_ecc_outcomes: bool,
+    background: Option<crate::contracts::BackgroundFact>,
+    background_exit: Option<(String, String, SimTime)>,
     banks: Vec<(BankKey, BankState)>,
     events: Vec<(u64, i8, Event)>,
     registers: Option<crate::registers::ModeRegisters>,
@@ -553,10 +562,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-03\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-04\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-03\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-04\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -629,6 +638,8 @@ impl Simulator {
             test_port: self.test_port.clone(),
             derr: self.derr,
             ecc_test_pairs: self.ecc_test.pairs.clone(),
+            background_facts: self.contracts.background_facts().cloned().collect(),
+            ecs_effects: self.contracts.ecs_effects().cloned().collect(),
             ecs: self.ecs.view(),
             raa: self.config.raw().rfm.as_ref().map(|_| {
                 self.raa.view(
@@ -1748,6 +1759,15 @@ impl Simulator {
             Event::EccReads(outcomes) => self.receive_ecc_reads(SimTime(self.now), &outcomes),
             Event::EcsCycles(cycles) => self.receive_ecs_cycles(SimTime(self.now), &cycles),
             Event::EcsScanDue => self.audit_ecs_scan().map_err(Failure::internal),
+            Event::BackgroundDone { operation } => {
+                if self
+                    .contracts
+                    .finish_background(&operation, SimTime(self.now), None)?
+                {
+                    self.observe("BackgroundCompleted", &operation, String::new(), None, None);
+                }
+                Ok(())
+            }
             Event::EcsPeriod => {
                 let config = self
                     .config
@@ -2200,7 +2220,12 @@ impl Simulator {
         self.read_dbi = Default::default();
         self.ecc_reads.clear();
         self.ecc_test = Default::default();
+        // No reset result can revive a cancelled scan or its scheduled audit.
+        self.cancel_ecs_scan(reason)
+            .expect("serializable ECS cancellation");
+        let cancelled_scan = self.ecs.last_cancelled_scan.clone();
         self.ecs = crate::ecs::EcsState::new();
+        self.ecs.last_cancelled_scan = cancelled_scan;
         self.sync_ecs_log();
         self.derr_windows.clear();
         self.reset_derr();
@@ -2338,6 +2363,7 @@ impl Simulator {
         if report.destructive {
             self.ecc_reads.clear();
             self.ecc_test = Default::default();
+            self.cancel_ecs_scan("destructive IEEE1500 access")?;
             self.ecs.invalidate();
             self.sync_ecs_log();
             let instruction = self
@@ -2918,7 +2944,8 @@ impl Simulator {
         Ok(())
     }
     fn apply_prepared(&mut self, prepared: PreparedCommand) -> Result<()> {
-        let ecs_effects: Vec<_> = prepared.history.iter().map(|i| i.command.clone()).collect();
+        let background = prepared.background;
+        let background_exit = prepared.background_exit;
         if prepared.ecs_reset {
             self.ecs.reset_logs();
             self.sync_ecs_log();
@@ -3004,21 +3031,28 @@ impl Simulator {
         }
         self.history.extend(prepared.history);
         self.observations.extend(prepared.observations);
-        self.synchronize_ecs_scan()?;
-        if let Some(scan) = &mut self.ecs.scan {
-            for command in ecs_effects {
-                match command {
-                    Command::RefreshAll { pc } if scan.view.modes & 0x10 != 0 => {
-                        scan.view.refab_count[pc as usize] = scan.view.refab_count[pc as usize]
-                            .checked_add(1)
-                            .ok_or("ECS REFab count overflow")?;
-                    }
-                    Command::SelfRefreshEnter => scan.suspend(SimTime(self.now)),
-                    Command::SelfRefreshExit => scan.resume(SimTime(self.now)),
-                    _ => {}
-                }
+        if let Some(fact) = background {
+            self.contracts.commit_background(fact.clone())?;
+            if let Some(scan) = &mut self.ecs.scan {
+                scan.observe_background(&fact)?;
             }
+            self.observe(
+                "BackgroundStarted",
+                &fact.operation,
+                serde_json::to_string(&fact).map_err(|e| e.to_string())?,
+                None,
+                None,
+            );
         }
+        if let Some((operation, exit, at)) = background_exit {
+            self.contracts
+                .finish_background(&operation, at, Some(exit))?;
+            if let Some(scan) = &mut self.ecs.scan {
+                scan.resume(at);
+            }
+            self.observe("BackgroundCompleted", &operation, String::new(), None, None);
+        }
+        self.synchronize_ecs_scan()?;
         Ok(())
     }
     /// Read-only query of the migrated data/recovery constraints. Other state,
@@ -3859,5 +3893,52 @@ mod response_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    #[test]
+    fn stale_background_timer_cannot_complete_or_report_cancelled_work() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let mut s = Simulator::new(config.validate().unwrap());
+        s.enqueue_batch(InputBatch {
+            at: SimTime(0),
+            commands: vec![CommandInput {
+                id: "ref".into(),
+                command: Command::RefreshAll { pc: 0 },
+            }],
+            writes: vec![],
+            parities: vec![],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+        })
+        .unwrap();
+        s.run_until(SimTime(1_000_000)).unwrap();
+        s.contracts.cancel_pending(
+            SimTime(s.now),
+            "injected device cancellation before timer dispatch",
+        );
+        s.drain_observations();
+        // Deliberately retain the producer's already scheduled timer. The fact
+        // lifecycle must enforce cancellation independently of queue cleanup.
+        let bytes = s.snapshot_bytes("stale-background").unwrap();
+        let mut restored = Simulator::from_snapshot_bytes(&bytes, "stale-background").unwrap();
+        for core in [&mut s, &mut restored] {
+            core.run_until(SimTime(40_000_000)).unwrap();
+            assert!(matches!(
+                core.inspect().background_facts[0].status,
+                crate::contracts::Status::Cancelled { .. }
+            ));
+            assert!(
+                !core
+                    .drain_observations()
+                    .iter()
+                    .any(|o| o.kind == "BackgroundCompleted")
+            );
+        }
+        assert_eq!(s.inspect(), restored.inspect());
     }
 }

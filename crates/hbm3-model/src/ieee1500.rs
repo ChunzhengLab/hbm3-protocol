@@ -96,9 +96,13 @@ impl Instruction {
             | Instruction::DeviceId { channel_select }
             | Instruction::EcsErrorLog { channel_select }
             | Instruction::ModeRegisterDumpSet { channel_select } => {
-                channel_select == channel || channel_select == 0x1f
+                Self::names(channel_select, channel)
             }
         }
+    }
+    /// WIR[12:8] names `channel` directly or selects all channels (1Fh).
+    pub(crate) fn names(channel_select: u8, channel: u8) -> bool {
+        channel_select == channel || channel_select == 0x1f
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,7 +392,7 @@ impl PortState {
         let mut next = self.clone();
         let mut destructive = false;
         let own = self.channel;
-        let chosen = |channel: u8| channel == own || channel == 0x1f;
+        let chosen = |channel: u8| Instruction::names(channel, own);
         match *event {
             PortEvent::Sensors { ref readings } => {
                 for reading in readings

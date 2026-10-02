@@ -121,6 +121,8 @@ pub struct Stack {
     diagnostics: Vec<StackDiagnostic>,
     observations: Vec<(u8, Observation)>,
 }
+/// A channel's CATTRIP force bit and ARFM level with their source facts.
+type ChannelModes = (u8, Option<bool>, Option<u8>, FactRef, FactRef);
 /// Level-dependent commands for the ARFM agreement check (SPEC 4.7 choice):
 /// ACT increments RAA against the level's thresholds; RFM services them.
 fn arfm_dependent(command: &Command) -> bool {
@@ -658,7 +660,7 @@ impl Stack {
     /// Record changes of channel-derived stack facts (CATTRIP force bits and
     /// ARFM levels) with the channel facts they come from.
     fn derive_facts(&mut self, at: SimTime) {
-        let channels: Vec<(u8, Option<bool>, Option<u8>, FactRef, FactRef)> = self
+        let channels: Vec<ChannelModes> = self
             .channels
             .iter()
             .map(|(&c, s)| {

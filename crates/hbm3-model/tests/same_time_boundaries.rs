@@ -303,10 +303,9 @@ fn same_time_wrapper_cancellation_keeps_the_same_time_missing_beat_fault() {
 }
 
 /// Row "RESET_n 与 HBM_RESET 同刻交接": §13.5.3 forbids a release while either
-/// source holds. Until the unified kernel derives the merged level from the
-/// whole timestamp, the pair cannot be submitted together: the normalized
-/// channel rejects it and the stack withdraws the step in every channel, so
-/// no release pulse or initialization start can occur.
+/// source holds. A reset assertion and a same-time port update are separate
+/// inputs: the reset precedes every same-time effect, the wrapper update
+/// follows, and no release pulse or initialization start occurs.
 #[test]
 fn reset_sources_changing_together_never_produce_a_release() {
     let config: Config =
@@ -332,8 +331,13 @@ fn reset_sources_changing_together_never_produce_a_release() {
         vec![],
     );
     s.enqueue_batch(pair).unwrap();
-    assert!(s.run_until(SimTime(11 * CK)).is_err());
-    assert_eq!(s.initialization_state(), InitState::Ready);
+    s.run_until(SimTime(11 * CK)).unwrap();
+    assert_eq!(s.initialization_state(), InitState::ResetHeld);
+    assert!(
+        !s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "InitializationStateChanged" && o.detail != "ResetHeld")
+    );
     let mut stack = Stack::new(BTreeMap::from([(0, config.clone()), (1, config)])).unwrap();
     stack
         .enqueue(StackBatch {
@@ -354,16 +358,15 @@ fn reset_sources_changing_together_never_produce_a_release() {
             channels: BTreeMap::new(),
         })
         .unwrap();
-    assert!(stack.run_until(SimTime(11 * CK)).is_err());
+    stack.run_until(SimTime(11 * CK)).unwrap();
     for (_, channel) in stack.channels() {
-        assert_eq!(channel.initialization_state(), InitState::Ready);
+        assert_eq!(channel.initialization_state(), InitState::ResetHeld);
     }
-    assert!(stack.diagnostics().iter().all(|d| d.withdrawn));
     assert!(
         !stack
             .drain_observations()
             .iter()
-            .any(|(_, o)| o.kind == "InitializationStateChanged")
+            .any(|(_, o)| o.kind == "InitializationStateChanged" && o.detail != "ResetHeld")
     );
 }
 

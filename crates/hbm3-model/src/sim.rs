@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Regions of one delta, in execution order. `AsyncReset` holds asynchronous
 /// reset and supply assertions, which precede every device effect of their
 /// timestamp; `Audit` holds deadline audits after outputs; `Wrapper` holds
-/// IEEE1500-sourced operations, after all same-time mission work (SPEC
+/// IEEE1500-sourced operations, after all same-time mission work; `Release`
+/// holds RESET_n release, after every same-time effect, so the merged reset
+/// (RESET_n LOW or HBM_RESET) never shows a zero-width release (SPEC
 /// section 6 same-time table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Region {
@@ -23,6 +25,7 @@ pub enum Region {
     Commit,
     Audit,
     Wrapper,
+    Release,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct EventKey {

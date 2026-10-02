@@ -140,10 +140,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE14\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE15\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE14\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE15\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -409,7 +409,13 @@ impl ActPinSession {
         let Some(wsp) = &self.wsp else {
             return self.kernel.next_at();
         };
-        let delay = wsp.hold();
+        // Mission wakes wait for the port hold only while an edge that may
+        // act on this channel is pending.
+        let delay = if self.first_affecting_port_edge().is_some() {
+            wsp.hold()
+        } else {
+            SimDuration(0)
+        };
         wsp.next_completion()
             .into_iter()
             .chain(
@@ -447,7 +453,6 @@ impl ActPinSession {
                 .iter()
                 .any(|(_, work)| matches!(work, PinWork::Drive(input) if input.power_stable));
         let wsp = self.wsp.as_mut().unwrap();
-        let delay = wsp.hold();
         let received = if waiting_power {
             wsp.observe_unpowered(at, &port)
         } else {
@@ -472,6 +477,15 @@ impl ActPinSession {
         };
         self.pin_observations.extend(wsp.drain_observations());
         for event in events {
+            // Table 108 NOTE 2: a channel the active instruction does not
+            // select ignores WDR Capture/Shift/Update; such an edge is not
+            // this channel's input at all.
+            // The frontier only passes a WDR edge judged not to act here,
+            // so a passed edge stays ignored whatever is queued later.
+            let passed = self.confirmed_until.is_some_and(|c| event.at <= c);
+            if !event.event.select_wir() && (passed || !self.port_edge_affects(false, event.at)) {
+                continue;
+            }
             self.core
                 .enqueue_sampled_port(event.at, event.id, event.event)?;
         }
@@ -489,7 +503,13 @@ impl ActPinSession {
                 }),
             )?;
         }
-        if let Some(through) = at.0.checked_sub(delay.0).map(SimTime) {
+        // Mission work waits only for port edges that may act on this
+        // channel; it runs up to just before the earliest of them.
+        let through = match self.first_affecting_port_edge() {
+            Some(edge) => edge.0.checked_sub(1).map(SimTime),
+            None => Some(at),
+        };
+        if let Some(through) = through {
             self.run_kernel(through, true)?;
         } else {
             self.register_wakes()?;
@@ -498,6 +518,21 @@ impl ActPinSession {
             self.wsp.as_mut().unwrap().flush_outputs(confirmed);
         }
         Ok(())
+    }
+    /// Whether a WRCK edge may act on this channel's wrapper: WIR operations
+    /// reach every channel (Figure 99); WDR operations only the channels the
+    /// active instruction selects (Table 108 NOTE 2). Wrapper events queued
+    /// before the edge may still change the instruction, so they count as
+    /// acting; later ones cannot reach back.
+    fn port_edge_affects(&self, select_wir: bool, at: SimTime) -> bool {
+        select_wir || self.core.port_events_queued_before(at) || self.core.test_port().selected()
+    }
+    fn first_affecting_port_edge(&self) -> Option<SimTime> {
+        self.wsp
+            .as_ref()?
+            .pending_edges()
+            .into_iter()
+            .find_map(|(at, select_wir)| self.port_edge_affects(select_wir, at).then_some(at))
     }
     fn enqueue_initialization(
         &mut self,
@@ -798,6 +833,17 @@ impl ActPinSession {
 
     pub fn confirmed_until(&self) -> Option<SimTime> {
         self.confirmed_until
+    }
+    /// This session's channel identity for its IEEE1500 wrapper (a = 0).
+    pub fn on_channel(mut self, channel: u8) -> Self {
+        self.core.set_channel(channel);
+        self
+    }
+    pub fn config(&self) -> &ValidatedConfig {
+        self.core.config()
+    }
+    pub(crate) fn core(&self) -> &Simulator {
+        &self.core
     }
     pub fn inspect_core(&self) -> crate::device::Inspection {
         self.core.inspect()

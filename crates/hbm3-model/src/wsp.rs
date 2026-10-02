@@ -147,10 +147,10 @@ impl WspPinSession {
         self.core.read_memory(address)
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-WSPSTATE13\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-WSPSTATE14\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE13\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE14\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.pins.sequence == u64::MAX {
             return Err("invalid WSP snapshot sequence".into());
@@ -297,6 +297,17 @@ impl WspPins {
     }
     pub(crate) fn hold(&self) -> SimDuration {
         self.config.lag()
+    }
+    /// Sampled WRCK edges still inside their hold window, in time order:
+    /// `(sample time, SelectWIR)`.
+    pub(crate) fn pending_edges(&self) -> Vec<(SimTime, bool)> {
+        let mut edges: Vec<_> = self
+            .pending
+            .values()
+            .map(|p| (p.at, p.select_wir))
+            .collect();
+        edges.sort();
+        edges
     }
     pub(crate) fn external_frontier(&self) -> Option<SimTime> {
         self.external

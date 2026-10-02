@@ -56,6 +56,8 @@ pub mod ecs;
 pub mod duty_cycle;
 pub mod wdqs_alignment;
 
+/// Multi-channel pin layer, SPEC section 4.7.
+pub mod pin_stack;
 pub mod wsp;
 
 mod pin_initialization;

@@ -591,6 +591,9 @@ impl Simulator {
         simulator.test_port.set_channel(channel);
         simulator
     }
+    pub(crate) fn set_channel(&mut self, channel: u8) {
+        self.test_port.set_channel(channel);
+    }
     pub fn test_port(&self) -> &crate::ieee1500::PortState {
         &self.test_port
     }
@@ -659,10 +662,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-13\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-14\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-13\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-14\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -692,6 +695,14 @@ impl Simulator {
         }
         self.paused_after_report = None;
         Ok(())
+    }
+    /// Whether wrapper events before `at` wait in the queue (their effect on
+    /// the active instruction is not yet known).
+    pub(crate) fn port_events_queued_before(&self, at: SimTime) -> bool {
+        self.queue
+            .iter()
+            .take_while(|(k, _)| k.at < at)
+            .any(|(_, e)| matches!(e, Event::SampledPort { .. }))
     }
     pub fn next_event_at(&self) -> Option<SimTime> {
         self.queue.next_at()
@@ -1737,44 +1748,101 @@ impl Simulator {
         // SPEC section 6 same-time policy, identical for normalized and
         // sampled inputs: an asynchronous reset or supply assertion precedes
         // every same-time device effect; a wrapper event follows them all.
-        let phase = match batch.commands.as_slice() {
-            [
-                CommandInput {
-                    command:
-                        Command::Initialize {
-                            action:
-                                crate::lifecycle::InitAction::PowerStable { .. }
-                                | crate::lifecycle::InitAction::FunctionalReset { .. },
-                        },
-                    ..
-                },
-            ] => PHASE_ASYNC_RESET,
-            [
-                CommandInput {
-                    command: Command::TestPort { .. },
-                    ..
-                },
-            ] => PHASE_WRAPPER,
-            _ => Region::Sample,
-        };
-        self.schedule_with_inputs(
-            batch.at.0,
-            phase,
-            if pins {
-                Event::PinBatch(batch.clone())
-            } else {
-                Event::Batch(batch.clone())
-            },
-            Some((
-                batch.at,
-                &submitted,
+        // Initialization controls and port events are independent inputs, so
+        // a mixed timestamp is split into one event per control (the core
+        // evaluates each in its own region) and the mission remainder.
+        let releasing = batch.commands.iter().any(|i| {
+            matches!(
+                i.command,
+                Command::Initialize {
+                    action: crate::lifecycle::InitAction::ReleaseReset
+                }
+            )
+        });
+        let (mut controls, mission): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.commands)
+            .into_iter()
+            .partition(|i| {
+                matches!(
+                    i.command,
+                    Command::Initialize { .. } | Command::TestPort { .. }
+                )
+            });
+        // The release goes first among the controls it brings along.
+        controls.sort_by_key(|i| {
+            !matches!(
+                i.command,
+                Command::Initialize {
+                    action: crate::lifecycle::InitAction::ReleaseReset
+                }
+            )
+        });
+        let mut parts: Vec<(Region, InputBatch)> = controls
+            .into_iter()
+            .map(|input| {
+                let region = match input.command {
+                    Command::Initialize {
+                        action:
+                            crate::lifecycle::InitAction::PowerStable { .. }
+                            | crate::lifecycle::InitAction::FunctionalReset { .. },
+                    } => PHASE_ASYNC_RESET,
+                    Command::TestPort { .. } => PHASE_WRAPPER,
+                    Command::Initialize {
+                        action: crate::lifecycle::InitAction::ReleaseReset,
+                    } => Region::Release,
+                    // Initialization levels established at the release are
+                    // evaluated right after it.
+                    Command::Initialize { .. } if releasing => Region::Release,
+                    _ => Region::Sample,
+                };
+                (
+                    region,
+                    InputBatch {
+                        at: batch.at,
+                        commands: vec![input],
+                        writes: vec![],
+                        parities: vec![],
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                    },
+                )
+            })
+            .collect();
+        batch.commands = mission;
+        if parts.is_empty()
+            || !batch.commands.is_empty()
+            || !batch.writes.is_empty()
+            || !batch.parities.is_empty()
+            || !batch.ecc_reads.is_empty()
+            || !batch.ecs_cycles.is_empty()
+        {
+            parts.push((Region::Sample, batch.clone()));
+        }
+        parts.sort_by_key(|(region, _)| *region);
+        for (region, part) in parts {
+            let receipts: Vec<_> = submitted
+                .iter()
+                .filter(|s| part.commands.iter().any(|c| c.id == s.id))
+                .cloned()
+                .collect();
+            self.schedule_with_inputs(
+                batch.at.0,
+                region,
                 if pins {
-                    crate::contracts::ControlInputSource::SampledMission
+                    Event::PinBatch(part)
                 } else {
-                    crate::contracts::ControlInputSource::Normalized
+                    Event::Batch(part)
                 },
-            )),
-        )?;
+                Some((
+                    batch.at,
+                    &receipts,
+                    if pins {
+                        crate::contracts::ControlInputSource::SampledMission
+                    } else {
+                        crate::contracts::ControlInputSource::Normalized
+                    },
+                )),
+            )?;
+        }
         self.ids.extend(ids);
         self.auto_ids.extend(automatic);
         self.batches.insert(batch.at.0);
@@ -2062,24 +2130,35 @@ impl Simulator {
         if self.stopped || self.closed.is_some_and(|t| at.0 <= t) || self.ids.contains(&id) {
             return Err("sampled initialization at closed frontier or duplicate ID".into());
         }
-        let asynchronous = matches!(
-            action,
+        // A release is evaluated after every same-time effect; actions
+        // sampled with it (PDE/CNOP, static CK) follow it.
+        let releasing = self.queue.iter().any(|(k, e)| {
+            k.at == at
+                && matches!(
+                    e,
+                    Event::SampledInitialization {
+                        input: CommandInput {
+                            command: Command::Initialize {
+                                action: crate::lifecycle::InitAction::ReleaseReset
+                            },
+                            ..
+                        },
+                        ..
+                    }
+                )
+        });
+        let region = match action {
             crate::lifecycle::InitAction::PowerStable { .. }
-                | crate::lifecycle::InitAction::FunctionalReset { .. }
-        );
+            | crate::lifecycle::InitAction::FunctionalReset { .. } => PHASE_ASYNC_RESET,
+            crate::lifecycle::InitAction::ReleaseReset => Region::Release,
+            _ if releasing => Region::Release,
+            _ => Region::Sample,
+        };
         let input = CommandInput {
             id: id.clone(),
             command: Command::Initialize { action },
         };
-        self.schedule(
-            at.0,
-            if asynchronous {
-                PHASE_ASYNC_RESET
-            } else {
-                Region::Sample
-            },
-            Event::SampledInitialization { at, input },
-        )?;
+        self.schedule(at.0, region, Event::SampledInitialization { at, input })?;
         self.ids.insert(id);
         Ok(())
     }

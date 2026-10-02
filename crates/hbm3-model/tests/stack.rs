@@ -762,3 +762,214 @@ fn ecs_error_log_cannot_select_all_channels() {
         }
     }
 }
+
+/// A port event and a channel's mission command at the same timestamp are
+/// independent inputs (SPEC section 6 same-time table): the mission work of
+/// that time runs first, the wrapper operation after it.
+#[test]
+fn port_event_and_mission_command_share_a_timestamp() {
+    let mut s = stack(&[0, 2], mbist());
+    let mut plan = Plan::default();
+    let at = 10 * CK;
+    plan.cmd(
+        at,
+        0,
+        "act",
+        Command::Activate {
+            bank: bank(0, 0),
+            row: 7,
+        },
+    );
+    plan.port(at, rising(true, false, false, Logic::Zero));
+    plan.submit(&mut s);
+    s.run_until(SimTime(at + CK)).unwrap();
+    assert_eq!(
+        s.channel(0).unwrap().bank(bank(0, 0)),
+        BankState::Active { row: 7 }
+    );
+    // Both channels' wrappers took the port event; channel 0's ACT decoded.
+    let observations = s.drain_observations();
+    for channel in [0, 2] {
+        assert!(
+            observations
+                .iter()
+                .any(|(c, o)| *c == channel && o.kind == "TestPortEvent" && o.at == SimTime(at))
+        );
+    }
+    assert!(
+        observations
+            .iter()
+            .any(|(c, o)| *c == 0 && o.kind == "CommandCommitted" && o.id == "act")
+    );
+}
+
+/// Section 13.5.3: RESET_n LOW and HBM_RESET are ORed. When one source ends
+/// at the very time the other begins (or ends), the merged reset changes only
+/// as the OR does: no zero-width release, and a joint end releases once.
+#[test]
+fn reset_n_and_hbm_reset_hand_over_at_the_same_time() {
+    for joint_release in [false, true] {
+        let mut s = stack(&[0, 2], mbist());
+        let mut plan = Plan::default();
+        let at = plan.load(10 * CK, 0x05);
+        plan.port(at, rising(false, false, false, Logic::Zero));
+        plan.port(at + CK, rising(false, false, true, Logic::One));
+        let set = at + 2 * CK;
+        plan.port(
+            set,
+            PortEvent::Falling {
+                select_wir: false,
+                update: true,
+            },
+        );
+        let clear = set + 2 * US;
+        plan.port(clear - CK, rising(false, false, true, Logic::Zero));
+        if joint_release {
+            plan.device(set + US, "reset-low", StackEvent::ResetN { low: true });
+            for channel in [0, 2] {
+                plan.cmd(
+                    set + US + CK,
+                    channel,
+                    "static",
+                    Command::Initialize {
+                        action: InitAction::ClockStatic,
+                    },
+                );
+            }
+        }
+        // At `clear` HBM_RESET ends; RESET_n either ends too or begins.
+        plan.port(
+            clear,
+            PortEvent::Falling {
+                select_wir: false,
+                update: true,
+            },
+        );
+        plan.device(
+            clear,
+            "reset",
+            StackEvent::ResetN {
+                low: !joint_release,
+            },
+        );
+        if !joint_release {
+            for channel in [0, 2] {
+                plan.cmd(
+                    clear + CK,
+                    channel,
+                    "static",
+                    Command::Initialize {
+                        action: InitAction::ClockStatic,
+                    },
+                );
+            }
+        }
+        plan.submit(&mut s);
+        s.run_until(SimTime(clear)).unwrap();
+        let released: Vec<_> = s
+            .drain_observations()
+            .into_iter()
+            .filter(|(_, o)| {
+                o.kind == "InitializationStateChanged"
+                    && o.at == SimTime(clear)
+                    && o.detail != "ResetHeld"
+            })
+            .collect();
+        for channel in [0, 2] {
+            assert_eq!(
+                s.channel(channel).unwrap().initialization_state(),
+                if joint_release {
+                    InitState::PrechargedPowerDown
+                } else {
+                    InitState::ResetHeld
+                },
+                "joint release {joint_release}, channel {channel}"
+            );
+        }
+        if !joint_release {
+            assert!(released.is_empty(), "no zero-width release: {released:?}");
+        }
+    }
+}
+
+/// RESET_n ends at the very time HBM_RESET begins: the merged reset (OR of
+/// both sources, section 13.5.3) never deasserts, so there is no release and
+/// no new reset start, only the hand-over of the source.
+#[test]
+fn hbm_reset_set_at_the_reset_n_release_keeps_the_merged_reset() {
+    let mut s = stack(&[0, 2], mbist());
+    let mut plan = Plan::default();
+    let at = plan.load(10 * CK, 0x05);
+    plan.port(at, rising(false, false, false, Logic::Zero));
+    plan.port(at + CK, rising(false, false, true, Logic::One));
+    let low = at + 2 * CK;
+    plan.device(low, "reset-low", StackEvent::ResetN { low: true });
+    for channel in [0, 2] {
+        plan.cmd(
+            low + CK,
+            channel,
+            "static",
+            Command::Initialize {
+                action: InitAction::ClockStatic,
+            },
+        );
+    }
+    let release = low + 2 * US;
+    plan.device(release, "reset-high", StackEvent::ResetN { low: false });
+    plan.port(
+        release,
+        PortEvent::Falling {
+            select_wir: false,
+            update: true,
+        },
+    );
+    plan.submit(&mut s);
+    s.run_until(SimTime(release - 1)).unwrap();
+    s.drain_observations();
+    s.run_until(SimTime(release)).unwrap();
+    let observations = s.drain_observations();
+    assert!(
+        !observations
+            .iter()
+            .any(|(_, o)| o.kind == "InitializationStateChanged" && o.detail != "ResetHeld"),
+        "{observations:?}"
+    );
+    for channel in [0, 2] {
+        assert_eq!(
+            s.channel(channel).unwrap().initialization_state(),
+            InitState::ResetHeld
+        );
+        assert!(s.channel(channel).unwrap().test_port().hbm_reset);
+    }
+}
+
+/// SPEC 4.7: in a step without common inputs each channel commits by its own
+/// failure semantics; work a channel committed before the stack stopped is
+/// part of the device view (here a CATTRIP force bit).
+#[test]
+fn a_channel_failure_without_common_inputs_keeps_committed_device_facts() {
+    let mut s = stack(&[0, 1], mbist());
+    Plan::default()
+        .cmd(20 * CK, 0, "force", mrs(7, 0x80))
+        .cmd(
+            20 * CK,
+            1,
+            "orphan-read",
+            Command::Read {
+                bank: bank(0, 0),
+                column: 0,
+            },
+        )
+        .submit(&mut s);
+    assert!(s.run_until(SimTime(40 * CK)).is_err());
+    assert!(s.stopped());
+    assert_eq!(s.channel(0).unwrap().mode_register(7), Ok(Some(0x80)));
+    assert_eq!(s.cattrip(), Logic::One);
+    assert!(s.facts().iter().any(|f| matches!(
+        f.event,
+        hbm3_model::stack::StackFactEvent::CattripForce {
+            channel: 0,
+            forced: Some(true)
+        }
+    )));
+}

@@ -165,7 +165,7 @@ fn delta_loop_guard_and_time_overflow() {
 /// region moves to the next delta; nothing runs before the executing event.
 #[test]
 fn kernel_orders_by_time_delta_region_under_random_interleaving() {
-    const REGIONS: [Region; 9] = [
+    const REGIONS: [Region; 10] = [
         Region::AsyncReset,
         Region::Completion,
         Region::Drive,
@@ -175,6 +175,7 @@ fn kernel_orders_by_time_delta_region_under_random_interleaving() {
         Region::Commit,
         Region::Audit,
         Region::Wrapper,
+        Region::Release,
     ];
     for seed in 1..=64u64 {
         let mut state = seed;
@@ -186,7 +187,7 @@ fn kernel_orders_by_time_delta_region_under_random_interleaving() {
         };
         let mut k = Kernel::<u32>::default();
         for i in 0..8 {
-            k.schedule(SimTime(next(4)), REGIONS[next(9) as usize], i)
+            k.schedule(SimTime(next(4)), REGIONS[next(10) as usize], i)
                 .unwrap();
         }
         let mut last: Option<EventKey> = None;
@@ -196,7 +197,7 @@ fn kernel_orders_by_time_delta_region_under_random_interleaving() {
                 assert!(*previous < key, "seed {seed}: {previous:?} then {key:?}");
             }
             if executed < 200 && next(2) == 0 {
-                let region = REGIONS[next(9) as usize];
+                let region = REGIONS[next(10) as usize];
                 let at = SimTime(key.at.0 + next(2));
                 let scheduled = k.schedule(at, region, 0).unwrap();
                 let expected = if at == key.at {

@@ -1,0 +1,311 @@
+//! Pin-level stack, SPEC section 4.7. One pin session per available channel
+//! with its own CK, AWORD and DWORD pins (channels are independently clocked,
+//! section 3); RESET_n, power and the IEEE1500 inputs are common to all
+//! channels (section 3.1) and reach every channel's pins unchanged, while WSO
+//! is per channel (section 13.2.3). Device-scoped state (merged reset
+//! sources, CATTRIP, ARFM agreement) is the same `DeviceState` the
+//! command-level stack uses.
+//!
+//! The stack advances in global physical time steps: every channel's due
+//! work at a time runs in the same step. A step that carries common inputs
+//! is a device transaction: if any channel fails, every channel returns to
+//! the state before the step and the stack stops (SPEC 4.7; a model choice,
+//! physical RESET_n or WRCK edges cannot be withdrawn).
+use crate::{
+    Result,
+    act_pin_session::ActPinSession,
+    device::Observation,
+    pins::{Logic, PinDrive},
+    response::{
+        DIAGNOSTIC_SCHEMA, DeviceConsequence, Diagnostic, DiagnosticKind, EvidenceLimit, HostAction,
+    },
+    stack::{ArfmAgreement, Cores, DeviceState, StackDiagnostic, StackFact, StackFactEvent},
+    types::SimTime,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Pins common to all channels (section 3.1, Tables 1/2/106).
+pub const SHARED_PINS: [&str; 8] = [
+    "RESET_n",
+    "WRCK",
+    "WRST_n",
+    "SelectWIR",
+    "CaptureWR",
+    "ShiftWR",
+    "UpdateWR",
+    "WSI",
+];
+/// All inputs of one physical timestamp.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PinStackStep {
+    pub at: SimTime,
+    /// Drives of the common pins.
+    pub shared: Vec<PinDrive>,
+    /// Each channel's own CK/AWORD/DWORD drives.
+    pub channels: BTreeMap<u8, Vec<PinDrive>>,
+    /// External assertion that supplies are stable (section 4.1).
+    pub power_stable: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PinStack {
+    channels: BTreeMap<u8, ActPinSession>,
+    frontier: Option<SimTime>,
+    stopped: bool,
+    device: DeviceState,
+    /// Last driven level of the common RESET_n pin.
+    reset_n: Option<Logic>,
+    observations: Vec<(u8, Observation)>,
+}
+impl PinStack {
+    /// `channels` maps available channel indices (a = 0 .. p = 15) to their
+    /// pin sessions; each session's wrapper takes that channel identity.
+    /// CK may differ per channel; device-level fields must agree.
+    pub fn new(channels: BTreeMap<u8, ActPinSession>) -> Result<Self> {
+        let first = channels
+            .values()
+            .next()
+            .ok_or("pin stack needs a channel")?
+            .config()
+            .raw()
+            .clone();
+        let identity = serde_json::to_value(&first.device_identity).map_err(|e| e.to_string())?;
+        let wsp = serde_json::to_value(&first.wsp).map_err(|e| e.to_string())?;
+        let mut sessions = BTreeMap::new();
+        for (channel, session) in channels {
+            let raw = session.config().raw();
+            if channel > 15 {
+                return Err("channel index beyond p; section 3".into());
+            }
+            if raw.density_code != first.density_code
+                || raw.startup != first.startup
+                || serde_json::to_value(&raw.device_identity).map_err(|e| e.to_string())?
+                    != identity
+                || serde_json::to_value(&raw.wsp).map_err(|e| e.to_string())? != wsp
+            {
+                return Err(
+                    "channels of one stack disagree on density, startup, DEVICE_ID or the common WSP".into(),
+                );
+            }
+            sessions.insert(channel, session.on_channel(channel));
+        }
+        let powered = first.startup == crate::config::Startup::Preinitialized;
+        let mut stack = Self {
+            channels: sessions,
+            frontier: None,
+            stopped: false,
+            device: DeviceState::new(powered),
+            reset_n: None,
+            observations: vec![],
+        };
+        let mut device = stack.device.clone();
+        device.derive_facts(SimTime(0), &stack.cores());
+        stack.device = device;
+        Ok(stack)
+    }
+    fn cores(&self) -> Cores<'_> {
+        self.channels.iter().map(|(c, s)| (*c, s.core())).collect()
+    }
+    pub fn channel(&self, channel: u8) -> Option<&ActPinSession> {
+        self.channels.get(&channel)
+    }
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+    pub fn facts(&self) -> &[StackFact] {
+        &self.device.facts
+    }
+    pub fn diagnostics(&self) -> &[StackDiagnostic] {
+        &self.device.diagnostics
+    }
+    pub fn drain_observations(&mut self) -> Vec<(u8, Observation)> {
+        std::mem::take(&mut self.observations)
+    }
+    /// Per-channel WSO (section 13.2.3); an unavailable channel drives LOW.
+    pub fn wso(&self, channel: u8) -> Logic {
+        self.channels
+            .get(&channel)
+            .map_or(Logic::Zero, |s| s.wso().unwrap_or(Logic::Zero))
+    }
+    pub fn drain_wso(&mut self) -> Vec<(u8, crate::wsp::WsoOutput)> {
+        self.channels
+            .iter_mut()
+            .flat_map(|(c, s)| s.drain_wso().into_iter().map(move |o| (*c, o)))
+            .collect()
+    }
+    pub fn cattrip(&self) -> Logic {
+        self.device.cattrip_at(self.frontier.map_or(0, |t| t.0))
+    }
+    pub fn arfm_agreement(&self) -> ArfmAgreement {
+        DeviceState::arfm_agreement(&self.cores())
+    }
+    /// The earliest time any channel has due work.
+    pub fn next_completion(&self) -> Option<SimTime> {
+        self.channels
+            .values()
+            .filter_map(ActPinSession::next_completion)
+            .min()
+    }
+    /// Deliver one timestamp of drives. Work that falls due earlier in any
+    /// channel runs first, one global time at a time.
+    pub fn advance(&mut self, step: PinStackStep) -> Result<()> {
+        if self.stopped {
+            return Err("pin stack stopped after a failure".into());
+        }
+        if self.frontier.is_some_and(|f| step.at <= f) {
+            return Err("pin stack timestamp already processed".into());
+        }
+        if step
+            .shared
+            .iter()
+            .any(|d| !SHARED_PINS.contains(&d.pin.as_str()))
+        {
+            return Err("a per-channel pin was driven as a common pin".into());
+        }
+        for (channel, drives) in &step.channels {
+            if !self.channels.contains_key(channel) {
+                return Err(format!("channel {channel} is not available in this stack"));
+            }
+            if drives.iter().any(|d| SHARED_PINS.contains(&d.pin.as_str())) {
+                return Err(format!(
+                    "channel {channel} drove a common pin; RESET_n and IEEE1500 inputs are shared (section 3.1)"
+                ));
+            }
+        }
+        while let Some(due) = self.next_completion().filter(|t| *t < step.at) {
+            if self.frontier.is_some_and(|f| due <= f) {
+                return Err("internal: channel completion behind the stack frontier".into());
+            }
+            self.step(PinStackStep {
+                at: due,
+                ..Default::default()
+            })?;
+        }
+        self.step(step)
+    }
+    fn step(&mut self, step: PinStackStep) -> Result<()> {
+        let at = step.at;
+        let broadcast = !step.shared.is_empty() || step.power_stable;
+        let backup = self.clone();
+        let levels = DeviceState::level_snapshot(&self.cores());
+        let first = self.observations.len();
+        // Device view of the common inputs; each channel samples the same
+        // drives through its own receivers.
+        let level = |pin: &str| {
+            step.shared
+                .iter()
+                .rev()
+                .find(|d| d.pin == pin)
+                .map(|d| d.value)
+        };
+        if let Some(wrst) = level("WRST_n") {
+            self.device.wrst_low = wrst == Logic::Zero;
+        }
+        if let Some(reset) = level("RESET_n") {
+            self.reset_n = Some(reset);
+        }
+        if step.power_stable {
+            self.device
+                .power_stable(at.0, self.reset_n != Some(Logic::One), self.device.wrst_low);
+            self.device
+                .stack_fact("", at.0, StackFactEvent::Power { stable: true }, vec![]);
+        } else if let Some(reset) = level("RESET_n")
+            && (reset == Logic::Zero) != self.device.reset_n_low
+        {
+            self.device.reset_n(at.0, reset == Logic::Zero);
+            self.device.stack_fact(
+                "",
+                at.0,
+                StackFactEvent::ResetN {
+                    low: reset == Logic::Zero,
+                },
+                vec![],
+            );
+        }
+        let mut failures = vec![];
+        for (&channel, session) in &mut self.channels {
+            let mut drives = step.shared.clone();
+            drives.extend(step.channels.get(&channel).cloned().unwrap_or_default());
+            let result = session.advance_with_power(at, &drives, &[], &[], step.power_stable);
+            for observation in session.drain_observations() {
+                self.observations.push((channel, observation));
+            }
+            if let Err(error) = result {
+                let diagnostic = session.inspect_core().diagnostics.last().cloned();
+                failures.push((channel, error, diagnostic));
+            }
+        }
+        if !failures.is_empty() {
+            let mut attempt = vec![];
+            if broadcast {
+                attempt = self.observations.split_off(first);
+                let observations = std::mem::take(&mut self.observations);
+                *self = backup;
+                self.observations = observations;
+            }
+            self.stopped = true;
+            if !broadcast {
+                // Channels that committed keep their work; the device view
+                // must include it.
+                self.frontier = Some(at);
+                self.settle_device(at, &levels, first);
+            }
+            let mut message = vec![];
+            for (channel, error, diagnostic) in failures {
+                message.push(format!("channel {channel}: {error}"));
+                let diagnostic = diagnostic.unwrap_or_else(|| Diagnostic {
+                    schema: DIAGNOSTIC_SCHEMA.into(),
+                    id: 0,
+                    at,
+                    kind: DiagnosticKind::InputError,
+                    causes: vec![],
+                    rules: vec![crate::contracts::RuleRef::new(
+                        "model.input-evidence",
+                        "SPEC sections 4.2/9/10: rejected pin evidence never becomes a ledger fact",
+                    )],
+                    evidence_complete: false,
+                    evidence_limit: Some(EvidenceLimit::InputEvidence),
+                    consequence: DeviceConsequence::InputEvidenceRejected,
+                    host_action: HostAction::Stop,
+                    message: error.clone(),
+                    timing: vec![],
+                    decision: None,
+                });
+                self.device.diagnostics.push(StackDiagnostic {
+                    channel: Some(channel),
+                    diagnostic,
+                    withdrawn: broadcast,
+                    attempt: attempt.clone(),
+                });
+            }
+            return Err(message.join("; "));
+        }
+        self.frontier = Some(at);
+        self.settle_device(at, &levels, first);
+        Ok(())
+    }
+    /// Fold a step's committed channel work into the device state.
+    fn settle_device(
+        &mut self,
+        at: SimTime,
+        levels: &BTreeMap<u8, (Option<u8>, crate::contracts::FactRef)>,
+        first: usize,
+    ) {
+        let cores: Cores = self.channels.iter().map(|(c, s)| (*c, s.core())).collect();
+        let committed = &self.observations[first..];
+        self.device.settle_hbm_reset(at.0, &cores, committed);
+        self.device.check_arfm(at.0, levels, committed, &cores);
+        self.device.derive_facts(at, &cores);
+        self.device.settle_cattrip(at.0);
+    }
+    pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
+        crate::snapshot::encode(b"HBM3-PINSTACK-01\0", self, compatibility)
+    }
+    pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-01\0", bytes, compatibility)?;
+        for session in stack.channels.values() {
+            session.core().validate_snapshot_frontier()?;
+        }
+        Ok(stack)
+    }
+}

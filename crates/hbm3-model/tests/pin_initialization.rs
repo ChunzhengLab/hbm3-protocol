@@ -308,6 +308,22 @@ fn initialization_ready_before_the_confirmation_frontier_is_an_explicit_error() 
     assert!(err.contains("confirmation frontier"), "{err}");
     assert_ne!(s.inspect_core().initialization, InitState::Ready);
 }
+/// §4.1 step 3 / Table 7: PDE/CNOP may already be driven while RESET_n is
+/// LOW; the levels sampled together with the release are evaluated after it
+/// (SPEC section 6 Release region), not rejected as preceding it.
+#[test]
+fn pde_cnop_driven_before_the_reset_release_is_accepted_with_it() {
+    let (mut s, mut e, _) = fixture(true);
+    move_input(&mut e, 200_001_000_000, 199_980_000_000);
+    let until = 200_002_000_000;
+    let e: Events = e.into_iter().filter(|(at, _)| *at <= until).collect();
+    run(&mut s, e, until, &mut Log::default()).unwrap();
+    assert_eq!(
+        s.inspect_core().initialization,
+        InitState::PrechargedPowerDown
+    );
+}
+
 #[test]
 fn initialization_counterexamples_do_not_manufacture_timing_or_strobe_evidence() {
     for case in 0..9 {
@@ -623,7 +639,8 @@ fn physical_external_reset_holds_after_wrapper_clears_and_snapshot_keeps_both_so
     drive(&mut e, 1720 * NS, "WRST_n", Logic::Zero);
     drive(&mut e, 2720 * NS, "RESET_n", Logic::One);
     let boundary = 1720 * NS + 250_000;
-    run(&mut s, e.clone(), boundary, &mut Log::default()).unwrap();
+    let mut before = Log::default();
+    run(&mut s, e.clone(), boundary, &mut before).unwrap();
     let mut restored = ActPinSession::from_snapshot_bytes(
         &s.snapshot_bytes("combined-reset").unwrap(),
         "combined-reset",
@@ -641,7 +658,9 @@ fn physical_external_reset_holds_after_wrapper_clears_and_snapshot_keeps_both_so
     run(&mut restored, middle, after_clear, &mut b).unwrap();
     assert_eq!(s.inspect_core().initialization, InitState::ResetHeld);
     assert!(!s.inspect_core().test_port.hbm_reset);
-    assert!(a.observations.iter().any(|o| {
+    // The wrapper reset is reported at its own time, whichever host call
+    // confirmed it (no pending WRCK edge holds this channel back).
+    assert!(before.observations.iter().chain(&a.observations).any(|o| {
         o.kind == "TestPortEvent"
             && o.at == SimTime(1720 * NS)
             && serde_json::from_str::<hbm3_model::ieee1500::PortReport>(&o.detail).is_ok_and(|r| {

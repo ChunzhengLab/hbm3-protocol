@@ -69,6 +69,19 @@ pub enum PortEvent {
         update: bool,
     },
 }
+impl PortEvent {
+    /// Whether the event acts on the WIR side (or on the whole wrapper):
+    /// WRCK edges with SelectWIR HIGH, WRST_n, and environmental readings
+    /// reach every channel's wrapper; WDR edges only selected channels.
+    pub fn select_wir(&self) -> bool {
+        match self {
+            PortEvent::Rising { select_wir, .. } | PortEvent::Falling { select_wir, .. } => {
+                *select_wir
+            }
+            PortEvent::Sensors { .. } | PortEvent::Reset | PortEvent::ReleaseReset => true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Instruction {

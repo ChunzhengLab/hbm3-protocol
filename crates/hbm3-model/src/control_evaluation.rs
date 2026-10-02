@@ -310,7 +310,11 @@ impl Simulator {
                 if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                     ledger.resume(issued.start)?;
                     if let Some(next) = ledger.next_deadline() {
-                        proposed.events.push((next, 4, Event::RefreshAudit));
+                        proposed.events.push((
+                            next,
+                            crate::sim::Region::Audit,
+                            Event::RefreshAudit,
+                        ));
                     }
                     proposed.refresh_accounting = Some(ledger);
                 }
@@ -569,7 +573,7 @@ impl Simulator {
                     )?;
                     proposed.events.push((
                         fact.until.unwrap().0,
-                        0,
+                        crate::sim::Region::Completion,
                         Event::BackgroundDone {
                             operation: fact.operation.clone(),
                         },
@@ -632,9 +636,11 @@ impl Simulator {
                 let until = Self::add(issued.start, recovery)?;
                 for bank in targets {
                     proposed.banks.push((bank, BankState::Refreshing { until }));
-                    proposed
-                        .events
-                        .push((until, 0, Event::RefreshDone { bank, until }));
+                    proposed.events.push((
+                        until,
+                        crate::sim::Region::Completion,
+                        Event::RefreshDone { bank, until },
+                    ));
                 }
             }
             Command::SelfRefreshEnter => {
@@ -725,7 +731,11 @@ impl Simulator {
                     if let Some(mut ledger) = self.project_refresh_accounting(issued.start)? {
                         ledger.resume_from(fact, SimTime(issued.start))?;
                         if let Some(next) = ledger.next_deadline() {
-                            proposed.events.push((next, 4, Event::RefreshAudit));
+                            proposed.events.push((
+                                next,
+                                crate::sim::Region::Audit,
+                                Event::RefreshAudit,
+                            ));
                         }
                         proposed.refresh_accounting = Some(ledger);
                     }

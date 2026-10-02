@@ -7,7 +7,6 @@ use crate::{
     types::{SimDuration, SimTime},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,8 +72,7 @@ pub(crate) struct Alignment {
     ck: u64,
     view: AlignmentView,
     last_toggle: [Option<SimTime>; 2],
-    queue: BTreeMap<(SimTime, u8, u64), Event>,
-    sequence: u64,
+    queue: crate::sim::Kernel<Event>,
     generation: u64,
     frontier: Option<SimTime>,
 }
@@ -97,8 +95,7 @@ impl Alignment {
                 detectors,
             },
             last_toggle: [None; 2],
-            queue: BTreeMap::new(),
-            sequence: 0,
+            queue: crate::sim::Kernel::default(),
             generation: 0,
             frontier: None,
         }
@@ -113,11 +110,13 @@ impl Alignment {
         if self.frontier.is_some_and(|f| at <= f) {
             return Err("late WDQS training event".into());
         }
-        let seq = self.sequence;
-        self.sequence = seq
-            .checked_add(1)
-            .ok_or("WDQS training sequence overflow")?;
-        self.queue.insert((at, phase, seq), event);
+        let region = match phase {
+            0 => crate::sim::Region::Completion,
+            1 => crate::sim::Region::Sample,
+            2 => crate::sim::Region::Evaluate,
+            _ => crate::sim::Region::Commit,
+        };
+        self.queue.schedule(at, region, event)?;
         Ok(())
     }
     pub(crate) fn wdqs(
@@ -158,18 +157,16 @@ impl Alignment {
         Ok(())
     }
     pub(crate) fn next_output(&self) -> Option<SimTime> {
-        self.queue.iter().find_map(|((at, _, _), event)| {
+        self.queue.iter().find_map(|(key, event)| {
+            let at = &key.at;
             matches!(event, Event::Select { .. } | Event::Deliver { .. }).then_some(*at)
         })
     }
     pub(crate) fn advance(&mut self, until: SimTime) -> Result<Vec<Output>> {
         let mut outputs = vec![];
-        while self
-            .queue
-            .first_key_value()
-            .is_some_and(|((at, _, _), _)| *at <= until)
-        {
-            let ((at, _, _), event) = self.queue.pop_first().unwrap();
+        while self.queue.next_at().is_some_and(|at| at <= until) {
+            let (key, event) = self.queue.pop().expect("queue nonempty");
+            let at = key.at;
             match event {
                 Event::Wdqs { pc, sample, low } => {
                     let detector = &mut self.view.detectors[pc];

@@ -7,7 +7,6 @@ use crate::{
     types::{SimDuration, SimTime},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,8 +161,7 @@ pub(crate) struct Monitor {
     period: u64,
     view: MonitorView,
     lanes: [Lane; 2],
-    queue: BTreeMap<(SimTime, u8, u64), Event>,
-    sequence: u64,
+    queue: crate::sim::Kernel<Event>,
     generation: u64,
     frontier: Option<SimTime>,
 }
@@ -188,8 +186,7 @@ impl Monitor {
                 accumulated_at: None,
                 high: 0,
             }),
-            queue: BTreeMap::new(),
-            sequence: 0,
+            queue: crate::sim::Kernel::default(),
             generation: 0,
             frontier: None,
         }
@@ -204,12 +201,13 @@ impl Monitor {
         if self.frontier.is_some_and(|f| at <= f) {
             return Err("late DCM event".into());
         }
-        let sequence = self.sequence;
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or("DCM sequence overflow")?;
-        self.queue.insert((at, phase, sequence), event);
+        let region = match phase {
+            0 => crate::sim::Region::Completion,
+            1 => crate::sim::Region::Sample,
+            2 => crate::sim::Region::Evaluate,
+            _ => crate::sim::Region::Commit,
+        };
+        self.queue.schedule(at, region, event)?;
         Ok(())
     }
     pub(crate) fn wdqs(
@@ -273,18 +271,16 @@ impl Monitor {
         Ok(())
     }
     pub(crate) fn next_output(&self) -> Option<SimTime> {
-        self.queue.iter().find_map(|((at, _, _), e)| {
+        self.queue.iter().find_map(|(key, e)| {
+            let at = &key.at;
             matches!(e, Event::Complete { .. } | Event::Default { .. }).then_some(*at)
         })
     }
     pub(crate) fn advance(&mut self, until: SimTime) -> Result<Vec<Output>> {
         let mut outputs = vec![];
-        while self
-            .queue
-            .first_key_value()
-            .is_some_and(|((at, _, _), _)| *at <= until)
-        {
-            let ((at, _, _), event) = self.queue.pop_first().unwrap();
+        while self.queue.next_at().is_some_and(|at| at <= until) {
+            let (key, event) = self.queue.pop().expect("queue nonempty");
+            let at = key.at;
             match event {
                 Event::Wdqs { pc, sample, level } => {
                     let measuring = self.view.enabled && !self.view.completed;

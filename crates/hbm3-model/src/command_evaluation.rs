@@ -80,7 +80,6 @@ impl Simulator {
                 &self.banks,
                 &self.idle_since,
                 &self.queue,
-                self.sequence,
                 self.closed,
                 self.now,
                 &self.ids,
@@ -230,7 +229,8 @@ impl Simulator {
 
     fn assess_pending_control(&self, at: u64, out: &mut CommandDecision) {
         out.coverage.evaluated_domains.push(Domain::PendingCommands);
-        for (&(time, _, _), event) in self.queue.range(..=(at, i8::MAX, u64::MAX)) {
+        for (key, event) in self.queue.iter().take_while(|(k, _)| k.at.0 <= at) {
+            let time = key.at.0;
             let pending: Vec<_> = match event {
                 Event::Batch(batch) | Event::PinBatch(batch) => batch
                     .commands
@@ -1132,7 +1132,8 @@ impl Simulator {
         let (column, slots) = self.command_slots(&issued.command, issued.start)?;
         let end = *slots.last().ok_or("command without slots")?;
         let targets = self.affected_banks(&issued.command)?;
-        for (&(time, _, _), event) in self.queue.range(..=(end, i8::MAX, u64::MAX)) {
+        for (key, event) in self.queue.iter().take_while(|(k, _)| k.at.0 <= end) {
+            let time = key.at.0;
             let inputs: Vec<_> = match event {
                 Event::Batch(batch) => batch
                     .commands

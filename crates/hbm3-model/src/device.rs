@@ -1,4 +1,5 @@
 //! Command-mode execution with ideal logical data beats. Physical strobe timing is not modeled here.
+use crate::sim::Region;
 use crate::{
     Result,
     act::Catalog,
@@ -40,14 +41,15 @@ pub enum BankState {
     Precharging { until: u64 },
     Refreshing { until: u64 },
 }
-/// Same-time event order (SPEC section 6): an asynchronous RESET_n or supply
-/// assertion precedes every device effect of its timestamp; completions
-/// (0), mission inputs (1), decode (2), obligation audits and outputs (3) and
-/// refresh/DERR audits (4) follow; wrapper-sourced operations come last. A
+/// Same-time event order (SPEC section 6), as kernel regions: an asynchronous
+/// RESET_n or supply assertion precedes every device effect of its timestamp;
+/// completions, mission inputs (Sample), decode (Evaluate), obligation audits
+/// and outputs (Commit) and refresh/DERR audits (Audit) follow;
+/// wrapper-sourced operations come last. A
 /// same-time WRST_n assertion is resolved inside the WSP receiver, which
 /// samples no WRCK edge at a timestamp where WRST_n is LOW.
-pub(crate) const PHASE_ASYNC_RESET: i8 = -1;
-pub(crate) const PHASE_WRAPPER: i8 = 5;
+pub(crate) const PHASE_ASYNC_RESET: Region = Region::AsyncReset;
+pub(crate) const PHASE_WRAPPER: Region = Region::Wrapper;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Activate {
@@ -329,7 +331,7 @@ struct PreparedCommand {
     background: Option<crate::contracts::BackgroundFact>,
     background_exit: Option<(String, String, SimTime)>,
     banks: Vec<(BankKey, BankState)>,
-    events: Vec<(u64, i8, Event)>,
+    events: Vec<(u64, Region, Event)>,
     registers: Option<crate::registers::ModeRegisters>,
     lifecycle: Option<crate::lifecycle::Lifecycle>,
     refresh_rounds: Option<crate::refresh::RefreshRounds>,
@@ -356,8 +358,11 @@ impl PreparedCommand {
     }
     fn precharge(&mut self, bank: BankKey, until: u64) {
         self.banks.push((bank, BankState::Precharging { until }));
-        self.events
-            .push((until, 0, Event::PrechargeDone { bank, until }));
+        self.events.push((
+            until,
+            Region::Completion,
+            Event::PrechargeDone { bank, until },
+        ));
     }
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -376,8 +381,7 @@ pub struct Simulator {
     banks: BTreeMap<BankKey, BankState>,
     idle_since: BTreeMap<BankKey, u64>,
     memory: SparseMemory,
-    queue: BTreeMap<(u64, i8, u64), Event>,
-    sequence: u64,
+    queue: crate::sim::Kernel<Event>,
     closed: Option<u64>,
     now: u64,
     ids: BTreeSet<String>,
@@ -495,8 +499,7 @@ impl Simulator {
             banks: BTreeMap::new(),
             idle_since: BTreeMap::new(),
             memory: SparseMemory::default(),
-            queue: BTreeMap::new(),
-            sequence: 0,
+            queue: crate::sim::Kernel::default(),
             closed: None,
             now: 0,
             ids: BTreeSet::new(),
@@ -633,10 +636,7 @@ impl Simulator {
     }
     pub(crate) fn validate_snapshot_frontier(&self) -> Result<()> {
         if self.closed.is_some_and(|closed| closed > self.now)
-            || self
-                .queue
-                .keys()
-                .any(|(at, _, seq)| *at < self.now || *seq >= self.sequence)
+            || !self.queue.frontier_valid(SimTime(self.now))
         {
             return Err("invalid snapshot event frontier".into());
         }
@@ -662,7 +662,7 @@ impl Simulator {
         Ok(())
     }
     pub fn next_event_at(&self) -> Option<SimTime> {
-        self.queue.first_key_value().map(|(key, _)| SimTime(key.0))
+        self.queue.next_at()
     }
     pub fn inspect(&self) -> Inspection {
         Inspection {
@@ -743,13 +743,13 @@ impl Simulator {
     fn add(a: u64, b: u64) -> Result<u64> {
         a.checked_add(b).ok_or("time overflow".into())
     }
-    fn schedule(&mut self, at: u64, phase: i8, event: Event) -> Result<()> {
-        self.schedule_with_inputs(at, phase, event, None)
+    fn schedule(&mut self, at: u64, region: Region, event: Event) -> Result<()> {
+        self.schedule_with_inputs(at, region, event, None)
     }
     fn schedule_with_inputs(
         &mut self,
         at: u64,
-        phase: i8,
+        region: Region,
         event: Event,
         receipts: Option<(
             SimTime,
@@ -757,8 +757,8 @@ impl Simulator {
             crate::contracts::ControlInputSource,
         )>,
     ) -> Result<()> {
-        let next = self
-            .sequence
+        self.queue
+            .next_sequence()
             .checked_add(1)
             .ok_or("event sequence overflow")?;
         use crate::contracts::ControlInputSource as I;
@@ -795,8 +795,7 @@ impl Simulator {
                 _ => {}
             }
         }
-        self.queue.insert((at, phase, self.sequence), event);
-        self.sequence = next;
+        self.queue.schedule(SimTime(at), region, event)?;
         Ok(())
     }
     fn observe(
@@ -1637,7 +1636,7 @@ impl Simulator {
                     ..
                 },
             ] => PHASE_WRAPPER,
-            _ => 1,
+            _ => Region::Sample,
         };
         self.schedule_with_inputs(
             batch.at.0,
@@ -1717,7 +1716,7 @@ impl Simulator {
                 row: act.address.row,
             },
         };
-        self.schedule(complete, 2, Event::Decode(issued))?;
+        self.schedule(complete, Region::Evaluate, Event::Decode(issued))?;
         for i in 0..3 {
             self.slots.insert(
                 (false, act.start_rise.0 + i * (self.ck() / 2)),
@@ -1811,7 +1810,7 @@ impl Simulator {
         };
         self.schedule_with_inputs(
             column.decode_complete.0,
-            2,
+            Region::Evaluate,
             Event::Decode(issued),
             Some((
                 column.start_rise,
@@ -1896,7 +1895,7 @@ impl Simulator {
                 command,
             },
         );
-        self.schedule(decoded.0, 2, Event::Decode(issued))?;
+        self.schedule(decoded.0, Region::Evaluate, Event::Decode(issued))?;
         for slot in [start.0, decoded.0] {
             self.slots.insert(
                 (false, slot),
@@ -1955,7 +1954,11 @@ impl Simulator {
         };
         self.schedule(
             at.0,
-            if asynchronous { PHASE_ASYNC_RESET } else { 1 },
+            if asynchronous {
+                PHASE_ASYNC_RESET
+            } else {
+                Region::Sample
+            },
             Event::SampledInitialization { at, input },
         )?;
         self.ids.insert(id);
@@ -1984,7 +1987,7 @@ impl Simulator {
         if self.stopped || self.closed.is_some_and(|t| at.0 <= t) {
             return Err("sampled data at closed frontier".into());
         }
-        self.schedule(at.0, 1, Event::SampledWrites { at, beats })
+        self.schedule(at.0, Region::Sample, Event::SampledWrites { at, beats })
     }
     pub(crate) fn enqueue_sampled_parities(
         &mut self,
@@ -1994,7 +1997,7 @@ impl Simulator {
         if self.stopped || self.closed.is_some_and(|t| at.0 <= t) {
             return Err("sampled parity at closed frontier".into());
         }
-        self.schedule(at.0, 1, Event::SampledParities { at, inputs })
+        self.schedule(at.0, Region::Sample, Event::SampledParities { at, inputs })
     }
     pub(crate) fn enqueue_ecc_reads(
         &mut self,
@@ -2013,7 +2016,7 @@ impl Simulator {
         for outcome in &outcomes {
             outcome.validate()?;
         }
-        self.schedule(at.0, 1, Event::EccReads(outcomes))
+        self.schedule(at.0, Region::Sample, Event::EccReads(outcomes))
     }
     fn receive_ecc_reads(
         &mut self,
@@ -2090,20 +2093,14 @@ impl Simulator {
         if at.0 < self.now || self.closed.is_some_and(|t| at.0 < t) {
             return Err("cannot run backwards".into());
         }
-        while self
-            .queue
-            .first_key_value()
-            .is_some_and(|(k, _)| k.0 <= at.0)
-        {
-            let ((time, phase, _), event) = self.queue.pop_first().unwrap();
+        while self.queue.next_at().is_some_and(|t| t.0 <= at.0) {
+            let (key, event) = self.queue.pop().expect("queue nonempty");
+            let time = key.at.0;
             let mut events = vec![event];
-            if phase == 2 {
-                while self
-                    .queue
-                    .first_key_value()
-                    .is_some_and(|(k, _)| k.0 == time && k.1 == phase)
-                {
-                    events.push(self.queue.pop_first().unwrap().1);
+            // A decode region is one group: its commands share one snapshot.
+            if key.region == Region::Evaluate {
+                while let Some(peer) = self.queue.pop_peer(&key) {
+                    events.push(peer);
                 }
             }
             self.now = time;
@@ -2215,7 +2212,7 @@ impl Simulator {
             let backup = self.clone();
             let result = (|| {
                 input_result?;
-                if phase == 2 {
+                if key.region == Region::Evaluate {
                     let commands = events
                         .into_iter()
                         .map(|event| match event {
@@ -2241,6 +2238,7 @@ impl Simulator {
             }
         }
         self.closed = Some(at.0);
+        self.queue.seal(at);
         self.now = at.0;
         self.contracts
             .retire_completed(SimTime(at.0.saturating_sub(self.ck())));
@@ -2284,7 +2282,7 @@ impl Simulator {
                 self.ecs.rollover(SimTime(self.now), config)?;
                 self.sync_ecs_log();
                 if let Some(next) = self.ecs.next_period() {
-                    self.schedule(next.0, 0, Event::EcsPeriod)?;
+                    self.schedule(next.0, Region::Completion, Event::EcsPeriod)?;
                 }
                 self.observe(
                     "EcsCounterPeriod",
@@ -2336,7 +2334,7 @@ impl Simulator {
                     return Err(Failure::refresh(violations));
                 }
                 if let Some(next) = accounting.next_deadline() {
-                    self.schedule(next, 4, Event::RefreshAudit)
+                    self.schedule(next, Region::Audit, Event::RefreshAudit)
                         .map_err(Failure::internal)?;
                 }
                 Ok(())
@@ -2892,7 +2890,7 @@ impl Simulator {
         if let Some(deadline) = self.test_port.channel_id_output.deadline
             && previous_output_deadline != Some(deadline)
         {
-            self.schedule(deadline.0, 0, Event::ChannelIdOutput)?;
+            self.schedule(deadline.0, Region::Completion, Event::ChannelIdOutput)?;
         }
         self.observe(
             "TestPortEvent",
@@ -3013,7 +3011,7 @@ impl Simulator {
                     },
                 );
             }
-            self.schedule(complete, 2, Event::Decode(issued))?;
+            self.schedule(complete, Region::Evaluate, Event::Decode(issued))?;
         }
         Ok(())
     }
@@ -3431,7 +3429,8 @@ impl Simulator {
             n.checked_add(p.events.len() as u64)
                 .ok_or_else(|| Failure::internal("event count overflow"))
         })?;
-        self.sequence
+        self.queue
+            .next_sequence()
             .checked_add(count)
             .ok_or_else(|| Failure::internal("event sequence overflow"))?;
         for (issued, prepared) in commands.into_iter().zip(prepared) {
@@ -3580,8 +3579,8 @@ impl Simulator {
                         let end = Self::add(start, self.ck())?;
                         self.derr_windows
                             .insert((plan.id.clone(), group), (start, end));
-                        self.schedule(start, 4, Event::DerrBoundary)?;
-                        self.schedule(end, 4, Event::DerrBoundary)?;
+                        self.schedule(start, Region::Audit, Event::DerrBoundary)?;
+                        self.schedule(end, Region::Audit, Event::DerrBoundary)?;
                     }
                 }
             }
@@ -3614,7 +3613,7 @@ impl Simulator {
             if let Some(accounting) = self.project_refresh_accounting(self.now)?
                 && let Some(next) = accounting.next_deadline()
             {
-                self.schedule(next, 4, Event::RefreshAudit)?;
+                self.schedule(next, Region::Audit, Event::RefreshAudit)?;
             }
         }
         self.synchronize_ecs_scan()?;
@@ -3718,7 +3717,11 @@ impl Simulator {
         // preserve the independently committed AP completion (Table 33 note 8).
         let until = explicit_until.max(self.contracts.pending_close_until(bank).unwrap_or(0));
         self.banks.insert(bank, BankState::Precharging { until });
-        self.schedule(until, 0, Event::PrechargeDone { bank, until })
+        self.schedule(
+            until,
+            Region::Completion,
+            Event::PrechargeDone { bank, until },
+        )
     }
     fn prepare_decode(&self, issued: Issued) -> ExecutionResult<PreparedCommand> {
         let (decision, mut prepared) =
@@ -3808,7 +3811,7 @@ impl Simulator {
                 for (&fact, value) in &plan.facts {
                     prepared.events.push((
                         value.at.0,
-                        0,
+                        Region::Completion,
                         Event::Milestone {
                             operation: plan.id.clone(),
                             fact,
@@ -3818,7 +3821,7 @@ impl Simulator {
                 for obligation in &plan.obligations {
                     prepared.events.push((
                         obligation.at.0,
-                        3,
+                        Region::Commit,
                         Event::ObligationDue {
                             operation: plan.id.clone(),
                             index: obligation.index,
@@ -4011,7 +4014,7 @@ impl Simulator {
             let ledger =
                 crate::refresh::RefreshAccounting::new(epoch, config.interval.value, keys)?;
             if let Some(deadline) = ledger.next_deadline() {
-                self.schedule(deadline, 4, Event::RefreshAudit)?;
+                self.schedule(deadline, Region::Audit, Event::RefreshAudit)?;
             }
             self.refresh_accounting = Some(ledger);
             self.observe(
@@ -4423,7 +4426,7 @@ mod response_tests {
                 // runs after the legitimate beat0 at the same timestamp.
                 s.schedule(
                     104 * CK,
-                    3,
+                    Region::Commit,
                     Event::ObligationDue {
                         operation: if unknown_operation {
                             "nonexistent"

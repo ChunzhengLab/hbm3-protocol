@@ -21,7 +21,7 @@ impl Simulator {
         if self.closed.is_some_and(|closed| at.0 <= closed) || at.0 < self.now || self.stopped {
             return Err("closed timestamp or stopped ECS session".into());
         }
-        self.schedule(at.0, 1, Event::EcsCycles(cycles))
+        self.schedule(at.0, crate::sim::Region::Sample, Event::EcsCycles(cycles))
     }
     pub(super) fn receive_ecs_cycles(
         &mut self,
@@ -134,7 +134,7 @@ impl Simulator {
         self.queue
             .retain(|_, event| !matches!(event, Event::EcsPeriod));
         if let Some(next) = self.ecs.next_period() {
-            self.schedule(next.0, 0, Event::EcsPeriod)?;
+            self.schedule(next.0, crate::sim::Region::Completion, Event::EcsPeriod)?;
         }
         self.sync_ecs_log();
         for cycle in cycles {
@@ -212,7 +212,11 @@ impl Simulator {
                 None,
                 None,
             );
-            self.schedule(deadline.0, 4, Event::EcsScanDue { scan: id })?;
+            self.schedule(
+                deadline.0,
+                crate::sim::Region::Audit,
+                Event::EcsScanDue { scan: id },
+            )?;
         }
         Ok(())
     }

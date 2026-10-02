@@ -282,6 +282,8 @@ fn cem_disabled_keeps_array_and_missing_corrected_data_is_unknown() {
 fn threshold_current_previous_period_scope_and_log_priority_are_independent() {
     let mut s = seeded();
     result(&mut s, 100, "a", Severity::Ces, Some(data(200)), 0);
+    assert_eq!(s.inspect().ecs.counters[0].current, 1);
+    assert!(s.inspect().ecs.logs[0].is_none()); // ERRCNT == ERRTH is filtered.
     result(&mut s, 200, "b", Severity::Ces, Some(data(300)), 0);
     assert_eq!(s.inspect().ecs.logs[0].as_ref().unwrap().cycle, "b");
     result(&mut s, 300, "c", Severity::Cem, Some(data(400)), 0);

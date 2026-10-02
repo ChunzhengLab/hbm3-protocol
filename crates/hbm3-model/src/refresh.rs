@@ -30,6 +30,9 @@ impl RoundViolation {
 }
 impl RefreshRounds {
     pub fn assess_barrier(&self, bank: BankKey, at: u64) -> Option<RoundViolation> {
+        // R.1-12: select Table 35 notes 3/4's per-SID round scope.
+        // Sections 6.3.2.6/7 leave the following SID unqualified; the
+        // choice and its cross-SID permission are recorded in JEDEC-REVIEW.
         let round = self.rounds.get(&(bank.pc, bank.sid))?;
         (at < round.barrier).then_some(RoundViolation {
             bank,

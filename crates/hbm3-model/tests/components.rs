@@ -16,6 +16,19 @@ fn config_rejects_missing_units_source_and_unsupported_features() {
     let mut c = config();
     c.timings.remove(&Timing::RcdRead);
     assert!(c.validate().unwrap_err().contains("missing"));
+    // R.1-15: this profile contract requires an explicitly quantified tRTP;
+    // neither an absent value nor an unreviewed analog-unit interpretation
+    // silently acquires the Table 93 blank minimum or a tRTPL default.
+    let mut c = config();
+    c.timings.remove(&Timing::Rtp);
+    assert!(
+        c.validate()
+            .unwrap_err()
+            .contains("missing required timing Rtp")
+    );
+    let mut c = config();
+    c.timings.get_mut(&Timing::Rtp).unwrap().unit = Unit::Fs;
+    assert!(c.validate().unwrap_err().contains("incorrect unit for Rtp"));
     let mut c = config();
     c.timings.get_mut(&Timing::Rp).unwrap().unit = Unit::CkCycles;
     assert!(c.validate().unwrap_err().contains("unit"));

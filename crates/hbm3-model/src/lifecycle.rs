@@ -140,9 +140,12 @@ impl Lifecycle {
                 next.cattrip = false;
                 next.reset_n_at.get_or_insert(at);
             }
-            InitAction::FunctionalReset { wrst_low } => {
-                if self.state == InitState::Unpowered || !wrst_low {
-                    return Err("functional reset requires stable power and IEEE port reset".into());
+            InitAction::FunctionalReset { .. } => {
+                // R.1-6: Figure 5 and section 13.5.3 keep the wrapper
+                // independent. Section 4's blanket port-reset prerequisite
+                // does not override the stable-power reset sequence.
+                if self.state == InitState::Unpowered {
+                    return Err("functional reset requires stable power".into());
                 }
                 next.begin_functional_reset(at)?;
                 next.reset_n_at.get_or_insert(at);

@@ -288,6 +288,34 @@ fn multibit_symbol_classification_is_vendor_evidence_and_ue_return_is_not_assume
         }
     }
 }
+
+#[test]
+fn ue_can_return_explicit_vendor_data_without_assuming_the_written_vector() {
+    // R.1-20: Table 62 leaves UE data unspecified. Only supplied vendor
+    // output can make those bits known; section 6.9.6 step 3A is not a
+    // guaranteed echo of the injected error vector.
+    let mut s = Simulator::new(config().validate().unwrap());
+    enter(&mut s, false, true);
+    let mut vector = baseline(false);
+    vector[1].value = 3;
+    write(&mut s, 12, "w", 0, vector, None);
+    read(&mut s, 26, "r", 0);
+    let mut returned = baseline(false);
+    for (i, beat) in returned.iter_mut().enumerate() {
+        beat.value = 0x100 + i as u32;
+    }
+    supply(&mut s, 29, "r", Severity::Ue, Some(returned), None);
+    s.run_until(SimTime(60 * CK)).unwrap();
+    let observations = s.drain_observations();
+    let reads: Vec<_> = observations
+        .iter()
+        .filter(|o| o.kind == "ReadBeatProduced")
+        .collect();
+    assert_eq!(reads.len(), 8);
+    for (observation, expected) in reads.into_iter().zip(returned) {
+        assert_eq!(observation.beat, Some(expected));
+    }
+}
 #[test]
 fn engine_test_ignores_errth_but_rejects_inconsistent_vendor_outcomes() {
     let mut s = Simulator::new(config().validate().unwrap());

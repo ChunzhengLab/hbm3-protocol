@@ -2164,9 +2164,15 @@ impl Simulator {
                 | crate::lifecycle::InitAction::FunctionalReset { .. }
         ) {
             self.test_port.reset_required = None;
-            // Physical WRST_n has its own sampled, asynchronous port event.
-            // A normalized control action represents both signals instead.
-            if !physical {
+            // Physical WRST_n has its own asynchronous port event. For
+            // normalized input only an explicitly asserted WRST_n resets
+            // the port; external RESET_n alone must preserve its WDRs.
+            let wrapper_reset = matches!(
+                action,
+                crate::lifecycle::InitAction::PowerStable { .. }
+                    | crate::lifecycle::InitAction::FunctionalReset { wrst_low: true }
+            );
+            if !physical && wrapper_reset {
                 if self.test_port.hbm_reset {
                     self.lifecycle.test_reset(self.now, false)?;
                 }

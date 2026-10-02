@@ -108,3 +108,43 @@ fn matching_drivers_still_contend_and_release_preserves_controller_drive() {
     );
     b.advance(SimTime(2), &[], &[]).unwrap();
 }
+
+#[test]
+fn channel_identification_affects_bidirectional_dword_pins_and_keeps_outputs_default() {
+    // R.1-31: section 13.5.9 / Table 118, rather than Table 108's
+    // unqualified "All TX" description. No full port/channel claim.
+    let mut bus = ReadPinBus::new().unwrap();
+    for (at, high) in [(0, true), (1, false)] {
+        let snapshot = bus
+            .advance(
+                SimTime(at),
+                &[],
+                &[ReadPinAction::ChannelIdentification(high)],
+            )
+            .unwrap();
+        // RD repair lanes are not instantiated by this bus. Cover the
+        // implemented pins, without vacuous claims about missing lanes.
+        for (prefix, count) in [("DQ", 32), ("DBI", 4), ("ECC", 2), ("SEV", 2), ("DPAR", 1)] {
+            assert_eq!(
+                snapshot
+                    .pins
+                    .keys()
+                    .filter(|name| name.starts_with(prefix))
+                    .count(),
+                count
+            );
+            for (name, pin) in &snapshot.pins {
+                if name.starts_with(prefix) && !name.starts_with("RDQS") {
+                    assert_eq!(
+                        pin.value,
+                        if high { Logic::One } else { Logic::Z },
+                        "{name}"
+                    );
+                }
+            }
+        }
+        assert_eq!(snapshot.pins["RDQS_t"].value, Logic::Zero);
+        assert_eq!(snapshot.pins["RDQS_c"].value, Logic::One);
+        assert_eq!(snapshot.pins["DERR"].value, Logic::Zero);
+    }
+}

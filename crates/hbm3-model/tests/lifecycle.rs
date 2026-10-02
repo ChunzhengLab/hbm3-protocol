@@ -283,3 +283,43 @@ fn refresh_accounting_starts_at_ready_not_power_stabilization() {
             .contains("refresh obligation")
     );
 }
+
+#[test]
+fn functional_reset_retains_cattrip_with_either_wrst_level_but_powerup_clears_it() {
+    // R.1-7: section 4.3 / Figure 5 and section 6.6.2 override the
+    // power-up-only CATTRIP LOW language in Table 7 and section 4.1.
+    for wrst_low in [false, true] {
+        let mut l = Lifecycle::new(true);
+        l.latch_cattrip();
+        l.apply(0, &InitAction::FunctionalReset { wrst_low }, CK, 10 * CK)
+            .unwrap();
+        l.apply(CK, &InitAction::ClockStatic, CK, 10 * CK).unwrap();
+        l.apply(1000 * CK, &InitAction::ReleaseReset, CK, 10 * CK)
+            .unwrap();
+        assert!(l.cattrip());
+        assert_eq!(l.state(), InitState::PrechargedPowerDown);
+    }
+    let mut cold = Lifecycle::new(false);
+    cold.latch_cattrip();
+    assert!(
+        cold.apply(
+            0,
+            &InitAction::FunctionalReset { wrst_low: false },
+            CK,
+            10 * CK
+        )
+        .is_err()
+    );
+    assert!(cold.cattrip());
+    cold.apply(
+        0,
+        &InitAction::PowerStable {
+            reset_low: true,
+            wrst_low: true,
+        },
+        CK,
+        10 * CK,
+    )
+    .unwrap();
+    assert!(!cold.cattrip());
+}

@@ -42,6 +42,101 @@ fn actual_powerup_and_mbist_reset_recovery_trace_replay_exactly() {
 fn physical_mbist_hbm_reset_recovery_trace_replays_exactly() {
     check_replays(&[("pin-mbist-hbm-reset-rw", "synthetic-pin-initialization")]);
 }
+
+#[test]
+fn external_reset_with_wrst_high_preserves_read_prefix_and_replays_exactly() {
+    // Figure 5 / R.1-6: keep the wrapper in BYPASS and WRST_n HIGH.
+    // RESET_n alone cancels the unfinished READ at its actual time.
+    const RESET: u64 = 443_250_000;
+    const END: u64 = 444_000_000;
+    let dir = std::env::temp_dir().join(format!("hbm3-independent-reset-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let text = fs::read_to_string(root().join("scenarios/pin-wsp-mbist.jsonl")).unwrap();
+    let mut lines = text.lines();
+    let mut header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    header["until_fs"] = END.into();
+    let mut records = vec![header];
+    for line in lines {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        let at = record["at"].as_u64().unwrap();
+        if at > END {
+            continue;
+        }
+        let drives = record["drives"].as_array_mut().unwrap();
+        for drive in drives.iter_mut() {
+            if drive["pin"] == "WSI" {
+                drive["value"] = "Zero".into();
+            }
+        }
+        if at == 0 {
+            drives.push(serde_json::json!({"pin":"RESET_n","driver":"Controller","value":"One"}));
+        }
+        if at == RESET {
+            drives.retain(|drive| !drive["pin"].as_str().unwrap().starts_with("WDQS"));
+            for (pin, value) in [("RESET_n", "Zero"), ("CK_t", "X"), ("CK_c", "X")] {
+                drives.push(serde_json::json!({"pin":pin,"driver":"Controller","value":value}));
+            }
+        }
+        records.push(record);
+    }
+    let input = dir.join("input.jsonl");
+    let trace = dir.join("trace.jsonl");
+    let profile = root().join("profiles/synthetic-pin-initialization.json");
+    fs::write(
+        &input,
+        records.iter().map(|r| format!("{r}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let original = invoke(
+        &[
+            "run-pins",
+            input.to_str().unwrap(),
+            "--profile",
+            profile.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(
+        original.status.success(),
+        "{}",
+        String::from_utf8_lossy(&original.stderr)
+    );
+    let rows = rows(&original);
+    assert_eq!(rows.last().unwrap()["success"], true);
+    assert_eq!(rows.last().unwrap()["initialization"], "ResetHeld");
+    let reads: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["kind"] == "ReadBeatProduced")
+        .collect();
+    assert_eq!(reads.len(), 6);
+    assert!(
+        reads
+            .iter()
+            .all(|r| r["event"]["at"].as_u64().unwrap() < RESET)
+    );
+    fs::write(&trace, &original.stdout).unwrap();
+    let replay = invoke(
+        &[
+            "replay",
+            input.to_str().unwrap(),
+            "--profile",
+            profile.to_str().unwrap(),
+            "--expect",
+            trace.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.stdout).unwrap()["verified"],
+        true
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
 fn check_replays(cases: &[(&str, &str)]) {
     let dir = std::env::temp_dir().join(format!(
         "hbm3-init-replay-{}-{}",

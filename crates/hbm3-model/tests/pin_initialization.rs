@@ -441,74 +441,80 @@ fn pending_reset_pdx_mrs_and_automatic_ready_survive_binary_snapshot() {
 }
 #[test]
 fn asynchronous_reset_preempts_same_time_read_and_ignores_invalid_mission_clock() {
-    let text = include_str!("../../../scenarios/pin-wsp-mbist.jsonl");
-    let mut e: Events = text
-        .lines()
-        .skip(1)
-        .map(|l| {
-            let i: Input = serde_json::from_str(l).unwrap();
-            (i.at.0, i)
-        })
-        .collect();
-    for i in e.values_mut() {
-        for d in &mut i.drives {
-            if d.pin == "WSI" {
-                d.value = Logic::Zero;
+    // Figure 5 keeps WRST_n independent of external RESET_n.
+    for reset_wrapper in [false, true] {
+        let text = include_str!("../../../scenarios/pin-wsp-mbist.jsonl");
+        let mut e: Events = text
+            .lines()
+            .skip(1)
+            .map(|l| {
+                let i: Input = serde_json::from_str(l).unwrap();
+                (i.at.0, i)
+            })
+            .collect();
+        for i in e.values_mut() {
+            for d in &mut i.drives {
+                if d.pin == "WSI" {
+                    d.value = Logic::Zero;
+                }
             }
         }
-    }
-    let reset = 443 * NS + 250_000;
-    e.get_mut(&reset)
-        .unwrap()
-        .drives
-        .retain(|d| !d.pin.starts_with("WDQS"));
-    let drive = |p: &str, v: Logic| PinDrive {
-        pin: p.into(),
-        driver: hbm3_model::pins::Driver::Controller,
-        value: v,
-    };
-    e.get_mut(&0)
-        .unwrap()
-        .drives
-        .push(drive("RESET_n", Logic::One));
-    e.entry(442 * NS)
-        .or_insert(Input {
-            at: SimTime(442 * NS),
-            drives: vec![],
-            power_stable: false,
-        })
-        .drives
-        .push(drive("WRST_n", Logic::Zero));
-    e.get_mut(&reset).unwrap().drives.extend([
-        drive("RESET_n", Logic::Zero),
-        drive("CK_t", Logic::X),
-        drive("CK_c", Logic::X),
-    ]);
-    let c: Config = serde_json::from_str(include_str!(
-        "../../../profiles/synthetic-pin-initialization.json"
-    ))
-    .unwrap();
-    let mut s = session(c);
-    let mut log = Log::default();
-    run(&mut s, e, 444 * NS, &mut log).unwrap();
-    assert_eq!(s.inspect_core().initialization, InitState::ResetHeld);
-    let read: Vec<_> = log
-        .observations
-        .iter()
-        .filter(|o| o.kind == "ReadBeatProduced")
-        .collect();
-    assert_eq!(read.len(), 6);
-    assert!(read.iter().all(|o| o.at.0 < reset));
-    assert!(
-        s.inspect_core()
-            .operations
+        let reset = 443 * NS + 250_000;
+        e.get_mut(&reset)
+            .unwrap()
+            .drives
+            .retain(|d| !d.pin.starts_with("WDQS"));
+        let drive = |p: &str, v: Logic| PinDrive {
+            pin: p.into(),
+            driver: hbm3_model::pins::Driver::Controller,
+            value: v,
+        };
+        e.get_mut(&0)
+            .unwrap()
+            .drives
+            .push(drive("RESET_n", Logic::One));
+        if reset_wrapper {
+            e.entry(442 * NS)
+                .or_insert(Input {
+                    at: SimTime(442 * NS),
+                    drives: vec![],
+                    power_stable: false,
+                })
+                .drives
+                .push(drive("WRST_n", Logic::Zero));
+        }
+        e.get_mut(&reset).unwrap().drives.extend([
+            drive("RESET_n", Logic::Zero),
+            drive("CK_t", Logic::X),
+            drive("CK_c", Logic::X),
+        ]);
+        let c: Config = serde_json::from_str(include_str!(
+            "../../../profiles/synthetic-pin-initialization.json"
+        ))
+        .unwrap();
+        let mut s = session(c);
+        let mut log = Log::default();
+        run(&mut s, e, 444 * NS, &mut log).unwrap();
+        assert_eq!(s.inspect_core().initialization, InitState::ResetHeld);
+        assert_eq!(s.inspect_core().test_port.reset_asserted, reset_wrapper);
+        let read: Vec<_> = log
+            .observations
             .iter()
-            .filter(|o| !o.is_write())
-            .all(|o| o
-                .cancellation
-                .as_ref()
-                .is_some_and(|c| c.0 == SimTime(reset)))
-    );
+            .filter(|o| o.kind == "ReadBeatProduced")
+            .collect();
+        assert_eq!(read.len(), 6);
+        assert!(read.iter().all(|o| o.at.0 < reset));
+        assert!(
+            s.inspect_core()
+                .operations
+                .iter()
+                .filter(|o| !o.is_write())
+                .all(|o| o
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|c| c.0 == SimTime(reset)))
+        );
+    }
 }
 
 #[test]

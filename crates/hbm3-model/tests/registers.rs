@@ -1,6 +1,7 @@
 use hbm3_model::{
     config::{Config, Evidence, EvidenceKind, MrsConfig, Parameter, Unit},
-    device::{BankKey, Command, CommandInput, InputBatch, Simulator},
+    device::{BankKey, Command, CommandInput, InputBatch, Simulator, WriteInput},
+    memory::Beat,
     registers::ModeRegisters,
     types::SimTime,
 };
@@ -208,4 +209,175 @@ fn row_command_on_mrs_falling_edge_is_rejected() {
             .unwrap_err()
             .contains("full row command cycle")
     );
+}
+
+#[test]
+fn mrs_uses_tmrd_while_nops_are_exempt_from_tmod() {
+    // R.1-1: section 6.3.3.4 and Annex A's tWRMRS/MRS update take
+    // precedence over section 5's broad ban on subsequent operations.
+    for (next, allowed) in [(3, false), (4, true)] {
+        let mut s = Simulator::new(config().validate().unwrap());
+        issue(
+            &mut s,
+            0,
+            "first",
+            Command::ModeRegisterSet {
+                address: 2,
+                value: 8,
+            },
+        );
+        issue(&mut s, CK, "rnop", Command::RowNop);
+        issue(&mut s, 2 * CK, "cnop", Command::ColumnNop);
+        issue(
+            &mut s,
+            next * CK,
+            "next",
+            Command::ModeRegisterSet {
+                address: 2,
+                value: 9,
+            },
+        );
+        let result = s.run_until(SimTime((next + 1) * CK));
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        assert_eq!(
+            s.mode_register(2).unwrap(),
+            Some(if allowed { 9 } else { 8 })
+        );
+        if !allowed {
+            assert!(result.unwrap_err().contains("MRS timing"));
+        }
+    }
+}
+
+#[test]
+fn tppd_restricts_table32_permission_only_within_the_same_pc() {
+    // Table 32 is encoding permission, not an exemption from the 2 nCK
+    // same-PC tPPD in Table 93 and section 6.3.2.3.
+    for (pc, delay, allowed) in [
+        (0, CK / 2, false),
+        (0, CK, false),
+        (0, 2 * CK, true),
+        (1, CK / 2, true),
+    ] {
+        let mut s = Simulator::new(config().validate().unwrap());
+        issue(&mut s, 0, "pre0", Command::Precharge { bank: b(0) });
+        s.run_until(SimTime(0)).unwrap();
+        let candidate = CommandInput {
+            id: "pre1".into(),
+            command: Command::Precharge {
+                bank: BankKey {
+                    pc,
+                    bank: 1,
+                    ..b(0)
+                },
+            },
+        };
+        let q = s.evaluate(SimTime(delay), &candidate).unwrap();
+        assert_eq!(
+            q.decision.status == hbm3_model::decision::DecisionStatus::Allowed,
+            allowed
+        );
+        if !allowed {
+            assert!(
+                q.decision
+                    .timing
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "Ppd" && v.reference_ids.iter().any(|id| id == "pre0"))
+            );
+            assert_eq!(q.decision.conditional_earliest_start, Some(SimTime(2 * CK)));
+        }
+        issue(&mut s, delay, &candidate.id, candidate.command);
+        let result = s.run_until(SimTime(delay + CK));
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+    }
+}
+
+#[test]
+fn mrs_needs_both_read_and_write_recovery_even_after_banks_become_idle() {
+    // R.1-1: section 6.3.3.4 adds the WRITE condition missing from section 5.
+    for write in [false, true] {
+        for (at, allowed) in [(111, false), (112, true)] {
+            let mut c = config();
+            let mrs = c.mrs.as_mut().unwrap();
+            mrs.read_to_mrs.value = 100 * CK;
+            mrs.write_to_mrs.value = 100 * CK;
+            let mut s = Simulator::new(c.validate().unwrap());
+            issue(&mut s, 0, "act", Command::Activate { bank: b(1), row: 7 });
+            issue(
+                &mut s,
+                12 * CK,
+                "data",
+                if write {
+                    Command::Write {
+                        bank: b(1),
+                        column: 0,
+                    }
+                } else {
+                    Command::Read {
+                        bank: b(1),
+                        column: 0,
+                    }
+                },
+            );
+            if write {
+                for index in 0..8 {
+                    s.enqueue_batch(InputBatch {
+                        at: SimTime(16 * CK + u64::from(index) * CK / 4),
+                        commands: vec![],
+                        writes: vec![WriteInput {
+                            transfer: "data".into(),
+                            index,
+                            beat: Beat {
+                                value: u32::from(index),
+                                known_mask: u32::MAX,
+                                ..Default::default()
+                            },
+                        }],
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                        parities: vec![],
+                    })
+                    .unwrap();
+                }
+            }
+            issue(&mut s, 30 * CK, "pre", Command::Precharge { bank: b(1) });
+            issue(
+                &mut s,
+                at * CK,
+                "mrs",
+                Command::ModeRegisterSet {
+                    address: 2,
+                    value: 8,
+                },
+            );
+            let result = s.run_until(SimTime((at + 1) * CK));
+            assert_eq!(result.is_ok(), allowed, "write={write}: {result:?}");
+            assert_eq!(
+                s.mode_register(2).unwrap(),
+                Some(if allowed { 8 } else { 6 })
+            );
+        }
+    }
+}
+
+#[test]
+fn bank_groups_are_always_effective_without_a_mode_register_enable() {
+    // R.1-16: section 3.2.1 / Tables 5/6 define the groups unconditionally;
+    // the disabled branch in Figures 37/41/42/43 has no selectable MR bit.
+    for (bank, at, allowed) in [(1, 2, false), (1, 4, true), (4, 2, true)] {
+        let mut s = Simulator::new(config().validate().unwrap());
+        issue(&mut s, 0, "a0", Command::Activate { bank: b(0), row: 7 });
+        issue(
+            &mut s,
+            at * CK,
+            "a1",
+            Command::Activate {
+                bank: BankKey { bank, ..b(0) },
+                row: 7,
+            },
+        );
+        let result = s.run_until(SimTime((at + 1) * CK));
+        assert_eq!(result.is_ok(), allowed, "bank={bank}: {result:?}");
+    }
 }

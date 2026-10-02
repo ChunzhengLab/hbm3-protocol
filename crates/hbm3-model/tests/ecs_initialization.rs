@@ -96,6 +96,9 @@ fn preinitialized_mode_is_explicit_and_before_first_ecs_changes_remain_legal() {
 #[test]
 fn initialization_cannot_complete_without_explicit_mr9() {
     let mut s = awaiting();
+    // R.1-26: Table 21 has no ECSCEM default; Table 55's broad heading
+    // must not silently initialize an unprogrammed MR9 to zero.
+    assert_eq!(s.mode_register(9).unwrap(), None);
     issue(
         &mut s,
         FIRST + 40 * CK,

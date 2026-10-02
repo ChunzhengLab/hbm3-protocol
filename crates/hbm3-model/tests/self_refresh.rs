@@ -133,3 +133,30 @@ fn entry_requires_both_pcs_precharged_and_exit_min_stay() {
             .contains("minimum self refresh")
     );
 }
+
+#[test]
+fn sre_requires_tmod_even_when_idle_and_read_conditions_are_already_satisfied() {
+    // R.1-18: the requirements in Figure 56 are conjunctive. The
+    // "or" in section 6.3.4.2 is not permission to skip tMOD.
+    let mut c = config();
+    let mrs: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-mrs.json")).unwrap();
+    c.features.push("mrs".into());
+    c.mrs = mrs.mrs;
+    for (at, allowed) in [(9, false), (10, true)] {
+        let mut s = Simulator::new(c.clone().validate().unwrap());
+        issue(
+            &mut s,
+            0,
+            "mrs",
+            Command::ModeRegisterSet {
+                address: 6,
+                value: 0x12,
+            },
+        );
+        issue(&mut s, at, "sre", Command::SelfRefreshEnter);
+        let result = s.run_until(SimTime(at * CK));
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        assert_eq!(s.inspect().self_refresh, allowed);
+    }
+}

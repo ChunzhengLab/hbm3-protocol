@@ -298,6 +298,55 @@ fn rfm_obeys_last_refpb_round_barrier_and_other_pc_remains_available() {
     );
     s.run_until(SimTime(330 * CK)).unwrap();
 }
+
+#[test]
+fn completed_refpb_round_barrier_is_per_sid_for_refpb_and_rfm() {
+    // R.1-12: explicitly choose Table 35 notes 3/4 over the unqualified
+    // sentence in sections 6.3.2.6/7. A fresh SID retains tRREFD, not the
+    // completed SID's tRFCpb barrier. Exercise the actual execution path.
+    let mut c = config();
+    c.density_code = "0010".into();
+    let mut ccdr = c.timings[&hbm3_model::config::Timing::CcdShort].clone();
+    ccdr.value = 3;
+    c.timings
+        .insert(hbm3_model::config::Timing::CcdReadSid, ccdr);
+    for management in [false, true] {
+        for (sid, at, allowed) in [(0, 304, false), (0, 310, true), (1, 304, true)] {
+            let mut s = Simulator::new(c.clone().validate().unwrap());
+            for n in 0..16 {
+                issue(
+                    &mut s,
+                    n * 20,
+                    &format!("ref{n}"),
+                    Command::RefreshBank {
+                        bank: bank(0, n as u8),
+                    },
+                );
+            }
+            s.run_until(SimTime(300 * CK)).unwrap();
+            let target = BankKey { sid, ..bank(0, 0) };
+            let command = if management {
+                Command::RefreshManagementBank { bank: target }
+            } else {
+                Command::RefreshBank { bank: target }
+            };
+            let q = s
+                .evaluate(SimTime(at * CK), &input("next", command.clone()))
+                .unwrap();
+            assert_eq!(q.decision.status == DecisionStatus::Allowed, allowed);
+            if !allowed {
+                assert!(q.decision.blockers.iter().any(|b| matches!(&b.evidence, Evidence::RefreshRound(v) if v.waiting_for_completion && v.barrier == 310 * CK)));
+            }
+            issue(&mut s, at, "next", command);
+            let result = s.run_until(SimTime((at + 1) * CK));
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "sid={sid} management={management}: {result:?}"
+            );
+        }
+    }
+}
 #[test]
 fn self_refresh_reset_requires_the_declared_duration_and_snapshot_is_stable() {
     for (stay, expected) in [(199, 5), (200, 0)] {

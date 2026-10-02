@@ -93,10 +93,12 @@ impl PinInitialization {
         } else if let Some(level) = reset.known() {
             if Some(level) != self.reset_level {
                 if !level {
-                    if self.state == InitState::Unpowered || wrst != Logic::Zero {
-                        return Err("physical functional reset requires stable power and WRST_n LOW; section 4.3".into());
+                    if self.state == InitState::Unpowered {
+                        return Err("physical functional reset requires stable power; section 4.3 / Figure 5".into());
                     }
-                    actions.push(InitAction::FunctionalReset { wrst_low: true });
+                    actions.push(InitAction::FunctionalReset {
+                        wrst_low: wrst == Logic::Zero,
+                    });
                     if self.state != InitState::ResetHeld {
                         self.reset();
                     }

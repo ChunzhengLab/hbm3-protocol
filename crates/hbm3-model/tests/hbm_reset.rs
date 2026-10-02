@@ -201,6 +201,43 @@ fn both_reset_sources_must_clear_in_either_order() {
 }
 
 #[test]
+fn external_reset_without_wrst_preserves_the_wrapper_latch_and_snapshot() {
+    // R.1-6/30: Figure 5 / section 13.5.3, Table 111. RESET_n alone
+    // cannot reset the WSP, clear its WDR or release a second reset source.
+    let mut s = core();
+    load(&mut s, 0, 5);
+    set(&mut s, 20 * CK, Logic::One);
+    control(
+        &mut s,
+        30 * CK,
+        InitAction::FunctionalReset { wrst_low: false },
+    );
+    control(&mut s, 31 * CK, InitAction::ClockStatic);
+    s.run_until(SimTime(40 * CK)).unwrap();
+    assert!(s.inspect().test_port.hbm_reset);
+    assert!(!s.inspect().test_port.reset_asserted);
+    assert_eq!(s.inspect().test_port.instruction, Instruction::HbmReset);
+    let mut restored = Simulator::from_snapshot_bytes(
+        &s.snapshot_bytes("independent-reset").unwrap(),
+        "independent-reset",
+    )
+    .unwrap();
+    for model in [&mut s, &mut restored] {
+        control(model, TRES + 30 * CK, InitAction::ReleaseReset);
+        model.run_until(SimTime(TRES + 30 * CK)).unwrap();
+        assert_eq!(model.initialization_state(), InitState::ResetHeld);
+        assert!(model.inspect().test_port.hbm_reset);
+        set(model, TRES + 40 * CK, Logic::Zero);
+        model.run_until(SimTime(TRES + 42 * CK)).unwrap();
+        assert_eq!(model.initialization_state(), InitState::PrechargedPowerDown);
+    }
+    assert_eq!(
+        s.snapshot_bytes("independent-reset").unwrap(),
+        restored.snapshot_bytes("independent-reset").unwrap()
+    );
+}
+
+#[test]
 fn tres_boundary_is_checked_for_the_wdr_bit_even_with_external_reset_held() {
     for external in [false, true] {
         for offset in [-1i64, 0, 1] {

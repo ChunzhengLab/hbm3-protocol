@@ -156,7 +156,8 @@ fn sre_requires_tmod_even_when_idle_and_read_conditions_are_already_satisfied() 
             },
         );
         issue(&mut s, at, "sre", Command::SelfRefreshEnter);
-        let result = s.run_until(SimTime(at * CK));
+        // Decoded on the falling edge of the R/F command (Table 30).
+        let result = s.run_until(SimTime(at * CK + CK / 2));
         assert_eq!(result.is_ok(), allowed, "{result:?}");
         assert_eq!(s.inspect().self_refresh, allowed);
     }

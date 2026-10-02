@@ -411,7 +411,8 @@ fn self_refresh_consumes_read_plan_fact_and_preserves_exit_reference_times() {
     assert!(q.decision.data.blockers.iter().any(|b| b.producer.operation == "read" && b.producer.fact == FactKey::SelfRefreshReady));
     let mut rejected = s.snapshot();
     issue(&mut rejected, 115 * CK, "sre", Command::SelfRefreshEnter);
-    assert!(rejected.run_until(SimTime(115 * CK)).is_err());
+    // Decoded on its falling edge (Table 30); judged at its first edge.
+    assert!(rejected.run_until(SimTime(115 * CK + CK / 2)).is_err());
     assert_eq!(
         rejected
             .diagnostics()
@@ -431,7 +432,7 @@ fn self_refresh_consumes_read_plan_fact_and_preserves_exit_reference_times() {
         S::Allowed
     );
     issue(&mut s, 123 * CK, "sre", Command::SelfRefreshEnter);
-    s.run_until(SimTime(123 * CK)).unwrap();
+    s.run_until(SimTime(123 * CK + CK / 2)).unwrap();
     assert!(s.inspect().self_refresh);
     s = Simulator::from_snapshot_bytes(&s.snapshot_bytes("sr").unwrap(), "sr").unwrap();
     let early = s

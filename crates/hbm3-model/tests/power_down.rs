@@ -210,7 +210,8 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
                 .unwrap();
             }
             issue(&mut s, time, "pde", Command::PowerDownEnter);
-            let result = s.run_until(SimTime(time * CK));
+            // Decoded on the falling edge of the R/F command (Table 30).
+            let result = s.run_until(SimTime(time * CK + CK / 2));
             if time < deadline {
                 assert!(result.unwrap_err().contains("PDE entry timing"));
             } else {

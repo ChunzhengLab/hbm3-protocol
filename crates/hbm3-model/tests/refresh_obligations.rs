@@ -195,10 +195,14 @@ fn late_sre_query_and_actual_rejection_keep_identical_debt_evidence() {
         .collect();
     assert_eq!(debt.len(), 32);
     assert_eq!(s.snapshot_bytes("refresh-obligations").unwrap(), bytes);
+    // Table 30: the SRE decodes on its falling edge (900.5); the refresh
+    // deadline at 900 is audited first, as on the pin path, which also
+    // advances the core through the first edge before judging the entry.
+    // The failure carries the same debt evidence as the query.
     issue(&mut s, 900, "late-sre", Command::SelfRefreshEnter);
-    assert!(s.run_until(SimTime(900 * CK)).is_err());
+    assert!(s.run_until(SimTime(900 * CK + CK / 2)).is_err());
     let d = s.inspect().diagnostics.pop().unwrap();
-    assert_eq!(d.kind, DiagnosticKind::CandidateRejected);
+    assert_eq!(d.kind, DiagnosticKind::RefreshObligationFailed);
     let actual: Vec<_> = d
         .causes
         .iter()

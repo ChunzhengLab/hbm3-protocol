@@ -434,7 +434,8 @@ fn command_bus_edges_and_power_exit_bounds_use_the_same_admission_rules() {
     );
     let mut s = active();
     issue(&mut s, 100 * CK, "pde", Command::PowerDownEnter);
-    s.run_until(SimTime(100 * CK)).unwrap();
+    // PDE spans R/F (Table 30) and takes effect when its falling edge decodes.
+    s.run_until(SimTime(100 * CK + CK / 2)).unwrap();
     let exit = input("pdx", Command::PowerDownExit);
     assert_eq!(
         s.evaluate(SimTime(115 * CK), &exit)

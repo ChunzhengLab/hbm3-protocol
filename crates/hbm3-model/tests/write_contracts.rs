@@ -451,7 +451,8 @@ fn pre_and_pde_use_distinct_boundaries_and_falling_pre_rounding() {
             for at in [boundary - 1, boundary, boundary + 1] {
                 let mut s = setup(c.clone(), automatic, None);
                 issue(&mut s, at * CK, "pde", Command::PowerDownEnter);
-                let result = s.run_until(SimTime(at * CK));
+                // Decoded on the falling edge of the R/F command (Table 30).
+                let result = s.run_until(SimTime(at * CK + CK / 2));
                 assert_eq!(result.is_ok(), at >= boundary, "{result:?}");
             }
         }

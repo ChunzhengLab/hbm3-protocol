@@ -3360,9 +3360,16 @@ impl Simulator {
         if !self.grid().on(start, edge) {
             return Err("command on invalid CK edge".into());
         }
+        // Table 30: ACT spans R/F/R; PDE and SRE (and the PDE hold) span R/F
+        // with CNOP, like the column commands; the rest one edge.
         let count = if matches!(command, Command::Activate { .. }) {
             3
-        } else if column {
+        } else if column
+            || matches!(
+                command,
+                Command::PowerDownEnter | Command::SelfRefreshEnter | Command::SelfRefreshHold
+            )
+        {
             2
         } else {
             1

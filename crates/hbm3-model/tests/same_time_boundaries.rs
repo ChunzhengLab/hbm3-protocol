@@ -465,3 +465,118 @@ fn wrst_n_at_the_update_edge_discards_the_same_time_update() {
         }
     }
 }
+
+/// Row "复位与同刻采样／输出", narrowed by review: only well-formed evidence at
+/// a cancelled slot's own time is ignored. Misdirected, malformed or
+/// mistimed evidence stays an input error whatever was cancelled.
+#[test]
+fn only_well_formed_on_time_evidence_for_cancelled_work_is_ignored() {
+    let cancelled_write = |s: &mut Simulator| {
+        issue(
+            s,
+            70 * CK,
+            "act",
+            Command::Activate {
+                bank: bank(),
+                row: 1,
+            },
+        );
+        issue(
+            s,
+            100 * CK,
+            "w",
+            Command::Write {
+                bank: bank(),
+                column: 0,
+            },
+        );
+        issue(s, 101 * CK, "reset", reset());
+    };
+    // Misdirected: a WRITE beat naming a cancelled READ.
+    let mut s = Simulator::new(ap_config().validate().unwrap());
+    issue(
+        &mut s,
+        70 * CK,
+        "act",
+        Command::Activate {
+            bank: bank(),
+            row: 1,
+        },
+    );
+    issue(
+        &mut s,
+        100 * CK,
+        "r",
+        Command::Read {
+            bank: bank(),
+            column: 0,
+        },
+    );
+    issue(&mut s, 101 * CK, "reset", reset());
+    beat(&mut s, 104 * CK, "r", 0);
+    assert!(s.run_until(SimTime(110 * CK)).is_err());
+    // Mistimed: beat 0 of the cancelled WRITE is due at 104 CK, not 104.5.
+    let mut s = Simulator::new(ap_config().validate().unwrap());
+    cancelled_write(&mut s);
+    beat(&mut s, 104 * CK + CK / 2, "w", 0);
+    assert!(s.run_until(SimTime(110 * CK)).is_err());
+    // Out of range index.
+    let mut s = Simulator::new(ap_config().validate().unwrap());
+    cancelled_write(&mut s);
+    beat(&mut s, 104 * CK, "w", 200);
+    assert!(s.run_until(SimTime(110 * CK)).is_err());
+    // On time and well formed: ignored.
+    let mut s = Simulator::new(ap_config().validate().unwrap());
+    cancelled_write(&mut s);
+    beat(&mut s, 104 * CK, "w", 0);
+    s.run_until(SimTime(110 * CK)).unwrap();
+    assert!(
+        s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "InputIgnoredAfterCancellation" && o.index == Some(0))
+    );
+}
+
+/// Same row: a vendor ECC outcome (Table 59 evidence) for a READ the reset
+/// cancelled, delivered no later than the READ's first data UI, is ignored;
+/// one for an active READ is still checked as before.
+#[test]
+fn ecc_outcome_for_a_cancelled_read_is_ignored() {
+    let config: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-ecc-read.json")).unwrap();
+    let mut s = Simulator::new(config.validate().unwrap());
+    issue(
+        &mut s,
+        70 * CK,
+        "act",
+        Command::Activate {
+            bank: bank(),
+            row: 1,
+        },
+    );
+    issue(
+        &mut s,
+        100 * CK,
+        "r",
+        Command::Read {
+            bank: bank(),
+            column: 0,
+        },
+    );
+    issue(&mut s, 101 * CK, "reset", reset());
+    let mut input = batch(102 * CK, vec![], vec![]);
+    input.ecc_reads.push(hbm3_model::ecc::ReadOutcome {
+        transfer: "r".into(),
+        severity: hbm3_model::ecc::Severity::Ne,
+        output: None,
+        ces_above_threshold: None,
+        source: "synthetic vendor-engine result".into(),
+    });
+    s.enqueue_batch(input).unwrap();
+    s.run_until(SimTime(110 * CK)).unwrap();
+    assert!(
+        s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "InputIgnoredAfterCancellation" && o.id == "r")
+    );
+}

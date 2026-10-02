@@ -43,22 +43,11 @@ pub enum BankState {
 /// Same-time event order (SPEC section 6): an asynchronous RESET_n or supply
 /// assertion precedes every device effect of its timestamp; completions
 /// (0), mission inputs (1), decode (2), obligation audits and outputs (3) and
-/// refresh/DERR audits (4) follow; wrapper-sourced operations come last, a
-/// WRST_n level change (asynchronous port reset, section 13.3.4) before the
-/// same-time WRCK operations.
+/// refresh/DERR audits (4) follow; wrapper-sourced operations come last. A
+/// same-time WRST_n assertion is resolved inside the WSP receiver, which
+/// samples no WRCK edge at a timestamp where WRST_n is LOW.
 pub(crate) const PHASE_ASYNC_RESET: i8 = -1;
-pub(crate) const PHASE_WRAPPER_RESET: i8 = 5;
-pub(crate) const PHASE_WRAPPER: i8 = 6;
-fn wrapper_phase(event: &crate::ieee1500::PortEvent) -> i8 {
-    if matches!(
-        event,
-        crate::ieee1500::PortEvent::Reset | crate::ieee1500::PortEvent::ReleaseReset
-    ) {
-        PHASE_WRAPPER_RESET
-    } else {
-        PHASE_WRAPPER
-    }
-}
+pub(crate) const PHASE_WRAPPER: i8 = 5;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Activate {
@@ -1644,10 +1633,10 @@ impl Simulator {
             ] => PHASE_ASYNC_RESET,
             [
                 CommandInput {
-                    command: Command::TestPort { event },
+                    command: Command::TestPort { .. },
                     ..
                 },
-            ] => wrapper_phase(event),
+            ] => PHASE_WRAPPER,
             _ => 1,
         };
         self.schedule_with_inputs(
@@ -1942,11 +1931,7 @@ impl Simulator {
             command: Command::TestPort { event },
         };
         self.validate_command_feature(&input.command)?;
-        let phase = match &input.command {
-            Command::TestPort { event } => wrapper_phase(event),
-            _ => PHASE_WRAPPER,
-        };
-        self.schedule(at.0, phase, Event::SampledPort { at, input })?;
+        self.schedule(at.0, PHASE_WRAPPER, Event::SampledPort { at, input })?;
         self.ids.insert(id);
         Ok(())
     }
@@ -2042,9 +2027,28 @@ impl Simulator {
             return Err("vendor ECC outcomes require on_die_ecc support".into());
         }
         let mut incoming = BTreeSet::new();
+        let mut accepted = vec![];
         for outcome in outcomes {
             outcome.validate()?;
             let plan = self.contracts.get(&outcome.transfer)?;
+            // A valid outcome for a READ already cancelled, delivered no later
+            // than its first data UI, is ignored like other evidence for
+            // cancelled work (SPEC section 6 same-time policy).
+            if !plan.is_write()
+                && plan.cancellation.is_some()
+                && at <= plan.obligations[0].at
+                && !self.ecc_reads.contains_key(&outcome.transfer)
+                && incoming.insert(&outcome.transfer)
+            {
+                self.observe(
+                    "InputIgnoredAfterCancellation",
+                    &outcome.transfer,
+                    "ECC outcome for a cancelled READ; no output remains".into(),
+                    None,
+                    None,
+                );
+                continue;
+            }
             if plan.is_write()
                 || plan.cancellation.is_some()
                 || plan.obligations[0].status != crate::contracts::Status::Planned
@@ -2061,8 +2065,9 @@ impl Simulator {
             {
                 return Err("duplicate ECC outcome for READ".into());
             }
+            accepted.push(outcome);
         }
-        for outcome in outcomes {
+        for outcome in accepted {
             self.ecc_reads
                 .insert(outcome.transfer.clone(), outcome.clone());
             self.observe(
@@ -2112,33 +2117,47 @@ impl Simulator {
             // destructive wrapper access) is ignored, as the pin receivers
             // ignore the rest of an old train (SPEC section 6 same-time
             // policy; section 4.3 lets inputs be undefined during reset).
+            // Only well-formed evidence at the cancelled slot's own time
+            // qualifies, so the rule does not depend on plan retention and
+            // never hides a malformed, mistimed or misdirected input.
             if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_mut_slice() {
-                let cancelled = |id: &str| {
-                    self.contracts
-                        .get(id)
-                        .is_ok_and(|plan| plan.cancellation.is_some())
+                let cancelled_slot = |id: &str, index: u8, parity: bool| {
+                    self.contracts.get(id).is_ok_and(|plan| {
+                        plan.is_write()
+                            && plan.cancellation.is_some()
+                            && plan.obligations.get(index as usize).is_some_and(|o| {
+                                o.parity.is_some() == parity
+                                    && o.at.0 == time
+                                    && matches!(
+                                        o.status,
+                                        crate::contracts::Status::Cancelled { .. }
+                                    )
+                            })
+                    })
                 };
                 let mut ignored = vec![];
                 batch.writes.retain(|w| {
-                    let keep = !cancelled(&w.transfer);
-                    if !keep {
+                    let ignore = w.beat.metadata.is_none_or(|md| md.validate().is_ok())
+                        && cancelled_slot(&w.transfer, w.index, false);
+                    if ignore {
                         ignored.push((w.transfer.clone(), w.index));
                     }
-                    keep
+                    !ignore
                 });
                 batch.parities.retain(|p| {
-                    let keep = !cancelled(&p.transfer);
-                    if !keep {
-                        ignored.push((p.transfer.clone(), p.index.saturating_add(8)));
+                    let index = p.index.saturating_add(8);
+                    let ignore = cancelled_slot(&p.transfer, index, true);
+                    if ignore {
+                        ignored.push((p.transfer.clone(), index));
                     }
-                    keep
+                    !ignore
                 });
                 for (transfer, index) in ignored {
                     self.now = time;
                     self.observe(
                         "InputIgnoredAfterCancellation",
                         &transfer,
-                        "evidence for a cancelled operation; no obligation remains".into(),
+                        "evidence at a cancelled slot's own time; no obligation remains".into(),
                         None,
                         Some(index),
                     );

@@ -87,6 +87,9 @@ pub struct ReceivedWriteBeat {
     pub lane_reports: Vec<SampleReport>,
     #[serde(default)]
     pub metadata_reports: Vec<SampleReport>,
+    /// Set when an asynchronous reset at this time ended the hold window.
+    #[serde(default)]
+    pub reset_at: Option<SimTime>,
 }
 /// Produced from the receiver's exact schedule, never recomputed by consumers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -111,6 +114,9 @@ pub struct ReceivedWriteParity {
     pub confirmed_at: SimTime,
     pub input: crate::data_parity::WriteParityInput,
     pub report: SampleReport,
+    /// Set when an asynchronous reset at this time ended the hold window.
+    #[serde(default)]
+    pub reset_at: Option<SimTime>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeBatch {
@@ -453,6 +459,19 @@ impl WriteStrobeReceiver {
     ) -> Result<WriteStrobeBatch> {
         self.advance_inner(at, drives, None, false)
     }
+    /// Functional reset at `at`: settle the samples taken before it on the
+    /// evidence up to `at`, so their beats reach the ledger before the reset.
+    pub(crate) fn settle_before_reset(&mut self, at: SimTime) -> Result<WriteStrobeBatch> {
+        self.sampler.truncate_holds(at);
+        let mut output = self.advance_inner(at, &[], None, false)?;
+        for beat in &mut output.beats {
+            beat.reset_at = Some(at);
+        }
+        for parity in &mut output.parities {
+            parity.reset_at = Some(at);
+        }
+        Ok(output)
+    }
     fn advance_inner(
         &mut self,
         at: SimTime,
@@ -536,6 +555,7 @@ impl WriteStrobeReceiver {
                     },
                     lane_reports: data_reports,
                     metadata_reports,
+                    reset_at: None,
                 });
             }
             if let Some((transfer, index)) = self.parity_slots.remove(&frame.at) {
@@ -560,6 +580,7 @@ impl WriteStrobeReceiver {
                         dbi,
                     },
                     report,
+                    reset_at: None,
                 });
             }
         }

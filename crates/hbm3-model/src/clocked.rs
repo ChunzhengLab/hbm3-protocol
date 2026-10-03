@@ -70,6 +70,9 @@ impl ClockedSampler {
     pub fn next_completion(&self) -> Option<SimTime> {
         self.sampler.next_completion()
     }
+    pub(crate) fn truncate_holds(&mut self, at: SimTime) {
+        self.sampler.truncate_holds(at);
+    }
     pub(crate) fn inspect(&self, pin: &str) -> Result<&crate::pins::ResolvedPin> {
         self.sampler.bus().inspect(pin)
     }
@@ -121,10 +124,16 @@ impl ClockedSampler {
                 return Err("incomplete sample frame".into());
             }
             let (edge, sampled_at) = self.pending.remove(&seq).ok_or("missing sample frame")?;
+            // Normally sampled_at + hold; earlier when a reset truncated it.
+            let confirmed_at = lanes
+                .values()
+                .map(|r| r.finalized_at)
+                .max()
+                .unwrap_or(sampled_at.checked_add(self.config.hold)?);
             frames.push(SampleFrame {
                 edge,
                 at: sampled_at,
-                confirmed_at: sampled_at.checked_add(self.config.hold)?,
+                confirmed_at,
                 lanes: lanes.into_values().collect(),
             });
         }

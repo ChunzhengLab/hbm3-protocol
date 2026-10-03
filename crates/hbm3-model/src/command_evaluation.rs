@@ -269,6 +269,18 @@ impl Simulator {
         automatic: bool,
         forecast: bool,
     ) -> Result<(CommandDecision, PreparedCommand)> {
+        self.assess_command_with(issued, automatic, forecast, true)
+    }
+    /// `pending_inputs = false` judges only facts that already happened:
+    /// queued, not-yet-accepted inputs are not state (low-power entry at its
+    /// first edge, where the pin path has not sampled later inputs either).
+    pub(super) fn assess_command_with(
+        &self,
+        issued: &Issued,
+        automatic: bool,
+        forecast: bool,
+        pending_inputs: bool,
+    ) -> Result<(CommandDecision, PreparedCommand)> {
         let mut out = CommandDecision::new(issued.start);
         self.bind_request(issued, &mut out);
         if let Some(access) = &self.test_port.reset_required {
@@ -662,7 +674,12 @@ impl Simulator {
         }
         self.assess_control(issued, &mut out, &mut proposed)?;
         if forecast {
-            self.assess_pending(issued, &mut out, proposed.refresh_accounting.as_ref())?;
+            self.assess_pending(
+                issued,
+                &mut out,
+                proposed.refresh_accounting.as_ref(),
+                pending_inputs,
+            )?;
         }
         for blocker in &mut out.blockers {
             if let Evidence::References(causes) = &mut blocker.evidence {
@@ -1172,6 +1189,7 @@ impl Simulator {
         issued: &Issued,
         out: &mut CommandDecision,
         refresh_after: Option<&crate::refresh::RefreshAccounting>,
+        pending_inputs: bool,
     ) -> Result<()> {
         out.coverage.evaluated_domains.push(Domain::PendingCommands);
         let grid = self.command_grid(&issued.command);
@@ -1184,6 +1202,7 @@ impl Simulator {
         for (key, event) in self.queue.iter().take_while(|(k, _)| k.at.0 <= end) {
             let time = key.at.0;
             let inputs: Vec<_> = match event {
+                Event::Batch(_) | Event::Decode(_) if !pending_inputs => vec![],
                 Event::Batch(batch) => batch
                     .commands
                     .iter()
@@ -1213,6 +1232,11 @@ impl Simulator {
                 _ => vec![],
             };
             for (start, id, command) in inputs {
+                // A queued decode of the candidate itself (its first-edge
+                // entry check, Event::PowerEntryCheck) is not a dependency.
+                if id == issued.id {
+                    continue;
+                }
                 let other_targets = self.affected_banks(command)?;
                 let global = |c: &Command| {
                     matches!(

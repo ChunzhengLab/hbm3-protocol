@@ -143,10 +143,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE16\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE18\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE16\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE18\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -1051,6 +1051,11 @@ impl ActPinSession {
         if self.core.paused_after_report().is_some() {
             return Err("pin session paused after non-rejecting diagnostic".into());
         }
+        // Delivered outputs only accumulate until the host drains them; keep
+        // them out of the transactional copy so a step costs O(state), not
+        // O(history), and restore them in front of this step's additions.
+        let snapshots = std::mem::take(&mut self.output_snapshots);
+        let observations = std::mem::take(&mut self.pin_observations);
         let mut staged = self.clone();
         let result = if staged.wsp.is_some() {
             staged.apply_joint(at, drives, outcomes, ecs, power_stable)
@@ -1065,8 +1070,17 @@ impl ActPinSession {
                 },
             )
         };
-        if result.is_ok() || staged.stopped {
+        let committed = result.is_ok() || staged.stopped;
+        if committed {
             *self = staged;
+        }
+        let mut delivered = snapshots;
+        delivered.append(&mut self.output_snapshots);
+        self.output_snapshots = delivered;
+        let mut observed = observations;
+        observed.append(&mut self.pin_observations);
+        self.pin_observations = observed;
+        if committed {
             // Reports detected before a stop still enter the core; the stop
             // dominates any Pause they request.
             self.record_ca_reports()?;
@@ -1342,6 +1356,19 @@ impl ActPinSession {
                 power_stable,
             )?;
             for action in init_actions {
+                if matches!(action, crate::lifecycle::InitAction::FunctionalReset { .. }) {
+                    // Beats sampled before the reset belong to the accepted
+                    // WRITE, as on the command path; settle them first.
+                    for receiver in self.write_receivers.iter_mut().flatten() {
+                        let output = receiver.settle_before_reset(at)?;
+                        for beat in output.beats {
+                            self.core.enqueue_sampled_writes(beat.at, vec![beat])?;
+                        }
+                        for parity in output.parities {
+                            self.core.enqueue_sampled_parities(parity.at, vec![parity])?;
+                        }
+                    }
+                }
                 if matches!(
                     action,
                     crate::lifecycle::InitAction::PowerStable { .. }

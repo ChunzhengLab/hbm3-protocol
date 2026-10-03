@@ -1601,7 +1601,9 @@ impl Ledger {
                 .physical_samples
                 .get(&(beat.input.transfer.clone(), beat.input.index))
                 && (beat.at != window.at
-                    || beat.confirmed_at != window.hold_until
+                    || (beat.confirmed_at != window.hold_until
+                        && !(beat.reset_at == Some(beat.confirmed_at)
+                            && beat.confirmed_at < window.hold_until))
                     || self.physical_edges[&(window.pc, window.at)].status != Status::Confirmed)
             {
                 return Err(Failure::internal(
@@ -1782,7 +1784,8 @@ impl Ledger {
                 .get(&(p.input.transfer.clone(), p.input.index + 8))
                 .ok_or_else(|| Failure::internal("undeclared physical parity receipt"))?;
             if p.at != at
-                || p.confirmed_at != window.hold_until
+                || (p.confirmed_at != window.hold_until
+                    && !(p.reset_at == Some(p.confirmed_at) && p.confirmed_at < window.hold_until))
                 || p.report.sampled_at != p.at
                 || p.report.finalized_at != p.confirmed_at
                 || p.report.pin != "DPAR"
@@ -2714,6 +2717,7 @@ mod physical_tests {
                     faults: vec![],
                 })
                 .collect(),
+            reset_at: None,
         };
         assert!(
             ledger

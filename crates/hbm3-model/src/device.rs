@@ -264,6 +264,9 @@ enum Event {
         bank: BankKey,
         until: u64,
     },
+    /// Table 30: PDE/SRE eligibility is judged at the first of their two
+    /// edges, after every same-time effect, exactly as the pin path does.
+    PowerEntryCheck(Issued),
 }
 impl Event {
     fn causes(&self) -> Vec<Cause> {
@@ -305,7 +308,7 @@ impl Event {
                 }]
             }
             Self::EcsCycles(cycles) => cycles.iter().cloned().map(Cause::EcsInput).collect(),
-            Self::Decode(issued) => vec![Cause::Command {
+            Self::Decode(issued) | Self::PowerEntryCheck(issued) => vec![Cause::Command {
                 operation: issued.id.clone(),
                 start: SimTime(issued.start),
             }],
@@ -603,6 +606,50 @@ impl Simulator {
         self.contracts
             .state_source(crate::contracts::StateSubject::Mode(address))
     }
+    /// A receipt whose hold window a reset ended must name a functional reset
+    /// actually queued at that time, strictly after the sample.
+    fn verify_reset_truncation(
+        &self,
+        sampled_at: SimTime,
+        resets: impl Iterator<Item = Option<SimTime>>,
+    ) -> ExecutionResult<()> {
+        for reset in resets.flatten() {
+            let queued = self.queue.iter().any(|(key, event)| {
+                key.at == reset
+                    && matches!(
+                        event,
+                        Event::SampledInitialization {
+                            input: CommandInput {
+                                command: Command::Initialize {
+                                    action: crate::lifecycle::InitAction::FunctionalReset { .. }
+                                },
+                                ..
+                            },
+                            ..
+                        }
+                    )
+            });
+            if sampled_at >= reset || !queued {
+                return Err(Failure::internal(format!(
+                    "internal: sample at {} fs claims a reset at {} fs that is not queued after it",
+                    sampled_at.0, reset.0
+                )));
+            }
+        }
+        Ok(())
+    }
+    /// When a recorded fact took effect; None once it has been retired.
+    pub(crate) fn fact_time(&self, reference: &crate::contracts::FactRef) -> Option<SimTime> {
+        self.contracts
+            .control_fact(reference)
+            .map(|fact| fact.at)
+            .or_else(|| {
+                self.contracts
+                    .get(&reference.operation)
+                    .ok()
+                    .map(|plan| plan.fact(reference.fact).at)
+            })
+    }
     /// Whether `reference` is recorded in this channel's ledger.
     pub fn has_fact(&self, reference: &crate::contracts::FactRef) -> bool {
         self.contracts.contains_fact(reference)
@@ -662,10 +709,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-15\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-17\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-15\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-17\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -2084,14 +2131,33 @@ impl Simulator {
                 command: command.clone(),
             },
         );
-        let decision = self.assess_command(&issued, false, true)?.0;
-        if decision.status != crate::decision::DecisionStatus::Allowed {
-            return Err(format!(
-                "low-power entry rejected at its first edge: {}",
-                serde_json::to_string(&decision).map_err(|e| e.to_string())?
-            ));
+        if let Some(failure) = self.power_entry_failure(&issued)? {
+            let message = failure.message.clone();
+            // The same structured rejection the command path records.
+            self.handle_failure(
+                failure,
+                vec![Cause::Command {
+                    operation: issued.id.clone(),
+                    start,
+                }],
+            )?;
+            return Err(message);
         }
         Ok(())
+    }
+    /// Entry eligibility at the first edge, before the command owns its
+    /// slots; shared by the command and pin paths.
+    fn power_entry_failure(&self, issued: &Issued) -> Result<Option<Failure>> {
+        let decision = self.assess_command_with(issued, false, true, false)?.0;
+        if decision.status == crate::decision::DecisionStatus::Allowed {
+            return Ok(None);
+        }
+        let mut failure = Failure::decision(decision);
+        failure.message = format!(
+            "low-power entry rejected at its first edge: {}",
+            failure.message
+        );
+        Ok(Some(failure))
     }
     /// Table 30 PDE/SRE occupy both row edges, but bind their requirements
     /// and effects to the first edge. No independently rebuilt power timing.
@@ -2450,14 +2516,18 @@ impl Simulator {
                 self.config.raw().transfer_failure_policy,
             ),
             [Event::SampledParities { at, inputs }] => self
-                .contracts
-                .receive_sampled_parities(*at, inputs)
+                .verify_reset_truncation(*at, inputs.iter().map(|p| p.reset_at))
+                .and_then(|_| self.contracts.receive_sampled_parities(*at, inputs))
                 .map(|_| vec![]),
-            [Event::SampledWrites { at, beats }] => self.contracts.receive_sampled_batch(
-                *at,
-                beats,
-                self.config.raw().transfer_failure_policy,
-            ),
+            [Event::SampledWrites { at, beats }] => self
+                .verify_reset_truncation(*at, beats.iter().map(|b| b.reset_at))
+                .and_then(|_| {
+                    self.contracts.receive_sampled_batch(
+                        *at,
+                        beats,
+                        self.config.raw().transfer_failure_policy,
+                    )
+                }),
             _ => Ok(vec![]),
         };
         let input_result = input_result.and_then(|failures| {
@@ -2488,6 +2558,14 @@ impl Simulator {
             }
             Err(failure) => Err(failure),
         };
+        // A low-power entry rejected at its first edge must not decode later.
+        let entry_checks: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PowerEntryCheck(issued) => Some(issued.id.clone()),
+                _ => None,
+            })
+            .collect();
         let backup = self.clone();
         let result = (|| {
             input_result?;
@@ -2508,6 +2586,13 @@ impl Simulator {
         })();
         if let Err(failure) = result {
             *self = backup;
+            if failure.kind == FailureKind::Candidate {
+                for id in &entry_checks {
+                    self.queue
+                        .retain(|_, event| !matches!(event, Event::Decode(i) if &i.id == id));
+                    self.slots.retain(|_, claim| &claim.owner != id);
+                }
+            }
             self.handle_failure(failure, causes)?;
         }
         // Reports reach this boundary only after their effects committed.
@@ -2527,6 +2612,22 @@ impl Simulator {
     }
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {
         match event {
+            Event::PowerEntryCheck(issued) => {
+                // Judge as a not-yet-claimed candidate, like the pin path.
+                let (column, slots) = self.command_slots(&issued.command, issued.start)?;
+                let claims: Vec<_> = slots
+                    .iter()
+                    .filter_map(|at| self.slots.remove(&(column, *at)).map(|c| (*at, c)))
+                    .collect();
+                let failure = self.power_entry_failure(&issued);
+                for (at, claim) in claims {
+                    self.slots.insert((column, at), claim);
+                }
+                match failure? {
+                    Some(failure) => Err(failure),
+                    None => Ok(()),
+                }
+            }
             Event::Batch(batch) | Event::PinBatch(batch) => self.accept_input(batch),
             Event::SampledInitialization { input, .. } => {
                 let Command::Initialize { action } = &input.command else {
@@ -3296,6 +3397,18 @@ impl Simulator {
                         row_nop: matches!(issued.command, Command::RowNop),
                     },
                 );
+            }
+            if matches!(
+                issued.command,
+                Command::PowerDownEnter | Command::SelfRefreshEnter
+            ) && self.power_down_entered.is_none()
+                && self.self_refresh_entered.is_none()
+            {
+                self.schedule(
+                    self.now,
+                    Region::Release,
+                    Event::PowerEntryCheck(issued.clone()),
+                )?;
             }
             self.schedule(complete, Region::Evaluate, Event::Decode(issued))?;
         }
@@ -4981,6 +5094,37 @@ mod background_tests {
                 .iter()
                 .any(|o| matches!(o.kind.as_str(), "EcsScanAssessed" | "EcsScanStarted"))
         );
+    }
+    #[test]
+    fn reset_truncated_receipt_must_name_a_queued_reset_after_its_sample() {
+        let config: crate::config::Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
+        let mut s = Simulator::new(config.validate().unwrap());
+        // No marker: nothing to verify.
+        assert!(s.verify_reset_truncation(SimTime(10), [None].into_iter()).is_ok());
+        // A claimed reset that is not queued is rejected.
+        assert!(s.verify_reset_truncation(SimTime(10), [Some(SimTime(20))].into_iter()).is_err());
+        s.queue
+            .schedule(
+                SimTime(20),
+                Region::AsyncReset,
+                Event::SampledInitialization {
+                    at: SimTime(20),
+                    input: CommandInput {
+                        id: "reset".into(),
+                        command: Command::Initialize {
+                            action: crate::lifecycle::InitAction::FunctionalReset {
+                                wrst_low: false,
+                            },
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        assert!(s.verify_reset_truncation(SimTime(10), [Some(SimTime(20))].into_iter()).is_ok());
+        // The sample must precede the reset.
+        assert!(s.verify_reset_truncation(SimTime(20), [Some(SimTime(20))].into_iter()).is_err());
+        assert!(s.verify_reset_truncation(SimTime(10), [Some(SimTime(21))].into_iter()).is_err());
     }
     #[test]
     fn functional_reset_clears_current_assessment_reference_and_keeps_fact_history() {

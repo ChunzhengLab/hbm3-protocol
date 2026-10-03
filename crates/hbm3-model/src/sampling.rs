@@ -66,6 +66,16 @@ impl SamplingBus {
     pub fn next_completion(&self) -> Option<SimTime> {
         self.pending.values().map(|s| s.finalized_at).min()
     }
+    /// An asynchronous reset at `at` ends the hold requirement of samples
+    /// taken before it: the device neither samples nor needs mission inputs
+    /// once in reset (SPEC section 6, a cancellation covers later faults).
+    pub(crate) fn truncate_holds(&mut self, at: SimTime) {
+        for sample in self.pending.values_mut() {
+            if sample.sampled_at < at && sample.finalized_at > at {
+                sample.finalized_at = at;
+            }
+        }
+    }
     /// Drives and samples share one physical-time batch. Hold violations poison
     /// provisional results; no valid result escapes before its hold deadline.
     pub fn advance(

@@ -469,21 +469,33 @@ impl DeviceState {
                 (c, mr7, level, s.mode_source(7), s.mode_source(8))
             })
             .collect();
+        // A derived fact takes the time of the channel fact that changed the
+        // mode (MRS commit, wrapper update, reset), not the time the stack
+        // step confirmed it: pin channels confirm inputs one hold later.
+        let effect = |channel: u8, source: &FactRef| {
+            cores
+                .get(&channel)
+                .and_then(|core| core.fact_time(source))
+                .filter(|t| *t <= at)
+                .unwrap_or(at)
+        };
         for (channel, forced, level, mr7, mr8) in channels {
             if self.forced.get(&channel) != Some(&forced) {
                 self.forced.insert(channel, forced);
+                let when = effect(channel, &mr7);
                 self.stack_fact(
                     "",
-                    at.0,
+                    when.0,
                     StackFactEvent::CattripForce { channel, forced },
                     vec![(channel, mr7)],
                 );
             }
             if self.levels.get(&channel) != Some(&level) {
                 self.levels.insert(channel, level);
+                let when = effect(channel, &mr8);
                 self.stack_fact(
                     "",
-                    at.0,
+                    when.0,
                     StackFactEvent::ArfmLevel { channel, level },
                     vec![(channel, mr8)],
                 );
@@ -816,10 +828,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-05\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-06\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-05\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-06\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

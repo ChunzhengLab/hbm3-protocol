@@ -323,7 +323,8 @@ impl ActPinSession {
             .chain((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)))
             .chain((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional)))
             .chain((0..2).map(|i| (format!("ECC{i}"), Direction::Bidirectional)))
-            .chain((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional))),
+            .chain((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional)))
+            .chain((0..2).map(|i| (format!("RD{i}"), Direction::Bidirectional))),
         )?;
         let mut ca_parity = config
             .raw()
@@ -1305,6 +1306,15 @@ impl ActPinSession {
                             .and_then(|n| n.parse::<usize>().ok())
                             .filter(|i| *i < 8)
                             .map(|i| (i / 4, format!("DBI{}", i % 4)))
+                    })
+                    .or_else(|| {
+                        // RD[3:0]: RD0/RD1 in DWORD0, RD2/RD3 in DWORD1
+                        // (Table 1, section 6.7.2). Without lane repair the
+                        // input buffer is off: driven, never sampled.
+                        name.strip_prefix("RD")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .filter(|i| *i < 4)
+                            .map(|i| (i / 2, format!("RD{}", i % 2)))
                     }),
             };
             if let Some((pc, pin)) = mapped {
@@ -1509,6 +1519,7 @@ impl ActPinSession {
                                     || d.pin.starts_with("DBI")
                                     || d.pin.starts_with("ECC")
                                     || d.pin.starts_with("SEV")
+                                    || d.pin.starts_with("RD")
                                     || d.pin == "DPAR"
                             })
                             .cloned(),
@@ -1593,7 +1604,13 @@ impl ActPinSession {
                     }
                 }
                 if let Some(receiver) = &mut self.write_receivers[pc] {
-                    let mut output = receiver.sample_managed(at, updates)?;
+                    // RD input buffers are off without lane repair (6.7.2).
+                    let sampled: Vec<_> = updates
+                        .iter()
+                        .filter(|d| !matches!(d.pin.as_str(), "RD0" | "RD1"))
+                        .cloned()
+                        .collect();
+                    let mut output = receiver.sample_managed(at, &sampled)?;
                     if let Some(fault) = self.core.assess_physical_write_edge(
                         pc as u8,
                         at,

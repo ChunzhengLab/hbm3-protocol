@@ -47,7 +47,7 @@ impl Vcd {
         let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
         writeln!(file,"$comment HBM3 nominal resolved DQ/RDQS and WSO; actual output times, samples delivered after confirmation $end\n$timescale 1fs $end\n$scope module hbm3 $end").map_err(|e|e.to_string())?;
         for pc in 0..2 {
-            writeln!(file,"$var wire 32 d{pc} DQ{pc} [31:0] $end\n$var wire 1 t{pc} RDQS{pc}_t $end\n$var wire 1 c{pc} RDQS{pc}_c $end\n$var wire 4 b{pc} DBI{pc} [3:0] $end\n$var wire 1 p{pc} DPAR{pc} $end\n$var wire 1 e{pc} DERR{pc} $end\n$var wire 2 m{pc} ECC{pc} [1:0] $end\n$var wire 2 s{pc} SEV{pc} [1:0] $end").map_err(|e|e.to_string())?;
+            writeln!(file,"$var wire 32 d{pc} DQ{pc} [31:0] $end\n$var wire 1 t{pc} RDQS{pc}_t $end\n$var wire 1 c{pc} RDQS{pc}_c $end\n$var wire 4 b{pc} DBI{pc} [3:0] $end\n$var wire 1 p{pc} DPAR{pc} $end\n$var wire 1 e{pc} DERR{pc} $end\n$var wire 2 m{pc} ECC{pc} [1:0] $end\n$var wire 2 s{pc} SEV{pc} [1:0] $end\n$var wire 2 r{pc} RD{pc} [1:0] $end").map_err(|e|e.to_string())?;
         }
         writeln!(file, "$var wire 1 a AERR $end").map_err(|e| e.to_string())?;
         writeln!(file, "$var wire 1 w WSO_a $end").map_err(|e| e.to_string())?;
@@ -75,8 +75,12 @@ impl Vcd {
             .rev()
             .map(|i| level(s.pins[&format!("SEV{i}")].value))
             .collect();
+        let redundant: String = (0..2)
+            .rev()
+            .map(|i| level(s.pins[&format!("RD{i}")].value))
+            .collect();
         self.pending.entry(s.at).or_default().push(format!(
-            "b{bits} d{pc}\nb{dbi} b{pc}\n{}t{pc}\n{}c{pc}\n{}p{pc}\n{}e{pc}\nb{metadata} m{pc}\nb{severity} s{pc}",
+            "b{bits} d{pc}\nb{dbi} b{pc}\n{}t{pc}\n{}c{pc}\n{}p{pc}\n{}e{pc}\nb{metadata} m{pc}\nb{severity} s{pc}\nb{redundant} r{pc}",
             level(s.pins["RDQS_t"].value),
             level(s.pins["RDQS_c"].value),
             level(s.pins["DPAR"].value),

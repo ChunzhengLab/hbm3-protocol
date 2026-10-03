@@ -70,7 +70,8 @@ impl ReadPinBus {
                 .chain((0..32).map(|i| (format!("DQ{i}"), Direction::Bidirectional)))
                 .chain((0..4).map(|i| (format!("DBI{i}"), Direction::Bidirectional)))
                 .chain((0..2).map(|i| (format!("ECC{i}"), Direction::Bidirectional)))
-                .chain((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional))),
+                .chain((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional)))
+                .chain((0..2).map(|i| (format!("RD{i}"), Direction::Bidirectional))),
             )?,
             encoder: Default::default(),
             last_parity: Logic::X,
@@ -114,10 +115,11 @@ impl ReadPinBus {
                     && !d.pin.starts_with("DBI")
                     && d.pin != "DPAR"
                     && !d.pin.starts_with("ECC")
-                    && !d.pin.starts_with("SEV"))
+                    && !d.pin.starts_with("SEV")
+                    && !matches!(d.pin.as_str(), "RD0" | "RD1"))
         }) {
             return Err(
-                "external READ bus updates must be controller DQ/DBI/ECC/SEV/DPAR drives".into(),
+                "external READ bus updates must be controller DQ/DBI/ECC/SEV/DPAR/RD drives".into(),
             );
         }
         let mut device = BTreeMap::new();
@@ -378,5 +380,6 @@ fn dword_pins() -> impl Iterator<Item = String> {
         .chain((0..4).map(|i| format!("DBI{i}")))
         .chain((0..2).map(|i| format!("ECC{i}")))
         .chain((0..2).map(|i| format!("SEV{i}")))
+        .chain((0..2).map(|i| format!("RD{i}")))
         .chain(Some("DPAR".into()))
 }

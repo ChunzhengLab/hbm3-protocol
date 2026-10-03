@@ -122,14 +122,21 @@ fn channel_identification_affects_bidirectional_dword_pins_and_keeps_outputs_def
                 &[ReadPinAction::ChannelIdentification(high)],
             )
             .unwrap();
-        // RD repair lanes are not instantiated by this bus. Cover the
-        // implemented pins, without vacuous claims about missing lanes.
-        for (prefix, count) in [("DQ", 32), ("DBI", 4), ("ECC", 2), ("SEV", 2), ("DPAR", 1)] {
+        // Section 13.5.9 lists RD with the DWORD lanes: this PC's RD0/RD1
+        // (RD[3:0] per channel, section 6.7.2) are driven HIGH as well.
+        for (prefix, count) in [
+            ("DQ", 32),
+            ("DBI", 4),
+            ("ECC", 2),
+            ("SEV", 2),
+            ("DPAR", 1),
+            ("RD", 2),
+        ] {
             assert_eq!(
                 snapshot
                     .pins
                     .keys()
-                    .filter(|name| name.starts_with(prefix))
+                    .filter(|name| name.starts_with(prefix) && !name.starts_with("RDQS"))
                     .count(),
                 count
             );

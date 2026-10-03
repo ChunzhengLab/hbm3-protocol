@@ -158,6 +158,36 @@ impl Simulator {
         }
         if let Some(registers) = &prepared.registers {
             self.assess_mode_composition(registers, &mut decision)?;
+            // An active DCM measurement is bound to its MR11 code (section
+            // 6.11.2: DCA is set before measuring). The CA path admits only
+            // the MRS that exits DCM; a wrapper update that keeps DCM on
+            // while changing MR11 is not modeled rather than re-coding the
+            // window retroactively.
+            // Section 6.11.1 also places the DCA adjustment before WDQS-to-CK
+            // training, so the same holds while alignment training stays on.
+            let active = |r: &crate::registers::ModeRegisters| -> Result<u8> {
+                Ok(r.read(8)?.map_or(0, |v| v & 0x0a))
+            };
+            let kept = active(&self.registers)? & active(registers)?;
+            if kept != 0 && registers.read(11)? != self.registers.read(11)? {
+                decision.coverage.unsupported_command = true;
+                decision.blockers.push(crate::decision::Blocker {
+                    facts: vec![self.source(crate::contracts::StateSubject::Mode(11))],
+                    status: crate::decision::DecisionStatus::Unsupported,
+                    scope: crate::contracts::Scope::Channel,
+                    rule: crate::contracts::RuleRef::new(
+                        "MR11 during DCM measurement or WDQS-to-CK training",
+                        "JESD238B.01 sections 6.1.1/6.11.1/6.11.2; Tables 20/23",
+                    ),
+                    at: SimTime(at),
+                    conditional_earliest_start: None,
+                    evidence: crate::decision::Evidence::References(vec![Cause::Fact(
+                        port.evidence_ref(),
+                    )]),
+                    detail: "wrapper MR11 change while DCM or alignment training stays enabled is not supported; exit the mode first"
+                        .into(),
+                });
+            }
             // The CAPAR hold after an access belongs to MR0 OP6 itself, so a
             // wrapper update obeys it from its own loading WRCK edge.
             if let Some(mr0) = registers.read(0)? {

@@ -662,10 +662,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-14\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-15\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-14\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-15\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -689,6 +689,9 @@ impl Simulator {
     }
     /// Resume only a non-rejecting report pause. Fatal protocol/model failures
     /// cannot be resumed through this API.
+    pub fn paused_after_report(&self) -> Option<u64> {
+        self.paused_after_report
+    }
     pub fn resume_after_report(&mut self) -> Result<()> {
         if self.stopped || self.paused_after_report.is_none() {
             return Err("simulation is not paused after a non-rejecting report".into());
@@ -957,6 +960,51 @@ impl Simulator {
             timing: vec![],
             decision: None,
         })
+    }
+    /// A pin-level CA parity report enters the common diagnostics as a
+    /// report-type response: nothing is rejected or cancelled.
+    pub(crate) fn record_ca_parity(
+        &mut self,
+        report: &crate::ca_parity::CaParityReport,
+    ) -> Result<HostAction> {
+        let output = report.output_from.zip(report.output_until);
+        let host_action = match self.report_policy {
+            ReportPolicy::Continue => HostAction::Continue,
+            ReportPolicy::Pause => HostAction::Pause,
+        };
+        self.record_diagnostic(Diagnostic {
+            schema: DIAGNOSTIC_SCHEMA.into(),
+            id: 0,
+            at: report.confirmed_at,
+            kind: DiagnosticKind::CaParity,
+            causes: vec![Cause::CaCycle {
+                cycle: report.cycle,
+                confirmed_at: report.confirmed_at,
+            }],
+            rules: vec![crate::contracts::RuleRef::new(
+                "CA parity report",
+                &report.source,
+            )],
+            evidence_complete: true,
+            evidence_limit: None,
+            consequence: DeviceConsequence::CaParityReported {
+                cycle: report.cycle,
+                value: report.value,
+                checked: report.checked,
+                invalid_apar: report.invalid_apar,
+                output,
+            },
+            host_action,
+            message: format!(
+                "CA parity {:?} for cycle {} fs{}; commands executed",
+                report.value,
+                report.cycle.0,
+                if report.invalid_apar { ", APAR not valid" } else { "" }
+            ),
+            timing: vec![],
+            decision: None,
+        })?;
+        Ok(host_action)
     }
     fn report_unknown_data(
         &mut self,
@@ -4161,47 +4209,69 @@ impl Simulator {
                 assessment.violations.extend(result.violations);
             }
         }
-        if matches!(current.command, Command::ModeRegisterSet { address: 0, value } if value & 0x40 == 0)
-            && self.registers.read(0)?.is_some_and(|mr| mr & 0x40 != 0)
-            && let Some(rule) = crate::timing_bindings::ca_disable_rule(&self.config)
-        {
-            use crate::timing::{EventKind, Scope, TimingEvent};
-            let scope = Scope {
-                channel: 0,
-                pc: 0,
-                sid: 0,
-                bank: 0,
-            };
-            let references: Vec<_> = history
-                .iter()
-                .filter(|i| {
-                    i.ca_parity_enabled
-                        && !matches!(
-                            i.command,
-                            Command::ModeRegisterSet { .. }
-                                | Command::RowNop
-                                | Command::ColumnNop
-                                | Command::Initialize { .. }
-                                | Command::TestPort { .. }
-                        )
-                })
-                .map(|i| TimingEvent {
-                    id: i.id.clone(),
-                    at: SimTime(i.start),
-                    kind: EventKind::CaAccess,
-                    scope,
-                })
-                .collect();
-            let event = TimingEvent {
-                id: current.id.clone(),
-                at: SimTime(current.start),
-                kind: EventKind::CaParityDisable,
-                scope,
-            };
-            let result = crate::timing::evaluate(&[rule], &references, &event)?;
+        if let Command::ModeRegisterSet { address: 0, value } = current.command {
+            let result = self.ca_disable_assessment(&current.id, current.start, value, history)?;
             assessment.checks.extend(result.checks);
             assessment.violations.extend(result.violations);
         }
+        self.bind_interval_sources(&mut assessment);
+        Ok(assessment)
+    }
+    /// Figures 58-60 note 2: MR0 OP6 stays 1 for tPARAC after an access
+    /// command. A property of the register, shared by CA MRS (command start)
+    /// and IEEE1500 UpdateWR (the WRCK edge that loads the registers).
+    pub(in crate::device) fn ca_disable_assessment(
+        &self,
+        id: &str,
+        at: u64,
+        mr0: u8,
+        history: &[Issued],
+    ) -> Result<crate::timing::Assessment> {
+        let mut assessment = crate::timing::Assessment::default();
+        if mr0 & 0x40 != 0 || self.registers.read(0)?.is_none_or(|mr| mr & 0x40 == 0) {
+            return Ok(assessment);
+        }
+        let Some(rule) = crate::timing_bindings::ca_disable_rule(&self.config) else {
+            return Ok(assessment);
+        };
+        use crate::timing::{EventKind, Scope, TimingEvent};
+        let scope = Scope {
+            channel: 0,
+            pc: 0,
+            sid: 0,
+            bank: 0,
+        };
+        let references: Vec<_> = history
+            .iter()
+            .filter(|i| {
+                i.ca_parity_enabled
+                    // Figure 56 note 6: a PDE after SRE is an RNOP.
+                    && !matches!(
+                        i.command,
+                        Command::ModeRegisterSet { .. }
+                            | Command::RowNop
+                            | Command::ColumnNop
+                            | Command::SelfRefreshHold
+                            | Command::Initialize { .. }
+                            | Command::TestPort { .. }
+                    )
+            })
+            .map(|i| TimingEvent {
+                id: i.id.clone(),
+                at: SimTime(i.start),
+                kind: EventKind::CaAccess,
+                scope,
+            })
+            .collect();
+        let event = TimingEvent {
+            id: id.into(),
+            at: SimTime(at),
+            kind: EventKind::CaParityDisable,
+            scope,
+        };
+        let result = crate::timing::evaluate(&[rule], &references, &event)?;
+        assessment.checks = result.checks;
+        assessment.violations = result.violations;
         self.bind_interval_sources(&mut assessment);
         Ok(assessment)
     }

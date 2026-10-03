@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.34";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.35";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -33,6 +33,8 @@ pub enum DiagnosticKind {
     EcsSupply,
     /// A cross-channel coupling of the stack (SPEC 4.7).
     DeviceCoupling,
+    /// A CA parity error, unknown result or invalid APAR (section 6.4.1).
+    CaParity,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObligationRef {
@@ -66,6 +68,11 @@ pub enum Cause {
     ChannelFact {
         channel: u8,
         fact: FactRef,
+    },
+    /// The sampled CA cycle (both edges) a parity result was computed from.
+    CaCycle {
+        cycle: SimTime,
+        confirmed_at: SimTime,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +129,16 @@ pub enum DeviceConsequence {
         channel: u8,
         operation: String,
         levels: Vec<(u8, u8)>,
+    },
+    /// The cycle's commands executed regardless (section 6.4.1). `output` is
+    /// the planned AERR interval; none when only APAR validity failed while
+    /// the checker was disabled.
+    CaParityReported {
+        cycle: SimTime,
+        value: crate::pins::Logic,
+        checked: bool,
+        invalid_apar: bool,
+        output: Option<(SimTime, SimTime)>,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

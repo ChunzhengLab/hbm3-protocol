@@ -152,6 +152,7 @@ impl PinStack {
         if self.stopped {
             return Err("pin stack stopped after a failure".into());
         }
+        self.ensure_not_paused()?;
         if self.frontier.is_some_and(|f| step.at <= f) {
             return Err("pin stack timestamp already processed".into());
         }
@@ -180,8 +181,34 @@ impl PinStack {
                 at: due,
                 ..Default::default()
             })?;
+            // A report pause ends the host call between global steps; the
+            // requested step is delivered again after resume (SPEC 10).
+            self.ensure_not_paused()?;
         }
         self.step(step)
+    }
+    fn ensure_not_paused(&self) -> Result<()> {
+        match self
+            .channels
+            .iter()
+            .find(|(_, s)| s.core().paused_after_report().is_some())
+        {
+            Some((channel, _)) => Err(format!(
+                "pin stack paused after a non-rejecting diagnostic on channel {channel}"
+            )),
+            None => Ok(()),
+        }
+    }
+    pub fn set_report_policy(&mut self, policy: crate::response::ReportPolicy) {
+        for session in self.channels.values_mut() {
+            session.set_report_policy(policy);
+        }
+    }
+    pub fn resume_after_report(&mut self, channel: u8) -> Result<()> {
+        self.channels
+            .get_mut(&channel)
+            .ok_or_else(|| format!("channel {channel} is not available in this stack"))?
+            .resume_after_report()
     }
     fn step(&mut self, step: PinStackStep) -> Result<()> {
         let at = step.at;
@@ -299,10 +326,10 @@ impl PinStack {
         self.device.settle_cattrip(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-01\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-02\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-01\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-02\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

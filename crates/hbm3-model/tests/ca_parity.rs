@@ -8,6 +8,7 @@ use hbm3_model::{
     decision::DecisionStatus,
     device::{BankKey, Command, CommandInput, InputBatch, Simulator},
     pins::{Edge, Logic, PinDrive},
+    response::{DeviceConsequence, DiagnosticKind, HostAction},
     sampling::SampleReport,
     types::{SimDuration, SimTime},
 };
@@ -144,10 +145,15 @@ fn consecutive_errors_merge_without_a_low_glitch_and_unknowns_do_not_hide_known_
     assert!(r.invalid_apar);
     ca.advance_outputs(SimTime(8 * CK));
     assert_eq!(ca.level(), Logic::X);
+    // Reset cancels the pending pulses; AERR is undefined until the Table 7
+    // tINIT6 maximum (100 ns) and LOW from then on.
     ca.reset(SimTime(8 * CK + 1));
-    ca.advance_outputs(SimTime(20 * CK));
+    ca.advance_outputs(SimTime(8 * CK + 100_000_000));
+    assert_eq!(ca.level(), Logic::X);
+    ca.advance_outputs(SimTime(8 * CK + 1 + 100_000_000));
     assert_eq!(ca.level(), Logic::Zero);
-    assert!(cycle(&mut ca, 21 * CK, &[0], &[]).is_none());
+    let late = (8 * CK + 1 + 100_000_000).div_ceil(CK) * CK;
+    assert!(cycle(&mut ca, late, &[0], &[]).is_none());
 }
 
 #[test]
@@ -323,7 +329,26 @@ fn pin_parity_errors_keep_real_commands_data_and_snapshot_outputs() {
                     .count(),
                 2
             );
-            assert!(s.inspect_core().diagnostics.is_empty());
+            // Each report is a report-type core diagnostic; nothing else.
+            let diagnostics = s.inspect_core().diagnostics;
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(|d| match &d.consequence {
+                        DeviceConsequence::CaParityReported {
+                            cycle,
+                            value: Logic::One,
+                            checked: true,
+                            output: Some(_),
+                            ..
+                        } if d.kind == DiagnosticKind::CaParity
+                            && d.host_action == HostAction::Continue =>
+                            cycle.0,
+                        other => panic!("unexpected diagnostic {other:?}"),
+                    })
+                    .collect::<Vec<_>>(),
+                vec![CK, 13 * CK, 14 * CK]
+            );
             s.drain_read_pins();
         }
         assert_eq!(

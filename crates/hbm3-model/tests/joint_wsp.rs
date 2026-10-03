@@ -408,6 +408,11 @@ fn simultaneous_wrapper_modes_bind_physical_latencies_and_disable_capar_at_tupdm
             }
         }
     }
+    // The update takes effect at 3065 ns, between the 3060 ns cycle's edges.
+    // Even parity on that rising edge leaves only its falling edge (3070 ns,
+    // after the effective time) odd: the project policy binds both edges to
+    // the mode at the cycle's rising edge, so the cycle is still checked.
+    put(&mut e, 3060 * NS - 400_000, "APAR", true);
     let mut s = session(c);
     let mut log = Logs::default();
     run(&mut s, e, 4000 * NS, &mut log).unwrap();
@@ -433,11 +438,12 @@ fn simultaneous_wrapper_modes_bind_physical_latencies_and_disable_capar_at_tupdm
     assert_eq!(later[0].at, SimTime(3860 * NS));
     assert!(s.inspect_core().test_port.reset_required.is_none());
     let reports = s.drain_ca_reports();
-    assert!(
-        reports
-            .iter()
-            .any(|r| r.checked && r.cycle == SimTime(3060 * NS))
-    );
+    let boundary = reports
+        .iter()
+        .find(|r| r.checked && r.cycle == SimTime(3060 * NS))
+        .unwrap();
+    assert_eq!(boundary.frames.len(), 2);
+    assert_eq!(boundary.value, hbm3_model::pins::Logic::One);
     assert!(!reports.iter().any(|r| r.checked && r.cycle.0 >= 3080 * NS));
 }
 

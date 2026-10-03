@@ -491,28 +491,41 @@ fn fractional_cpded_checks_last_active_rising_edge_without_inventing_falling_inp
                 .value = Logic::One;
         }
     }
-    e.get_mut(&(11 * CK - 20_000))
-        .unwrap()
-        .iter_mut()
-        .find(|d| d.pin == "APAR")
-        .unwrap()
-        .value = Logic::One;
-    let mut s = session(c);
-    run(&mut s, e, 127 * CK + 10_000).unwrap();
-    let reports = s.drain_ca_reports();
-    let last = reports
-        .iter()
-        .find(|r| r.cycle == SimTime(11 * CK))
-        .unwrap();
-    assert!(last.checked);
-    assert_eq!(last.value, Logic::One);
-    assert_eq!(last.frames.len(), 1);
-    let outputs = s.drain_ca_outputs();
-    assert!(
-        outputs
-            .iter()
-            .any(|o| o.at == SimTime(11 * CK + CK / 4) && o.value == Logic::Zero)
-    );
+    // Device checking stopped after the entry cycle (Figures 48/56), but the
+    // host must keep correct parity through tCPDED: the last active rising
+    // edge (11 CK < 11.25 CK) is checked as that input requirement, and the
+    // falling edge after tCPDED is not invented or checked.
+    for (at, rejected) in [(11 * CK, true), (11 * CK + CK / 2, false)] {
+        let mut e = e.clone();
+        let apar = e
+            .get_mut(&(at - 20_000))
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.pin == "APAR")
+            .unwrap();
+        apar.value = if apar.value == Logic::One {
+            Logic::Zero
+        } else {
+            Logic::One
+        };
+        let mut s = session(c.clone());
+        let result = run(&mut s, e, 127 * CK + 10_000);
+        if rejected {
+            let err = result.unwrap_err();
+            assert!(
+                err.contains("correct CA parity through tCPDED") && err.contains("cycle 11000000"),
+                "{err}"
+            );
+        } else {
+            result.unwrap();
+            assert!(s.drain_ca_reports().is_empty());
+            assert!(
+                s.drain_ca_outputs()
+                    .iter()
+                    .all(|o| o.value == Logic::Zero)
+            );
+        }
+    }
 }
 #[test]
 fn pde_reads_shared_write_recovery_for_both_pcs_at_the_first_edge() {

@@ -158,6 +158,11 @@ impl Simulator {
         }
         if let Some(registers) = &prepared.registers {
             self.assess_mode_composition(registers, &mut decision)?;
+            // The CAPAR hold after an access belongs to MR0 OP6 itself, so a
+            // wrapper update obeys it from its own loading WRCK edge.
+            if let Some(mr0) = registers.read(0)? {
+                decision.timing = self.ca_disable_assessment(&input.id, at, mr0, &self.history)?;
+            }
         }
         decision.finish();
         if decision.status != crate::decision::DecisionStatus::Allowed {

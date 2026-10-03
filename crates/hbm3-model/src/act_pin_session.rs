@@ -22,6 +22,9 @@ pub struct ActPinSession {
     training_receivers: [crate::pins::DifferentialReceiver; 2],
     ca_parity: Option<crate::ca_parity::CaParity>,
     ca_reports: Vec<crate::ca_parity::CaParityReport>,
+    /// Prefix of `ca_reports` already recorded as core diagnostics.
+    #[serde(default)]
+    ca_recorded: usize,
     output_buses: [crate::read_pins::ReadPinBus; 2],
     output_queue: std::collections::BTreeMap<SimTime, OutputWork>,
     output_snapshots: Vec<(u8, crate::read_pins::ReadPinSnapshot)>,
@@ -140,10 +143,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE15\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE16\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE15\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE16\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -322,7 +325,7 @@ impl ActPinSession {
             .chain((0..2).map(|i| (format!("ECC{i}"), Direction::Bidirectional)))
             .chain((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional))),
         )?;
-        let ca_parity = config
+        let mut ca_parity = config
             .raw()
             .ca_parity
             .as_ref()
@@ -334,6 +337,9 @@ impl ActPinSession {
                 )
             })
             .transpose()?;
+        if !preinitialized && let Some(ca) = &mut ca_parity {
+            ca.power_up_undefined();
+        }
         let duty = config
             .raw()
             .duty_cycle
@@ -370,6 +376,7 @@ impl ActPinSession {
             training_receivers: Default::default(),
             ca_parity,
             ca_reports: vec![],
+            ca_recorded: 0,
             output_buses: [
                 crate::read_pins::ReadPinBus::new()?,
                 crate::read_pins::ReadPinBus::new()?,
@@ -556,8 +563,8 @@ impl ActPinSession {
         if let Some(ca) = &mut self.ca_parity {
             if functional_reset {
                 ca.reset(at);
-            } else {
-                ca.suspend(at)?;
+            } else if let Some(report) = ca.cancel(at)? {
+                self.ca_reports.push(report);
             }
         }
         self.alignment = self
@@ -806,7 +813,28 @@ impl ActPinSession {
         std::mem::take(&mut self.output_snapshots)
     }
     pub fn drain_ca_reports(&mut self) -> Vec<crate::ca_parity::CaParityReport> {
+        self.ca_recorded = 0;
         std::mem::take(&mut self.ca_reports)
+    }
+    pub fn diagnostics(&self) -> &[crate::response::Diagnostic] {
+        self.core.diagnostics()
+    }
+    pub fn set_report_policy(&mut self, policy: crate::response::ReportPolicy) {
+        self.core.set_report_policy(policy);
+    }
+    /// The host resumes after a pausing report; further advances fail until then.
+    pub fn resume_after_report(&mut self) -> Result<()> {
+        self.core.resume_after_report()
+    }
+    /// CA parity reports become core report diagnostics once their advance
+    /// has completed, so a Pause takes effect after the commands of that
+    /// advance executed and never splits a transactional step.
+    fn record_ca_reports(&mut self) -> Result<()> {
+        while let Some(report) = self.ca_reports.get_mut(self.ca_recorded) {
+            report.host_action = self.core.record_ca_parity(report)?;
+            self.ca_recorded += 1;
+        }
+        Ok(())
     }
     pub fn drain_ca_outputs(&mut self) -> Vec<crate::ca_parity::CaParityOutput> {
         self.ca_parity
@@ -1020,6 +1048,9 @@ impl ActPinSession {
         ecs: &[crate::ecs::Cycle],
         power_stable: bool,
     ) -> Result<()> {
+        if self.core.paused_after_report().is_some() {
+            return Err("pin session paused after non-rejecting diagnostic".into());
+        }
         let mut staged = self.clone();
         let result = if staged.wsp.is_some() {
             staged.apply_joint(at, drives, outcomes, ecs, power_stable)
@@ -1036,6 +1067,9 @@ impl ActPinSession {
         };
         if result.is_ok() || staged.stopped {
             *self = staged;
+            // Reports detected before a stop still enter the core; the stop
+            // dominates any Pause they request.
+            self.record_ca_reports()?;
         }
         result
     }
@@ -2085,6 +2119,9 @@ impl ActPinSession {
                                     self.core.config().raw(),
                                     permitted,
                                 )?;
+                                if let Some(ca) = &mut self.ca_parity {
+                                    ca.begin_low_power(record.start)?;
+                                }
                                 let (entry, cycles) = self
                                     .core
                                     .clock_stop_rule()?

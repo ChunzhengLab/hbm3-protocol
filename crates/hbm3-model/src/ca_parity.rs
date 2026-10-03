@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const TRANSITION_REALIZATION: &str = "enable_next_cycle_disable_at_tMOD";
+/// Table 7 tINIT6 maximum: AERR is driven LOW at most 100 ns after reset.
+const RESET_LOW_FS: u64 = 100_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaParityReport {
@@ -48,6 +50,15 @@ pub struct CaParity {
     active: [i32; 2],
     level: Logic,
     outputs: Vec<CaParityOutput>,
+    /// Low-power entry: cycles from here on are no longer device-checked;
+    /// the host must still drive correct parity until `requirement_until`.
+    #[serde(default)]
+    check_off: Option<SimTime>,
+    #[serde(default)]
+    last_cycle: Option<SimTime>,
+    /// AERR is undefined until this time after a reset assertion.
+    #[serde(default)]
+    undefined_until: Option<SimTime>,
 }
 impl CaParity {
     pub(crate) fn set_ck(&mut self, ck_fs: u64) -> Result<()> {
@@ -77,7 +88,30 @@ impl CaParity {
                 value: Logic::Zero,
                 cycles: vec![],
             }],
+            check_off: None,
+            last_cycle: None,
+            undefined_until: None,
         })
+    }
+    /// Before power-up reset the output has no defined level (section 4.1).
+    pub(crate) fn power_up_undefined(&mut self) {
+        self.level = Logic::X;
+        self.outputs = vec![CaParityOutput {
+            at: SimTime(0),
+            value: Logic::X,
+            cycles: vec![],
+        }];
+    }
+    /// Sections 6.3.4.1/2, Figures 48/56: the entry command cycle is checked;
+    /// checking suspends from the next cycle while the host must keep correct
+    /// parity through tCPDED. Already-detected pulses still drain.
+    pub(crate) fn begin_low_power(&mut self, entry_cycle: SimTime) -> Result<()> {
+        let check_off = entry_cycle.checked_add(crate::types::SimDuration(self.ck_fs))?;
+        if self.last_cycle.is_some_and(|cycle| cycle >= check_off) {
+            return Err("internal: CA cycle assessed before its low-power entry was known".into());
+        }
+        self.check_off = Some(check_off);
+        Ok(())
     }
     /// Earliest permitted deterministic enable; disable checks continue through
     /// tMOD. This selects one allowed implementation of the transition window.
@@ -184,6 +218,7 @@ impl CaParity {
             let apar = &frame.lanes[19];
             apar.value.is_none() || !apar.faults.is_empty()
         });
+        self.last_cycle = Some(cycle);
         if !enabled && !invalid_apar {
             return Ok(None);
         }
@@ -194,6 +229,15 @@ impl CaParity {
                 Logic::X if value != Logic::One => value = Logic::X,
                 _ => {}
             }
+        }
+        // Checking is suspended, but the requirement is the host's; an
+        // incorrect or unknown parity is an input violation, not an AERR.
+        let requirement_only = self.check_off.is_some_and(|off| cycle >= off);
+        if requirement_only && value != Logic::Zero {
+            return Err(format!(
+                "PDE/CNOP must carry correct CA parity through tCPDED (cycle {} fs, parity {value:?}); sections 6.3.4.1/2",
+                cycle.0
+            ));
         }
         if value == Logic::Zero && !invalid_apar {
             return Ok(None);
@@ -220,7 +264,7 @@ impl CaParity {
             output_until: pulse.then_some(SimTime(until)),
             report_delay: self.report_delay.clone(),
             source:
-                "JESD238B.01 section 6.4.1; Tables 29/30 note 2,42; Figures 58-60; Table 93 note 25"
+                "JESD238B.01 section 6.4.1; Tables 30/31 note 2, Table 42; Figures 58-60; Table 93 note 25"
                     .into(),
             host_action: HostAction::Continue,
             commands_execute: true,
@@ -243,6 +287,9 @@ impl CaParity {
             .first_key_value()
             .map(|(at, _)| *at)
             .filter(|at| self.pending_from().is_none_or(|bound| *at < bound))
+            .into_iter()
+            .chain(self.undefined_until)
+            .min()
     }
     pub fn output_frontier(&self, through: SimTime) -> Option<SimTime> {
         match self.pending_from() {
@@ -252,6 +299,22 @@ impl CaParity {
     }
     pub fn advance_outputs(&mut self, through: SimTime) {
         while self.next_output().is_some_and(|at| at <= through) {
+            if let Some(low) = self.undefined_until.filter(|low| {
+                *low <= through
+                    && self
+                        .pulses
+                        .first_key_value()
+                        .is_none_or(|(at, _)| *low <= *at)
+            }) {
+                self.undefined_until = None;
+                self.level = Logic::Zero;
+                self.outputs.push(CaParityOutput {
+                    at: low,
+                    value: Logic::Zero,
+                    cycles: vec![],
+                });
+                continue;
+            }
             let (at, delta) = self.pulses.pop_first().unwrap();
             for (active, delta) in self.active.iter_mut().zip(delta) {
                 *active += delta;
@@ -293,51 +356,66 @@ impl CaParity {
     pub fn drain_outputs(&mut self) -> Vec<CaParityOutput> {
         std::mem::take(&mut self.outputs)
     }
-    /// Suspension preserves MR0 and its transition. A final active rising
-    /// edge remains evidence even when tCPDED ends before its falling edge.
+    /// End of tCPDED: stop sampling. Suspension preserves MR0 and its
+    /// transition. A final active rising edge remains evidence even when
+    /// tCPDED ends before its falling edge. Detected pulses still drain.
     pub(crate) fn suspend(&mut self, at: SimTime) -> Result<Option<CaParityReport>> {
-        let report = if let Some((frame, enabled)) = self.rising.take() {
-            if frame.at < at {
+        let report = self.close_rising(at)?;
+        self.suspended = true;
+        Ok(report)
+    }
+    fn close_rising(&mut self, at: SimTime) -> Result<Option<CaParityReport>> {
+        Ok(match self.rising.take() {
+            Some((frame, enabled)) if frame.at < at => {
                 self.assess_cycle(frame.at, vec![frame], enabled)?
-            } else {
-                None
             }
-        } else {
-            None
-        };
+            _ => None,
+        })
+    }
+    /// Mission invalidation (destructive wrapper work) runs after all
+    /// same-time mission work (SPEC section 6): a pulse that has started, at
+    /// or before `at`, is delivered whole; pulses not yet started are
+    /// cancelled. No zero-width pulse arises.
+    pub(crate) fn cancel(&mut self, at: SimTime) -> Result<Option<CaParityReport>> {
+        let report = self.close_rising(at)?;
         self.advance_outputs(at);
         self.suspended = true;
+        self.pending
+            .retain(|_, report| report.output_from.is_some_and(|from| from <= at));
         self.pulses.clear();
-        let cycles = self.pending.keys().copied().collect();
-        self.pending.clear();
-        self.active = [0, 0];
-        self.level = Logic::Zero;
-        self.outputs.push(CaParityOutput {
-            at,
-            value: Logic::Zero,
-            cycles,
-        });
+        for report in self.pending.values() {
+            if let Some(until) = report.output_until {
+                let bucket = usize::from(report.value == Logic::X);
+                self.pulses.entry(until).or_default()[bucket] -= 1;
+            }
+        }
         Ok(report)
     }
     pub(crate) fn resume(&mut self) {
         self.rising = None;
         self.suspended = false;
+        self.check_off = None;
     }
-    /// Functional reset cancels pending reports and drives AERR LOW (§6.4.1).
+    /// Functional reset cancels pending reports; AERR is undefined until the
+    /// Table 7 tINIT6 maximum, then LOW (section 6.4.1, Table 7).
     pub fn reset(&mut self, at: SimTime) {
         self.enabled = false;
         self.suspended = false;
         self.mode_update = None;
         self.rising = None;
+        self.check_off = None;
         self.pulses.clear();
         let cycles = self.pending.keys().copied().collect();
         self.pending.clear();
         self.active = [0, 0];
-        self.level = Logic::Zero;
-        self.outputs.push(CaParityOutput {
-            at,
-            value: Logic::Zero,
-            cycles,
-        });
+        self.undefined_until = at.0.checked_add(RESET_LOW_FS).map(SimTime);
+        if self.level != Logic::X {
+            self.level = Logic::X;
+            self.outputs.push(CaParityOutput {
+                at,
+                value: Logic::X,
+                cycles,
+            });
+        }
     }
 }

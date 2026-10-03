@@ -40,6 +40,9 @@ impl Simulator {
             Err(failure) => {
                 if let Some(failed) = failure.decision {
                     decision.blockers.extend(failed.blockers);
+                    // Interval violations (the CAPAR tPARAC hold) reject too.
+                    decision.timing.checks.extend(failed.timing.checks);
+                    decision.timing.violations.extend(failed.timing.violations);
                     decision
                         .coverage
                         .evaluated_domains

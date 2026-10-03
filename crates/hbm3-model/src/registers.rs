@@ -7,6 +7,10 @@ use crate::{
 pub struct ModeRegisters {
     values: [Option<u8>; 16],
     programming: [Option<ProgrammingEvent>; 16],
+    /// Bits holding a placeholder after reset: the table gives them no
+    /// default (section 5), so a dump reads X until the register is written.
+    #[serde(default)]
+    reset_unknown: [u8; 16],
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgrammingEvent {
@@ -197,10 +201,16 @@ impl ModeRegisters {
                     Logic::X
                 } else {
                     match self.values[address] {
+                        // Known reset defaults of unprogrammed fields. MR8:
+                        // Table 20 OP[3:0] default 0. MR9: Table 21 marks
+                        // OP2/OP4/OP5/OP7 default 0; Table 55 ("Default All
+                        // Disabled") also gives OP6 ECSCEM = 0 (survey
+                        // R.1#26). Initialization must still program MR9
+                        // explicitly (section 6.9.4).
                         None if (match address {
                             7 => 0x81,
-                            8 => 0x0b,
-                            9 => 0xa4,
+                            8 => 0x0f,
+                            9 => 0xf4,
                             _ => 0,
                         }) & (1 << (bit % 8))
                             != 0 =>
@@ -208,6 +218,9 @@ impl ModeRegisters {
                             Logic::Zero
                         }
                         None => Logic::X,
+                        Some(_) if self.reset_unknown[address] & (1 << (bit % 8)) != 0 => {
+                            Logic::X
+                        }
                         Some(value) if value & (1 << (bit % 8)) == 0 => Logic::Zero,
                         Some(_) => Logic::One,
                     }
@@ -222,9 +235,15 @@ impl ModeRegisters {
         values[11] = Some(0);
         values[14] = Some(0x40);
         values[15] = Some(0x40);
+        // Table 11 and section 6.2 give WDBI/RDBI no default (WPAR/RPAR are
+        // disabled by default, section 6.4.2); initialization programs MR0
+        // before Ready (SUPPORTED_MRS_MASK).
+        let mut reset_unknown = [0; 16];
+        reset_unknown[0] = 0x03;
         Self {
             values,
             programming: std::array::from_fn(|_| None),
+            reset_unknown,
         }
     }
     pub fn preinitialized(config: &ValidatedConfig) -> Self {
@@ -289,6 +308,7 @@ impl ModeRegisters {
         Self {
             values,
             programming: std::array::from_fn(|_| None),
+            reset_unknown: [0; 16],
         }
     }
     pub fn read(&self, address: u8) -> Result<Option<u8>> {
@@ -316,6 +336,7 @@ impl ModeRegisters {
         if violation.is_none() {
             next.values[address as usize] = Some(if address == 9 { value & 0x7f } else { value });
             next.programming[address as usize] = None;
+            next.reset_unknown[address as usize] = 0;
         }
         Ok((next, violation))
     }

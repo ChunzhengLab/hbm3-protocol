@@ -96,8 +96,9 @@ fn preinitialized_mode_is_explicit_and_before_first_ecs_changes_remain_legal() {
 #[test]
 fn initialization_cannot_complete_without_explicit_mr9() {
     let mut s = awaiting();
-    // R.1-26: Table 21 has no ECSCEM default; Table 55's broad heading
-    // must not silently initialize an unprogrammed MR9 to zero.
+    // R.1-26: Table 55 gives the ECS bits a disabled reset default (the
+    // wrapper dump reads it), but section 6.9.4 still requires MR9 OP[6:4]
+    // to be programmed during initialization: the register stays unprogrammed.
     assert_eq!(s.mode_register(9).unwrap(), None);
     issue(
         &mut s,

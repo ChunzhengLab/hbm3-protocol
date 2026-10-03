@@ -528,6 +528,33 @@ fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits
     .unwrap();
     assert_eq!(late.initialization_state(), InitState::Ready);
 }
+/// Unprogrammed MR9 after reset (survey R.1#26): Table 21 marks OP2, OP4,
+/// OP5 and OP7 default 0 and Table 55 ("Default All Disabled") gives OP6
+/// ECSCEM default 0, so the dump reads those bits as 0; OP0/OP1/OP3 have no
+/// default and read X. The register itself stays unprogrammed: completing
+/// initialization still needs an explicit MR9 (section 6.9.4).
+#[test]
+fn reset_mr9_dump_reads_documented_defaults_including_ecscem() {
+    let mut s = awaiting();
+    let mut at = 4_200_001_000_000;
+    event(&mut s, &mut at, PortEvent::ReleaseReset);
+    load(&mut s, &mut at, 0x10);
+    event(&mut s, &mut at, rising(false, true, false, Logic::Zero));
+    let mut out = vec![];
+    for _ in 0..128 {
+        event(&mut s, &mut at, rising(false, false, true, Logic::Zero));
+        out.push(s.inspect().test_port.serial_out);
+    }
+    for bit in 0..8 {
+        let expected = if 0xf4 & (1 << bit) != 0 {
+            Logic::Zero
+        } else {
+            Logic::X
+        };
+        assert_eq!(out[9 * 8 + bit], expected, "MR9 OP{bit}");
+    }
+    assert_eq!(s.mode_register(9).unwrap(), None);
+}
 #[test]
 fn port_delay_requires_explicit_source_units_and_wrapper_configuration() {
     let mut c = config();

@@ -309,6 +309,20 @@ impl Simulator {
             out.finish();
             return Ok((out, PreparedCommand::default()));
         }
+        // Section 13.5.16: a disabled channel does not respond to commands.
+        if self.test_port.disabled {
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "channel disabled",
+                "JESD238B.01 section 13.5.16",
+                None,
+                "the channel was disabled by CHANNEL_DISABLE; RESET_n and WRST_n LOW re-enable it",
+                vec![Cause::Fact(self.test_port.evidence_ref())],
+            );
+            out.finish();
+            return Ok((out, PreparedCommand::default()));
+        }
         // Table 133 note 4: after a hard or self repair is used on any
         // channel, no channel operates normally before an external RESET_n.
         if let Some(access) = self
@@ -577,6 +591,21 @@ impl Simulator {
                 None,
                 "loopback reads copy DQ2/DQ34 onto DPAR with PL=0; not modeled",
                 vec![self.source_cause(StateSubject::Mode(0))],
+            );
+        }
+        // Section 13.1.1 / Table 20: MR8 OP0 (DA lockout) exists only on
+        // channels a and e.
+        if matches!(issued.command, Command::ModeRegisterSet { address: 8, value } if value & 1 != 0)
+            && !matches!(self.test_port.channel(), 0 | 4)
+        {
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "MR8 OP0 channel",
+                "JESD238B.01 section 13.1.1; Table 20",
+                None,
+                "MR8 OP0 (DA lockout) is defined only on channels a and e",
+                vec![self.source_cause(StateSubject::Mode(8))],
             );
         }
         if loopback {

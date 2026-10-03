@@ -24,6 +24,7 @@ pub mod lane_repair;
 pub mod row_repair;
 pub mod loopback;
 pub mod boundary;
+pub mod wosc;
 pub mod refresh;
 pub mod thermal;
 pub mod registers;

@@ -185,6 +185,27 @@ impl Simulator {
         }
         // A chip reset while fuses are blown (tHREP, self repair) leaves the
         // outcome unknown (Table 134 note 10, section 6.12).
+        // Section 13.5.16: a disabled channel only responds to the resets
+        // that can re-enable it.
+        if self.test_port.disabled
+            && !matches!(
+                action,
+                InitAction::PowerStable { .. }
+                    | InitAction::FunctionalReset { .. }
+                    | InitAction::ReleaseReset
+                    | InitAction::ClockStatic
+                    | InitAction::ClockUnstable
+            )
+        {
+            missing(
+                &mut decision,
+                S::NeedsAction,
+                "channel disabled",
+                "JESD238B.01 section 13.5.16",
+                "the channel was disabled by CHANNEL_DISABLE",
+                self.lifecycle.configuration_origin(),
+            );
+        }
         if matches!(action, InitAction::FunctionalReset { .. })
             && (self.row_repair.hard_in_progress(SimTime(at)).is_some()
                 || self.row_repair.self_repair_running(SimTime(at)).is_some())

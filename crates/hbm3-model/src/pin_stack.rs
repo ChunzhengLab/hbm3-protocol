@@ -83,6 +83,7 @@ impl PinStack {
             }
             if raw.density_code != first.density_code
                 || raw.startup != first.startup
+                || raw.wosc != first.wosc
                 || serde_json::to_value(&raw.device_identity).map_err(|e| e.to_string())?
                     != identity
                 || serde_json::to_value(&raw.wsp).map_err(|e| e.to_string())? != wsp
@@ -201,7 +202,7 @@ impl PinStack {
     }
     /// Deliver one timestamp of drives. Work that falls due earlier in any
     /// channel runs first, one global time at a time.
-    pub fn advance(&mut self, step: PinStackStep) -> Result<()> {
+    pub fn advance(&mut self, mut step: PinStackStep) -> Result<()> {
         if self.stopped {
             return Err("pin stack stopped after a failure".into());
         }
@@ -209,6 +210,12 @@ impl PinStack {
         if self.frontier.is_some_and(|f| step.at <= f) {
             return Err("pin stack timestamp already processed".into());
         }
+        // DA0 is a device input checked after earlier work has settled.
+        let da0 = step
+            .shared
+            .iter()
+            .position(|d| d.pin == "DA0")
+            .map(|i| step.shared.remove(i));
         if step
             .shared
             .iter()
@@ -237,6 +244,29 @@ impl PinStack {
             // A report pause ends the host call between global steps; the
             // requested step is delivered again after resume (SPEC 10).
             self.ensure_not_paused()?;
+        }
+        // Section 13.1: DA0 (internal pull-down) selects the DA test port
+        // unless MR8 OP0 has locked it out (section 13.1.1). Only the
+        // selection and lockout are modeled; DA functions are vendor
+        // specific.
+        if let Some(da0) = da0 {
+            if !self
+                .channels
+                .values()
+                .any(|s| s.config().raw().direct_access.is_some())
+            {
+                return Err("DA0 driven but the DA port shell is not configured".into());
+            }
+            let locked = self.channels.values().any(|s| s.core().da_locked());
+            if da0.value == Logic::One && !locked {
+                return Err(
+                    "unsupported: DA0 HIGH selects the DA test port, whose functions are vendor specific; section 13.1"
+                        .into(),
+                );
+            }
+            if da0.value == Logic::X && !locked {
+                return Err("DA0 level unknown while the DA port is not locked out; section 13.1".into());
+            }
         }
         self.step(step)
     }
@@ -435,10 +465,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-09\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-10\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-09\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-10\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

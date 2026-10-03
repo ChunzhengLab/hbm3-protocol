@@ -106,6 +106,14 @@ impl Lifecycle {
     }
     /// §4.1 step 5 / Table 7: tINIT4 ends at the actual R[3:0]
     /// drive, before the later setup/hold-confirmed PDX sample.
+    /// External RESET_n is currently asserted.
+    pub(crate) fn reset_n_asserted(&self) -> bool {
+        self.reset_n_at.is_some()
+    }
+    /// Whether CK has started since the last reset (section 4.1 step 4).
+    pub(crate) fn clock_started(&self) -> bool {
+        self.clock_at.is_some()
+    }
     pub(crate) fn validate_exit_drive(&self, at: u64, ck: u64) -> Result<()> {
         if self.state != InitState::PrechargedPowerDown {
             return Err("initial PDX drive requires precharged power-down".into());

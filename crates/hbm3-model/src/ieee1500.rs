@@ -113,6 +113,11 @@ pub enum Instruction {
     /// 01h/02h (Table 108): one channel or all (1Fh).
     ExtestRx { channel_select: u8 },
     ExtestTx { channel_select: u8 },
+    /// 14h: one channel or, where supported, all (1Fh).
+    ChannelDisable { channel_select: u8 },
+    /// 16h/17h: global (WIR[12:8] don't care).
+    WoscRun,
+    WoscCount,
 }
 impl Instruction {
     /// Table 108 / section 13.2.3: global instructions (WIR[12:8] = Xh) act on
@@ -121,7 +126,11 @@ impl Instruction {
     /// Capture/Shift/Update.
     pub fn selects(&self, channel: u8) -> bool {
         match *self {
-            Instruction::Bypass | Instruction::HbmReset | Instruction::Temperature => true,
+            Instruction::Bypass
+            | Instruction::HbmReset
+            | Instruction::Temperature
+            | Instruction::WoscRun
+            | Instruction::WoscCount => true,
             Instruction::ChannelId { channel_select }
             | Instruction::Mbist { channel_select }
             | Instruction::ChannelTemperature { channel_select }
@@ -138,7 +147,8 @@ impl Instruction {
             | Instruction::AwordMisrConfig { channel_select }
             | Instruction::ReadLfsrCompareSticky { channel_select }
             | Instruction::ExtestRx { channel_select }
-            | Instruction::ExtestTx { channel_select } => Self::names(channel_select, channel),
+            | Instruction::ExtestTx { channel_select }
+            | Instruction::ChannelDisable { channel_select } => Self::names(channel_select, channel),
             Instruction::SelfRep { channels, .. } | Instruction::SelfRepResults { channels, .. } => {
                 channels & (1 << channel) != 0
             }
@@ -263,6 +273,23 @@ pub struct PortState {
     boundary_view: Option<Vec<Logic>>,
     #[serde(default)]
     boundary_shift: Vec<Logic>,
+    /// CHANNEL_DISABLE (section 13.5.16): the channel ignores EXTEST and
+    /// CHANNEL_ID and drives WSO statically LOW.
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default)]
+    channel_disable_shift: Option<Logic>,
+    #[serde(default)]
+    wosc_run_shift: Option<Logic>,
+    /// WOSC_COUNT capture value (bit 0 VALID, bits 24:1 COUNT), set by the
+    /// core before each event; None when WOSC is not configured.
+    #[serde(default)]
+    wosc_view: Option<Vec<Logic>>,
+    #[serde(default)]
+    wosc_count_shift: Vec<Logic>,
+    /// Whether CHANNEL_DISABLE / its all-channel form are configured.
+    #[serde(default)]
+    channel_disable_support: Option<bool>,
     ecs_log_shift: Vec<Logic>,
     temperature_shift: u64,
     temperature_known: u64,
@@ -313,6 +340,12 @@ impl Default for PortState {
             sticky_shift: vec![Logic::X; 99],
             boundary_view: None,
             boundary_shift: vec![Logic::X; crate::boundary::WBR_BITS],
+            disabled: false,
+            channel_disable_shift: None,
+            wosc_run_shift: None,
+            wosc_view: None,
+            wosc_count_shift: vec![Logic::X; 25],
+            channel_disable_support: None,
             ecs_log_shift: vec![Logic::X; 216],
             temperature_shift: 0,
             temperature_known: 0,
@@ -345,6 +378,10 @@ impl PortState {
     /// The physical WSO is the current head after capture/shift, not the
     /// logical previous bit returned by a ShiftWR event (Figure 106).
     pub(crate) fn serial_head(&self) -> Logic {
+        // Section 13.5.16: a disabled channel drives WSO statically LOW.
+        if self.disabled {
+            return Logic::Zero;
+        }
         if self.select_wir {
             return if self.wir_known_mask & 1 == 0 {
                 Logic::X
@@ -385,6 +422,9 @@ impl PortState {
             Instruction::ExtestRx { .. } | Instruction::ExtestTx { .. } => {
                 self.boundary_shift.first().copied().unwrap_or(Logic::X)
             }
+            Instruction::ChannelDisable { .. } => self.channel_disable_shift.unwrap_or(Logic::X),
+            Instruction::WoscRun => self.wosc_run_shift.unwrap_or(Logic::X),
+            Instruction::WoscCount => self.wosc_count_shift.first().copied().unwrap_or(Logic::X),
             Instruction::Temperature => {
                 if self.temperature_known & 1 == 0 {
                     Logic::X
@@ -422,8 +462,17 @@ impl PortState {
     pub(crate) fn set_channel(&mut self, channel: u8) {
         self.channel = channel;
     }
-    /// Whether the active instruction acts on this wrapper's channel.
+    /// Whether the active instruction acts on this wrapper's channel. A
+    /// disabled channel ignores EXTEST and CHANNEL_ID (section 13.5.16).
     pub fn selected(&self) -> bool {
+        if self.disabled
+            && matches!(
+                self.instruction,
+                Instruction::ExtestRx { .. } | Instruction::ExtestTx { .. } | Instruction::ChannelId { .. }
+            )
+        {
+            return false;
+        }
         self.instruction.selects(self.channel)
     }
     pub(crate) fn set_mode_registers(&mut self, bits: Vec<Logic>) {
@@ -455,6 +504,18 @@ impl PortState {
     }
     pub(crate) fn shifted_aword_config(&self) -> &[Logic] {
         &self.aword_config_shift
+    }
+    pub(crate) fn set_wosc_view(&mut self, view: Vec<Logic>) {
+        self.wosc_view = Some(view);
+    }
+    pub(crate) fn set_channel_disable_support(&mut self, all_channels: Option<bool>) {
+        self.channel_disable_support = all_channels;
+    }
+    pub(crate) fn shifted_channel_disable(&self) -> Option<Logic> {
+        self.channel_disable_shift
+    }
+    pub(crate) fn shifted_wosc_run(&self) -> Option<Logic> {
+        self.wosc_run_shift
     }
     pub(crate) fn set_boundary_view(&mut self, view: Vec<Logic>) {
         self.boundary_view = Some(view);
@@ -494,6 +555,8 @@ impl PortState {
         // Section 13.3.4: WRST_n leaves the SOFT_REPAIR/HARD_REPAIR register
         // content unchanged.
         let row_shift = self.row_shift.clone();
+        // Section 13.5.16: WRST_n alone does not re-enable a channel.
+        let disabled = self.disabled;
         // Section 13.3.4: the AWORD MISR is disabled by clearing bit 2.
         let mut aword_config = self.aword_config_shift.clone();
         if let Some(bit) = aword_config.get_mut(2) {
@@ -517,6 +580,7 @@ impl PortState {
         self.channel = channel;
         self.row_shift = row_shift;
         self.aword_config_shift = aword_config;
+        self.disabled = disabled;
     }
     pub(crate) fn functional_reset(&mut self, at: SimTime) {
         self.wrapper_reset(at);
@@ -639,7 +703,7 @@ impl PortState {
                             };
                         }
                         Instruction::ChannelId { channel_select }
-                            if shift && chosen(channel_select) =>
+                            if shift && chosen(channel_select) && !next.disabled =>
                         {
                             next.serial_out = Logic::X; // Table 118 is write-only.
                             next.channel_id_shift = if input.known().is_some() {
@@ -834,7 +898,7 @@ impl PortState {
                         }
                         Instruction::ExtestRx { channel_select }
                         | Instruction::ExtestTx { channel_select }
-                            if chosen(channel_select) =>
+                            if chosen(channel_select) && !next.disabled =>
                         {
                             let rx = matches!(next.instruction, Instruction::ExtestRx { .. });
                             if next.boundary_shift.len() != crate::boundary::WBR_BITS {
@@ -856,6 +920,38 @@ impl PortState {
                                 } else {
                                     Logic::X
                                 });
+                            }
+                        }
+                        Instruction::ChannelDisable { channel_select } if chosen(channel_select) => {
+                            // Write-only 1-bit WDR (Table 125).
+                            if shift {
+                                next.serial_out = next.channel_disable_shift.unwrap_or(Logic::X);
+                                next.channel_disable_shift =
+                                    Some(if input.known().is_some() { input } else { Logic::X });
+                            }
+                        }
+                        Instruction::WoscRun => {
+                            if shift {
+                                next.serial_out = next.wosc_run_shift.unwrap_or(Logic::X);
+                                next.wosc_run_shift =
+                                    Some(if input.known().is_some() { input } else { Logic::X });
+                            }
+                        }
+                        Instruction::WoscCount => {
+                            if capture {
+                                next.wosc_count_shift = next.wosc_view.clone().ok_or_else(|| {
+                                    PortViolation::unsupported(
+                                        "WOSC configuration",
+                                        "JESD238B.01 section 13.5.18",
+                                        "WOSC requires declared oscillator support",
+                                    )
+                                })?;
+                            } else if shift {
+                                if next.wosc_count_shift.len() != 25 {
+                                    next.wosc_count_shift = vec![Logic::X; 25];
+                                }
+                                next.serial_out = next.wosc_count_shift.remove(0);
+                                next.wosc_count_shift.push(Logic::X); // Read-only (§13.3.1).
                             }
                         }
                         Instruction::AwordMisrConfig { channel_select } if chosen(channel_select) => {
@@ -968,7 +1064,7 @@ impl PortState {
                     let channel = (next.wir_value >> 8) as u8;
                     if matches!(
                         opcode,
-                        1 | 2 | 6 | 7 | 8 | 9 | 0x0a | 0x0b | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x13 | 0x15
+                        1 | 2 | 6 | 7 | 8 | 9 | 0x0a | 0x0b | 0x14 | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x13 | 0x15
                             | 0x18 | 0x19 | 0x1a | 0x1b
                     )
                         && next.wir_known_mask & 0x1f00 != 0x1f00
@@ -983,7 +1079,7 @@ impl PortState {
                         0 => Instruction::Bypass,
                         5 => Instruction::HbmReset,
                         0x0b if channel <= 0x0f || channel == 0x1f => {
-                            if chosen(channel) && next.channel_id_config.is_none() {
+                            if chosen(channel) && !next.disabled && next.channel_id_config.is_none() {
                                 return Err(PortViolation::unsupported(
                                     "CHANNEL_ID output timing",
                                     "JESD238B.01 Tables 118/134",
@@ -1089,8 +1185,49 @@ impl PortState {
                                 "lane repair selects one channel (00h-0Fh); 1Fh is reserved; Table 108",
                             ));
                         }
+                        0x14 if channel <= 0x0f || channel == 0x1f => {
+                            match next.channel_disable_support {
+                                None if chosen(channel) => {
+                                    return Err(PortViolation::unsupported(
+                                        "CHANNEL_DISABLE configuration",
+                                        "JESD238B.01 section 13.5.16",
+                                        "CHANNEL_DISABLE requires declared support",
+                                    ));
+                                }
+                                Some(false) if channel == 0x1f => {
+                                    return Err(PortViolation::unsupported(
+                                        "all-channel CHANNEL_DISABLE",
+                                        "JESD238B.01 Table 108; section 13.5.16",
+                                        "the all-channel CHANNEL_DISABLE form is optional and not declared",
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            Instruction::ChannelDisable { channel_select: channel }
+                        }
+                        0x14 => {
+                            return Err(PortViolation::needs(
+                                "CHANNEL_DISABLE channel selection",
+                                "JESD238B.01 Table 108",
+                                "CHANNEL_DISABLE selects one channel (00h-0Fh) or all (1Fh)",
+                            ));
+                        }
+                        0x16 | 0x17 => {
+                            if next.wosc_view.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "WOSC configuration",
+                                    "JESD238B.01 section 13.5.18",
+                                    "WOSC requires declared oscillator support",
+                                ));
+                            }
+                            if opcode == 0x16 {
+                                Instruction::WoscRun
+                            } else {
+                                Instruction::WoscCount
+                            }
+                        }
                         1 | 2 if channel <= 0x0f || channel == 0x1f => {
-                            if chosen(channel) && next.boundary_view.is_none() {
+                            if chosen(channel) && !next.disabled && next.boundary_view.is_none() {
                                 return Err(PortViolation::unsupported(
                                     "EXTEST configuration",
                                     "JESD238B.01 section 13.5.2; Table 134",
@@ -1225,6 +1362,7 @@ impl PortState {
                         Instruction::SelfRep { .. } => Some("SELF_REP"),
                         Instruction::ExtestRx { .. } => Some("EXTEST_RX"),
                         Instruction::ExtestTx { .. } => Some("EXTEST_TX"),
+                        Instruction::ChannelDisable { .. } => Some("CHANNEL_DISABLE"),
                         _ => None,
                     };
                     if let Some(name) = destructive_name

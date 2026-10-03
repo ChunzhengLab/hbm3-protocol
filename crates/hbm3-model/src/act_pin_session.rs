@@ -22,6 +22,9 @@ pub struct ActPinSession {
     boundary_tx: Option<(SimTime, Vec<crate::pins::Logic>)>,
     #[serde(default)]
     boundary_active: bool,
+    /// CHANNEL_DISABLE applied to the output buses (section 13.5.16).
+    #[serde(default)]
+    disabled_outputs: bool,
     /// The rising-edge half of an AWORD MISR cycle awaiting its falling edge.
     #[serde(default)]
     aword_rise: Option<[crate::pins::Logic; 19]>,
@@ -165,10 +168,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE23\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE24\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE23\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE24\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -393,6 +396,7 @@ impl ActPinSession {
             controller_levels: std::collections::BTreeMap::new(),
             boundary_tx: None,
             boundary_active: false,
+            disabled_outputs: false,
             initialization: crate::pin_initialization::PinInitialization::new(preinitialized),
             init_output_at: None,
             wsp,
@@ -437,6 +441,10 @@ impl ActPinSession {
         })
     }
     pub fn wso(&self) -> Option<crate::pins::Logic> {
+        // A disabled channel drives WSO statically LOW (section 13.5.16).
+        if self.core.channel_disabled() && self.wsp.is_some() {
+            return Some(crate::pins::Logic::Zero);
+        }
         self.wsp.as_ref().map(crate::wsp::WspPins::wso)
     }
     pub fn drain_wso(&mut self) -> Vec<crate::wsp::WsoOutput> {
@@ -756,6 +764,14 @@ impl ActPinSession {
                             update.update_delay_fs,
                         )?;
                     }
+                }
+            }
+            if observation.kind == "ChannelDisabled" && !self.disabled_outputs {
+                self.disabled_outputs = true;
+                for pc in 0..2 {
+                    self.output_queue.entry(observation.at).or_default().actions[pc].push(
+                        crate::read_pins::ReadPinAction::Boundary(Some(Default::default())),
+                    );
                 }
             }
             if observation.kind == "ChannelIdOutputChanged" {
@@ -1395,6 +1411,23 @@ impl ActPinSession {
             .as_mut()
             .ok_or("internal: pin stage context missing")?;
         let mut physical_drives = std::mem::take(&mut pending.drives);
+        // Section 13.5.16: a disabled channel turns its AWORD and DWORD
+        // input and output buffers off; CK and WDQS may float. Only the
+        // common reset and wrapper pins still reach it.
+        let disabled = self.core.channel_disabled();
+        if disabled {
+            physical_drives.retain(|d| crate::pin_stack::SHARED_PINS.contains(&d.pin.as_str()));
+        }
+        if disabled != self.disabled_outputs {
+            self.disabled_outputs = disabled;
+            for pc in 0..2 {
+                self.output_queue.entry(at).or_default().actions[pc].push(
+                    crate::read_pins::ReadPinAction::Boundary(
+                        disabled.then(std::collections::BTreeMap::new),
+                    ),
+                );
+            }
+        }
         if self.core.config().raw().extest.is_some() {
             for drive in &physical_drives {
                 self.controller_levels.insert(drive.pin.clone(), drive.value);
@@ -1756,6 +1789,7 @@ impl ActPinSession {
 
             if self.read_config.is_some()
                 || self.core.config().raw().extest.is_some()
+                || self.core.config().raw().channel_disable.is_some()
                 || self.core.config().raw().data_parity.is_some()
                 || self.alignment.is_some()
                 || self.duty.is_some()
@@ -2712,6 +2746,7 @@ impl ActPinSession {
                     .map(|(output, duty)| output.min(duty));
                 if self.read_config.is_some()
                     || self.core.config().raw().extest.is_some()
+                || self.core.config().raw().channel_disable.is_some()
                     || self.core.config().raw().data_parity.is_some()
                     || self.alignment.is_some()
                     || self.duty.is_some()

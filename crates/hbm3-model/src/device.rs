@@ -30,6 +30,8 @@ mod lane_repair_port;
 mod row_repair_port;
 #[path = "loopback_port.rs"]
 mod loopback_port;
+#[path = "misc_port.rs"]
+mod misc_port;
 #[path = "mode_register_port.rs"]
 mod mode_register_port;
 #[path = "test_port_evaluation.rs"]
@@ -447,6 +449,18 @@ pub struct Simulator {
     /// (EXTEST_RX capture evidence, section 13.5.2).
     #[serde(default)]
     boundary_views: BTreeMap<SimTime, Vec<crate::pins::Logic>>,
+    /// WDQS oscillator (section 6.10.1); every channel's copy sees the same
+    /// global WOSC instructions.
+    #[serde(default)]
+    wosc: crate::wosc::WoscState,
+    /// An instruction other than BYPASS/DEVICE_ID was loaded since the last
+    /// reset (all-channel CHANNEL_DISABLE, section 13.5.16).
+    #[serde(default)]
+    non_bypass_loaded: bool,
+    /// MR8 OP0 DA lockout (section 13.1.1): survives every reset until power
+    /// is removed.
+    #[serde(default)]
+    da_locked: bool,
     /// Table 133 note 4 raised by another channel's hard or self repair:
     /// set by the device container before each step.
     device_repair_lock: Option<crate::ieee1500::DestructiveAccess>,
@@ -605,6 +619,9 @@ impl Simulator {
             row_repair: Default::default(),
             loopback: Default::default(),
             boundary_views: BTreeMap::new(),
+            wosc: Default::default(),
+            non_bypass_loaded: false,
+            da_locked: false,
             device_repair_lock: None,
             last_mission_at: None,
             mrs_windows: BTreeSet::new(),
@@ -790,10 +807,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-22\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-23\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-22\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-23\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1412,10 +1429,21 @@ impl Simulator {
     /// A mode-register bit as currently known, including documented reset
     /// defaults of unprogrammed fields (Tables 10-27).
     pub fn known_mode_bit(&self, address: u8, bit: u8) -> Option<bool> {
-        self.registers
-            .wrapper_bits(&self.config)
+        self.wrapper_mode_bits()
             .get(usize::from(address) * 8 + usize::from(bit))
             .and_then(|logic| logic.known())
+    }
+    /// The mode registers as MODE_REGISTER_DUMP_SET reads them. Table 20
+    /// note 3: the DA lockout bit reads 1 until power-off, also while MR8 is
+    /// otherwise unprogrammed after a reset.
+    pub(crate) fn wrapper_mode_bits(&self) -> Vec<crate::pins::Logic> {
+        let mut bits = self.registers.wrapper_bits(&self.config);
+        if self.da_locked
+            && let Some(op0) = bits.get_mut(64)
+        {
+            *op0 = crate::pins::Logic::One;
+        }
+        bits
     }
     pub fn lane_repair(&self) -> &crate::lane_repair::LaneRepairState {
         &self.lane_repair
@@ -1444,6 +1472,15 @@ impl Simulator {
         {
             self.boundary_views = self.boundary_views.split_off(&keep);
         }
+    }
+    pub fn wosc(&self) -> &crate::wosc::WoscState {
+        &self.wosc
+    }
+    pub fn da_locked(&self) -> bool {
+        self.da_locked
+    }
+    pub fn channel_disabled(&self) -> bool {
+        self.test_port.disabled
     }
     pub(crate) fn last_mission_at(&self) -> Option<SimTime> {
         self.last_mission_at
@@ -3365,6 +3402,18 @@ impl Simulator {
             // Soft row repairs revert and unlock; the original rows were not
             // refreshed while mapped out (section 13.5.5). Hard and self
             // repair in progress were rejected in preparation.
+            // Section 13.5.16: RESET_n and WRST_n both LOW re-enable a
+            // disabled channel. RESET_n invalidates a running oscillator.
+            if matches!(
+                action,
+                crate::lifecycle::InitAction::PowerStable { wrst_low: true, .. }
+                    | crate::lifecycle::InitAction::FunctionalReset { wrst_low: true }
+            ) || self.test_port.reset_asserted
+            {
+                self.test_port.disabled = false;
+            }
+            self.wosc.reset();
+            self.non_bypass_loaded = false;
             // Loopback MISR contents are not defined after a reset; only
             // WRST_n disables the AWORD MISR modes (section 13.3.4).
             let aword_config = self.loopback.aword_config;
@@ -3522,6 +3571,17 @@ impl Simulator {
                     None,
                 );
             }
+        }
+        self.wosc = prepared.misc.wosc;
+        self.non_bypass_loaded = prepared.misc.non_bypass_loaded;
+        if prepared.misc.disable {
+            self.observe(
+                "ChannelDisabled",
+                &input.id,
+                "CHANNEL_DISABLE: AWORD/DWORD buffers off, WSO LOW; section 13.5.16".into(),
+                None,
+                None,
+            );
         }
         if let Some(loopback) = prepared.loopback {
             if loopback.memory_loss {
@@ -4337,6 +4397,10 @@ impl Simulator {
                         crate::contracts::StateSubject::Mode(*address),
                         fact.reference.clone(),
                     );
+                    // Section 13.1.1: MR8 OP0 locks the DA port until power-off.
+                    if *address == 8 && *value & 1 != 0 {
+                        self.da_locked = true;
+                    }
                     // Table 18: with loopback enabled, OP[5:3]=000 presets the
                     // DWORD MISR and clears the DWORD sticky bits.
                     if *address == 7
@@ -4407,6 +4471,9 @@ impl Simulator {
                 self.ecc_reads.clear();
             }
             self.registers = value;
+            if self.da_locked {
+                self.registers.keep_da_lockout();
+            }
         }
         if let Some(value) = prepared.lifecycle {
             self.lifecycle = value;

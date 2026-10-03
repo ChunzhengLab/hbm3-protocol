@@ -147,10 +147,10 @@ impl WspPinSession {
         self.core.read_memory(address)
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-WSPSTATE20\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-WSPSTATE21\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE20\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE21\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.pins.sequence == u64::MAX {
             return Err("invalid WSP snapshot sequence".into());
@@ -254,6 +254,9 @@ pub(crate) struct WspPins {
     ready: bool,
     sequence: u64,
     external: Option<SimTime>,
+    /// The channel is disabled (section 13.5.16): WSO stays LOW.
+    #[serde(default)]
+    disabled: bool,
 }
 impl WspPins {
     pub(crate) fn wso(&self) -> Logic {
@@ -293,6 +296,7 @@ impl WspPins {
             ready: false,
             sequence: 0,
             external: None,
+            disabled: false,
         })
     }
     pub(crate) fn hold(&self) -> SimDuration {
@@ -590,10 +594,12 @@ impl WspPins {
             // not lose its destructive consequence merely due to delivery lag.
             self.flush_outputs(SimTime(at.0.saturating_sub(1)));
             self.output_queue.retain(|time, _| *time < at);
-            self.wso = Logic::X;
+            // A disabled channel keeps WSO LOW (section 13.5.16).
+            let value = if self.disabled { Logic::Zero } else { Logic::X };
+            self.wso = value;
             self.outputs.push(WsoOutput {
                 at,
-                value: Logic::X,
+                value,
                 operation: "WRST_n".into(),
                 output_valid_max: None,
                 source: SOURCE.into(),
@@ -614,6 +620,7 @@ impl WspPins {
         if observation.kind == "TestPortEvent" {
             let report: PortReport =
                 serde_json::from_str(&observation.detail).map_err(|e| e.to_string())?;
+            self.disabled = report.state.disabled;
             if matches!(report.event, PortEvent::Falling { .. }) {
                 let at = observation
                     .at

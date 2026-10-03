@@ -745,6 +745,7 @@ impl Stack {
             }
             if config.density_code != first.density_code
                 || config.startup != first.startup
+                || config.wosc != first.wosc
                 || serde_json::to_value(&config.device_identity).map_err(|e| e.to_string())?
                     != identity
             {
@@ -1178,10 +1179,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-11\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-12\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-11\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-12\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

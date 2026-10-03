@@ -14,7 +14,7 @@ impl Simulator {
         event: &PortEvent,
     ) -> ExecutionResult<Option<PreparedCommand>> {
         if self.config.raw().mode_register_port.is_some() {
-            port.set_mode_registers(self.registers.wrapper_bits(&self.config));
+            port.set_mode_registers(self.wrapper_mode_bits());
         }
         if port.reset_asserted
             || !matches!(port.instruction, Instruction::ModeRegisterDumpSet { .. })

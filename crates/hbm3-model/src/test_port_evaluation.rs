@@ -13,6 +13,7 @@ pub(super) struct PreparedPort {
     pub lanes: Option<crate::lane_repair::LaneRepairState>,
     pub rows: Option<super::row_repair_port::PreparedRows>,
     pub loopback: Option<super::loopback_port::PreparedLoopback>,
+    pub misc: super::misc_port::PreparedMisc,
     pub report: PortReport,
     pub reset_started: bool,
     pub fact: ControlFact,
@@ -55,6 +56,16 @@ impl Simulator {
                     .as_ref()
                     .map(|s| (mask(&s.group_1c), mask(&s.group_1d))),
             });
+        }
+        port.set_channel_disable_support(
+            self.config
+                .raw()
+                .channel_disable
+                .as_ref()
+                .map(|c| c.all_channels.is_some()),
+        );
+        if self.config.raw().wosc.is_some() {
+            port.set_wosc_view(self.wosc.bits());
         }
         if self.config.raw().extest.is_some() {
             port.set_boundary_view(
@@ -225,6 +236,15 @@ impl Simulator {
         let rows =
             self.prepare_wrapper_rows(at, &before_port, &port, event, &reference, &mut decision)?;
         let loopback = self.prepare_wrapper_loopback(at, &before_port, &port, event, &mut decision)?;
+        let misc = self.prepare_wrapper_misc(at, &before_port, &port, event, &mut decision)?;
+        if misc.disable {
+            port.disabled = true;
+        }
+        // Section 13.5.16: RESET_n and WRST_n both LOW re-enable the
+        // channel, whichever falls first.
+        if matches!(event, PortEvent::Reset) && self.lifecycle.reset_n_asserted() {
+            port.disabled = false;
+        }
         let mut lifecycle = self.lifecycle.clone();
         let mut constraints = vec![RuleRef::new(
             "wrapper event interpretation",
@@ -279,6 +299,7 @@ impl Simulator {
                 lanes,
                 rows,
                 loopback,
+                misc,
                 report,
                 reset_started,
                 fact,

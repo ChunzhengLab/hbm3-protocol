@@ -272,6 +272,29 @@ pub struct LaneRepairConfig {
     pub soft_delay: Parameter,
     pub hard_delay: Parameter,
 }
+/// CHANNEL_DISABLE (section 13.5.16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelDisableConfig {
+    /// The all-channel (1Fh) form is optional (Table 108); declared support.
+    #[serde(default)]
+    pub all_channels: Option<Evidence>,
+}
+/// WOSC_RUN/WOSC_COUNT (section 6.10.1, 13.5.18). The oscillator period is
+/// vendor specific; without it COUNT and VALID stay unknown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WoscConfig {
+    #[serde(default)]
+    pub period: Option<Parameter>,
+}
+/// DA test port shell (section 13.1): only selection and the MR8 OP0
+/// lockout are modeled; DA functions are vendor specific.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectAccessConfig {
+    pub evidence: Evidence,
+}
 /// EXTEST boundary scan (section 13.5.2). tOVEXT has no standard value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,6 +421,12 @@ pub struct Config {
     pub loopback: Option<LoopbackConfig>,
     #[serde(default)]
     pub extest: Option<ExtestConfig>,
+    #[serde(default)]
+    pub channel_disable: Option<ChannelDisableConfig>,
+    #[serde(default)]
+    pub wosc: Option<WoscConfig>,
+    #[serde(default)]
+    pub direct_access: Option<DirectAccessConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -787,6 +816,33 @@ impl Config {
                     return Err("tSLREP/tHLREP require fs".into());
                 }
             }
+        }
+        for (name, present) in [
+            ("CHANNEL_DISABLE", self.channel_disable.is_some()),
+            ("WOSC", self.wosc.is_some()),
+            ("DA lockout", self.direct_access.is_some()),
+        ] {
+            if present && !self.features.iter().any(|f| f == "mbist") {
+                return Err(format!("{name} requires IEEE1500 wrapper support (mbist feature)"));
+            }
+        }
+        if let Some(all) = self.channel_disable.as_ref().and_then(|c| c.all_channels.as_ref()) {
+            validate_parameter_source(
+                &Parameter { value: 1, unit: Unit::Fs, evidence: all.clone() },
+                self.kind,
+            )?;
+        }
+        if let Some(period) = self.wosc.as_ref().and_then(|w| w.period.as_ref()) {
+            validate_parameter(period, self.kind)?;
+            if period.unit != Unit::Fs {
+                return Err("WOSC period requires fs".into());
+            }
+        }
+        if let Some(da) = &self.direct_access {
+            validate_parameter_source(
+                &Parameter { value: 1, unit: Unit::Fs, evidence: da.evidence.clone() },
+                self.kind,
+            )?;
         }
         if let Some(extest) = &self.extest {
             if !self.features.iter().any(|f| f == "mbist") {

@@ -317,6 +317,13 @@ impl ModeRegisters {
             .copied()
             .ok_or("mode register address out of range".into())
     }
+    /// Table 20 note 3: once set, MR8 OP0 (DA lockout) clears only on
+    /// power-off; a later MRS cannot clear the programmed bit.
+    pub(crate) fn keep_da_lockout(&mut self) {
+        if let Some(Some(v)) = self.values.get_mut(8) {
+            *v |= 1;
+        }
+    }
     pub fn write(&mut self, address: u8, value: u8, config: &ValidatedConfig) -> Result<()> {
         let (next, violation) = self.prepare_write(address, value, config)?;
         if let Some(v) = violation {
@@ -524,6 +531,7 @@ impl ModeRegisters {
                 }
             }
             8 if config.raw().rfm.is_some()
+                || config.raw().direct_access.is_some()
                 || config.raw().ecs.is_some()
                 || config.raw().wdqs_alignment.is_some()
                 || config.raw().duty_cycle.is_some() =>
@@ -542,6 +550,7 @@ impl ModeRegisters {
                     );
                 }
                 let supported = if config.raw().rfm.is_some() { 0x30 } else { 0 }
+                    | if config.raw().direct_access.is_some() { 1 } else { 0 }
                     | if config.raw().ecs.is_some() { 4 } else { 0 }
                     | if config.raw().duty_cycle.is_some() {
                         2

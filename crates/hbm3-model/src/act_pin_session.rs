@@ -22,6 +22,12 @@ pub struct ActPinSession {
     training_receivers: [crate::pins::DifferentialReceiver; 2],
     ca_parity: Option<crate::ca_parity::CaParity>,
     ca_reports: Vec<crate::ca_parity::CaParityReport>,
+    /// Lane repair routing (section 6.7): the last controller drive of every
+    /// governed bump, and the mapping version they were last routed with.
+    #[serde(default)]
+    lane_physical: std::collections::BTreeMap<String, PinDrive>,
+    #[serde(default)]
+    lane_version: u64,
     /// Prefix of `ca_reports` already recorded as core diagnostics.
     #[serde(default)]
     ca_recorded: usize,
@@ -103,6 +109,8 @@ struct StageContext {
     drives: Vec<PinDrive>,
     power_stable: bool,
     data: [Vec<PinDrive>; 2],
+    /// The same DWORD drives on their physical bumps (output contention).
+    data_physical: [Vec<PinDrive>; 2],
     batch: Option<crate::clocked::ClockBatch>,
     physical_faults: PhysicalFaults,
     physical_declarations: Vec<(u8, crate::write_strobe::WriteEdgeDeclaration)>,
@@ -116,6 +124,7 @@ impl StageContext {
             drives: vec![],
             power_stable: false,
             data: [vec![], vec![]],
+            data_physical: [vec![], vec![]],
             batch: None,
             physical_faults: vec![],
             physical_declarations: vec![],
@@ -143,10 +152,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE19\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE20\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE19\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE20\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -377,6 +386,8 @@ impl ActPinSession {
             training_receivers: Default::default(),
             ca_parity,
             ca_reports: vec![],
+            lane_physical: Default::default(),
+            lane_version: 0,
             ca_recorded: 0,
             output_buses: [
                 crate::read_pins::ReadPinBus::new()?,
@@ -1274,8 +1285,79 @@ impl ActPinSession {
             .stage
             .as_mut()
             .ok_or("internal: pin stage context missing")?;
-        let drives = std::mem::take(&mut pending.drives);
-        let drives = &drives[..];
+        let physical_drives = std::mem::take(&mut pending.drives);
+        // Section 6.7: receivers see logical lanes. A repaired bump's input
+        // buffer is off; a remapped lane is read from its new bump; RA/RD
+        // carry the chain's last lane or nothing. A mapping change re-routes
+        // every lane from the bumps' current levels.
+        let lanes = self.core.lane_repair();
+        let mapping = lanes.mapping();
+        let version = lanes.version;
+        // Validate the raw batch: routing keys drives by bump and would
+        // otherwise collapse a duplicate update.
+        let mut seen = std::collections::BTreeSet::new();
+        if physical_drives
+            .iter()
+            .any(|d| !seen.insert((d.pin.as_str(), d.driver)))
+        {
+            return Err("duplicate driver update in pin batch".into());
+        }
+        let mut data_physical: [Vec<PinDrive>; 2] = [Vec::new(), Vec::new()];
+        let mut changed = std::collections::BTreeSet::new();
+        let mut routed = Vec::new();
+        for drive in &physical_drives {
+            if crate::lane_repair::LaneMapping::governs(&drive.pin) {
+                if let Some((pc, pin)) = crate::lane_repair::dword_local(&drive.pin) {
+                    data_physical[pc].push(PinDrive {
+                        pin,
+                        ..drive.clone()
+                    });
+                }
+                self.lane_physical.insert(drive.pin.clone(), drive.clone());
+                changed.insert(drive.pin.clone());
+            } else {
+                routed.push(drive.clone());
+            }
+        }
+        if version != self.lane_version {
+            // Every logical lane takes its new bump; one whose new bump was
+            // never driven has no controller drive (Z), not the old level.
+            self.lane_version = version;
+            changed.extend(mapping.input.keys().cloned());
+            for pc in 0..2 {
+                let (out, disabled) = mapping.local_output(pc);
+                self.output_buses[pc].set_lane_map(out, disabled);
+            }
+        }
+        for bump in changed {
+            let Some(logical) = mapping.input.get(&bump) else {
+                continue;
+            };
+            // Clearing an old drive never adds an input the session does not
+            // instantiate (no DWORD without write data, no column bus).
+            let instantiated = if crate::lane_repair::dword_local(logical).is_some() {
+                self.write_config.is_some()
+            } else if logical.starts_with('C') || logical == "APAR" || logical == "ARFU" {
+                self.column.is_some()
+            } else {
+                true
+            };
+            if !instantiated && !self.lane_physical.contains_key(&bump) {
+                continue;
+            }
+            let (driver, value) = self
+                .lane_physical
+                .get(&bump)
+                .map_or((crate::pins::Driver::Controller, crate::pins::Logic::Z), |d| {
+                    (d.driver, d.value)
+                });
+            routed.push(PinDrive {
+                pin: logical.clone(),
+                driver,
+                value,
+            });
+        }
+        let drives = &routed[..];
         let mut control = Vec::new();
         let mut data: [Vec<PinDrive>; 2] = [Vec::new(), Vec::new()];
         for drive in drives {
@@ -1321,6 +1403,13 @@ impl ActPinSession {
                 if self.write_config.is_none() {
                     return Err("data pins require write-data session".into());
                 }
+                // DPAR and WDQS cannot be remapped (6.7.2): same bump.
+                if !crate::lane_repair::LaneMapping::governs(&drive.pin) {
+                    data_physical[pc].push(PinDrive {
+                        pin: pin.clone(),
+                        ..drive.clone()
+                    });
+                }
                 data[pc].push(PinDrive {
                     pin,
                     ..drive.clone()
@@ -1338,6 +1427,7 @@ impl ActPinSession {
             .as_mut()
             .ok_or("internal: pin stage context missing")?;
         pending.data = data;
+        pending.data_physical = data_physical;
         pending.batch = Some(batch);
         Ok(())
     }
@@ -1350,6 +1440,7 @@ impl ActPinSession {
             .ok_or("internal: pin stage context missing")?;
         let power_stable = context.power_stable;
         let data = std::mem::take(&mut context.data);
+        let data_physical = std::mem::take(&mut context.data_physical);
         let batch = context.batch.take().ok_or("internal: pin batch missing")?;
         let result: Result<()> = (|| {
             let static_low = self.sampler.inspect("CK_t")?.value == crate::pins::Logic::Zero
@@ -1510,7 +1601,7 @@ impl ActPinSession {
                 || self.duty.is_some()
             {
                 let work = self.output_queue.entry(at).or_default();
-                for (pc, updates) in data.iter().enumerate() {
+                for (pc, updates) in data_physical.iter().enumerate() {
                     work.controller[pc].extend(
                         updates
                             .iter()

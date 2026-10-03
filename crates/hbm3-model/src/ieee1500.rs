@@ -94,6 +94,9 @@ pub enum Instruction {
     DeviceId { channel_select: u8 },
     EcsErrorLog { channel_select: u8 },
     ModeRegisterDumpSet { channel_select: u8 },
+    /// 12h/13h (section 13.5.15): one channel only, no 1Fh form.
+    SoftLaneRepair { channel_select: u8 },
+    HardLaneRepair { channel_select: u8 },
 }
 impl Instruction {
     /// Table 108 / section 13.2.3: global instructions (WIR[12:8] = Xh) act on
@@ -108,7 +111,9 @@ impl Instruction {
             | Instruction::ChannelTemperature { channel_select }
             | Instruction::DeviceId { channel_select }
             | Instruction::EcsErrorLog { channel_select }
-            | Instruction::ModeRegisterDumpSet { channel_select } => {
+            | Instruction::ModeRegisterDumpSet { channel_select }
+            | Instruction::SoftLaneRepair { channel_select }
+            | Instruction::HardLaneRepair { channel_select } => {
                 Self::names(channel_select, channel)
             }
         }
@@ -180,6 +185,12 @@ pub struct PortState {
     ecs_log: Option<Vec<Logic>>,
     mode_registers: Option<Vec<Logic>>,
     mode_register_shift: Vec<Logic>,
+    /// The channel's lane repair shadow (Table 124), set by the core before
+    /// each event; None when lane repair is not configured.
+    #[serde(default)]
+    lane_shadow: Option<Vec<Logic>>,
+    #[serde(default)]
+    lane_shift: Vec<Logic>,
     ecs_log_shift: Vec<Logic>,
     temperature_shift: u64,
     temperature_known: u64,
@@ -216,6 +227,8 @@ impl Default for PortState {
             ecs_log: None,
             mode_registers: None,
             mode_register_shift: vec![Logic::X; 128],
+            lane_shadow: None,
+            lane_shift: vec![Logic::X; 40],
             ecs_log_shift: vec![Logic::X; 216],
             temperature_shift: 0,
             temperature_known: 0,
@@ -264,6 +277,9 @@ impl PortState {
             Instruction::Mbist { .. } => Logic::X,
             Instruction::DeviceId { .. } => self.device_id_shift[0],
             Instruction::ModeRegisterDumpSet { .. } => self.mode_register_shift[0],
+            Instruction::SoftLaneRepair { .. } | Instruction::HardLaneRepair { .. } => {
+                self.lane_shift.first().copied().unwrap_or(Logic::X)
+            }
             Instruction::EcsErrorLog { .. } => self.ecs_log_shift[0],
             Instruction::Temperature => {
                 if self.temperature_known & 1 == 0 {
@@ -311,6 +327,12 @@ impl PortState {
     }
     pub(crate) fn shifted_mode_registers(&self) -> &[Logic] {
         &self.mode_register_shift
+    }
+    pub(crate) fn set_lane_shadow(&mut self, bits: Vec<Logic>) {
+        self.lane_shadow = Some(bits);
+    }
+    pub(crate) fn shifted_lanes(&self) -> &[Logic] {
+        &self.lane_shift
     }
     pub(crate) fn set_ecs_log(&mut self, bits: Vec<Logic>) {
         self.ecs_log = Some(bits);
@@ -520,6 +542,32 @@ impl PortState {
                                 });
                             }
                         }
+                        Instruction::SoftLaneRepair { channel_select }
+                        | Instruction::HardLaneRepair { channel_select }
+                            if chosen(channel_select) =>
+                        {
+                            // CaptureWR loads the shadow, not the fuses
+                            // (section 13.5.15); ShiftWR is LSB first.
+                            if capture {
+                                next.lane_shift = next.lane_shadow.clone().ok_or_else(|| {
+                                    PortViolation::unsupported(
+                                        "lane repair configuration",
+                                        "JESD238B.01 section 13.5.15; Table 134",
+                                        "lane repair requires declared tSLREP/tHLREP",
+                                    )
+                                })?;
+                            } else if shift {
+                                if next.lane_shift.len() != 40 {
+                                    next.lane_shift = vec![Logic::X; 40];
+                                }
+                                next.serial_out = next.lane_shift.remove(0);
+                                next.lane_shift.push(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
                         Instruction::EcsErrorLog { channel_select } if chosen(channel_select) => {
                             if capture {
                                 next.ecs_log_shift = next.ecs_log.clone().ok_or_else(|| {
@@ -614,7 +662,7 @@ impl PortState {
                     }
                     let opcode = next.wir_value as u8;
                     let channel = (next.wir_value >> 8) as u8;
-                    if matches!(opcode, 6 | 0x0b | 0x0e | 0x10 | 0x15 | 0x18)
+                    if matches!(opcode, 6 | 0x0b | 0x0e | 0x10 | 0x12 | 0x13 | 0x15 | 0x18)
                         && next.wir_known_mask & 0x1f00 != 0x1f00
                     {
                         return Err(PortViolation::unknown(
@@ -708,6 +756,31 @@ impl PortState {
                                 "reserved CHANNEL_TEMPERATURE channel selection; JESD238B.01 Tables 107/108",
                             ));
                         }
+                        0x12 | 0x13 if channel <= 0x0f => {
+                            if chosen(channel) && next.lane_shadow.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "lane repair configuration",
+                                    "JESD238B.01 section 13.5.15; Table 134",
+                                    "lane repair requires declared tSLREP/tHLREP",
+                                ));
+                            }
+                            if opcode == 0x12 {
+                                Instruction::SoftLaneRepair {
+                                    channel_select: channel,
+                                }
+                            } else {
+                                Instruction::HardLaneRepair {
+                                    channel_select: channel,
+                                }
+                            }
+                        }
+                        0x12 | 0x13 => {
+                            return Err(PortViolation::needs(
+                                "lane repair channel selection",
+                                "JESD238B.01 Table 108",
+                                "lane repair selects one channel (00h-0Fh); 1Fh is reserved; Table 108",
+                            ));
+                        }
                         // Table 108 note 1: unsupported standard encodings
                         // select BYPASS. Vendor-defined codes remain unknown.
                         3 | 4 | 0x0c | 0x1c..=0x3f => Instruction::Bypass,
@@ -733,10 +806,16 @@ impl PortState {
                     };
                     // Only selected channels are affected; selecting another or
                     // an unavailable channel has no effect here (section 13.2.3).
-                    if matches!(
-                        next.instruction,
-                        Instruction::Mbist { .. } | Instruction::ChannelId { .. }
-                    ) && next.selected()
+                    // Table 133 third group: interface state and core
+                    // memory content are not defined; a reset follows.
+                    let destructive_name = match next.instruction {
+                        Instruction::Mbist { .. } => Some("MBIST"),
+                        Instruction::ChannelId { .. } => Some("CHANNEL_ID"),
+                        Instruction::HardLaneRepair { .. } => Some("HARD_LANE_REPAIR"),
+                        _ => None,
+                    };
+                    if let Some(name) = destructive_name
+                        && next.selected()
                     {
                         destructive = true;
                         if matches!(next.instruction, Instruction::Mbist { .. }) {
@@ -745,12 +824,7 @@ impl PortState {
                         next.reset_required = Some(DestructiveAccess {
                             operation: id.into(),
                             at,
-                            instruction: if matches!(next.instruction, Instruction::Mbist { .. }) {
-                                "MBIST"
-                            } else {
-                                "CHANNEL_ID"
-                            }
-                            .into(),
+                            instruction: name.into(),
                         });
                     }
                 } else if update

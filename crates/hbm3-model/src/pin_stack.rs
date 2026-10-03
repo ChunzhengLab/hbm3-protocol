@@ -11,6 +11,8 @@
 //! is a device transaction: if any channel fails, every channel returns to
 //! the state before the step and the stack stops (SPEC 4.7; a model choice,
 //! physical RESET_n or WRCK edges cannot be withdrawn).
+//! A step that breaks a device-wide restriction (hard lane repair while a
+//! channel is in normal operation, Table 133 note 4) is withdrawn the same way.
 use crate::{
     Result,
     act_pin_session::ActPinSession,
@@ -320,16 +322,25 @@ impl PinStack {
                 failures.push((channel, error, diagnostic));
             }
         }
+        // A device-wide restriction is not any one channel's input: the
+        // whole step is withdrawn, so the outcome does not depend on how the
+        // inputs were batched.
+        let mut withdraw = broadcast;
+        // Other failures in the step do not mask it.
+        if let Some((channel, error)) = DeviceState::hard_repair_conflict(&self.cores()) {
+            failures.push((channel, error, None));
+            withdraw = true;
+        }
         if !failures.is_empty() {
             let mut attempt = vec![];
-            if broadcast {
+            if withdraw {
                 attempt = self.observations.split_off(first);
                 let observations = std::mem::take(&mut self.observations);
                 *self = backup;
                 self.observations = observations;
             }
             self.stopped = true;
-            if !broadcast {
+            if !withdraw {
                 // Channels that committed keep their work; the device view
                 // must include it.
                 self.frontier = Some(at);
@@ -359,7 +370,7 @@ impl PinStack {
                 self.device.diagnostics.push(StackDiagnostic {
                     channel: Some(channel),
                     diagnostic,
-                    withdrawn: broadcast,
+                    withdrawn: withdraw,
                     attempt: attempt.clone(),
                 });
             }
@@ -385,10 +396,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-05\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-06\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-05\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-06\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

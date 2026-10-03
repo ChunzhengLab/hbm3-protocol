@@ -10,6 +10,7 @@ pub(super) struct PreparedPort {
     pub port: PortState,
     pub lifecycle: crate::lifecycle::Lifecycle,
     pub modes: Option<PreparedCommand>,
+    pub lanes: Option<crate::lane_repair::LaneRepairState>,
     pub report: PortReport,
     pub reset_started: bool,
     pub fact: ControlFact,
@@ -35,6 +36,10 @@ impl Simulator {
             .evaluated_domains
             .push(Domain::WrapperPort);
         let mut port = self.test_port.clone();
+        if self.config.raw().lane_repair.is_some() {
+            port.set_lane_shadow(self.lane_repair.shadow.bits());
+        }
+        let before_port = port.clone();
         let mut modes = match self.prepare_wrapper_modes(at, &mut port, input, event) {
             Ok(modes) => modes,
             Err(failure) => {
@@ -115,6 +120,12 @@ impl Simulator {
                 .evaluated_domains
                 .push(Domain::Initialization);
         }
+        let reference = FactRef {
+            operation: input.id.clone(),
+            fact: FactKey::TestPortAction,
+        };
+        let lanes =
+            self.prepare_wrapper_lanes(at, &before_port, &port, event, &reference, &mut decision)?;
         let mut lifecycle = self.lifecycle.clone();
         let mut constraints = vec![RuleRef::new(
             "wrapper event interpretation",
@@ -125,10 +136,6 @@ impl Simulator {
             self.test_port.evidence_ref(),
             self.lifecycle.configuration_origin(),
         ];
-        let reference = FactRef {
-            operation: input.id.clone(),
-            fact: FactKey::TestPortAction,
-        };
         if let Some(asserted) = report.functional_reset {
             let preparation = lifecycle.prepare_test_reset(at, asserted, reference.clone());
             decision.blockers.extend(preparation.decision.blockers);
@@ -170,6 +177,7 @@ impl Simulator {
                 port,
                 lifecycle,
                 modes,
+                lanes,
                 report,
                 reset_started,
                 fact,

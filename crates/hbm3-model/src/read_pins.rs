@@ -41,6 +41,12 @@ pub struct ReadPinSnapshot {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReadPinBus {
     bus: PinBus,
+    /// Lane repair (section 6.7.2): logical -> physical names and repaired
+    /// bumps; empty means the identity mapping.
+    #[serde(default)]
+    lane_out: BTreeMap<String, String>,
+    #[serde(default)]
+    lane_disabled: std::collections::BTreeSet<String>,
     encoder: crate::dbi::DbiEncoder,
     last_parity: Logic,
     normal_derr: Logic,
@@ -87,7 +93,35 @@ impl ReadPinBus {
             last_severity: [Logic::Zero; 2],
             interface_undefined: false,
             channel_identification: None,
+            lane_out: BTreeMap::new(),
+            lane_disabled: Default::default(),
         })
+    }
+    /// Install this PC's lane repair view (logical -> physical, repaired).
+    pub(crate) fn set_lane_map(
+        &mut self,
+        out: BTreeMap<String, String>,
+        disabled: std::collections::BTreeSet<String>,
+    ) {
+        self.lane_out = out;
+        self.lane_disabled = disabled;
+    }
+    fn physical(&self, logical: &str) -> String {
+        self.lane_out
+            .get(logical)
+            .cloned()
+            .unwrap_or_else(|| logical.to_string())
+    }
+    /// Physical byte parity of a DWORD bump (section 6.7.2: RD0 sits in an
+    /// even byte, RD1 in an odd one); None for non-DWORD pins.
+    fn physical_odd(pin: &str) -> Option<bool> {
+        let number = |prefix: &str| pin.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok());
+        number("DQ")
+            .map(|i| (i / 8) % 2 == 1)
+            .or_else(|| number("DBI").map(|b| b % 2 == 1))
+            .or_else(|| number("ECC").map(|l| l == 1))
+            .or_else(|| number("SEV").map(|l| l == 1))
+            .or_else(|| number("RD").map(|r| r == 1))
     }
     pub fn inspect(&self, pin: &str) -> Result<&ResolvedPin> {
         self.bus.inspect(pin)
@@ -169,39 +203,45 @@ impl ReadPinBus {
                     );
                 }
                 ReadPinAction::PreconditionOdd | ReadPinAction::PreconditionEven => {
+                    // Output drivers of a physical byte enable together; a
+                    // remapped lane follows the byte of its bump (RD0 even,
+                    // RD1 odd; section 6.7.2), not of its logical lane.
                     let odd = matches!(action, ReadPinAction::PreconditionOdd);
+                    let mut values = BTreeMap::new();
                     for (lane, value) in drive_dword(self.encoder.last).into_iter().enumerate() {
-                        if (lane / 8) % 2 == usize::from(odd) {
-                            device.insert(format!("DQ{lane}"), value);
-                        }
+                        values.insert(format!("DQ{lane}"), value);
                     }
-                    let lane = usize::from(odd);
-                    device.insert(
-                        format!("SEV{lane}"),
-                        if self.severity {
-                            self.last_severity[lane]
-                        } else {
-                            Logic::Z
-                        },
-                    );
-                    device.insert(
-                        format!("ECC{lane}"),
-                        if self.metadata {
-                            self.last_metadata[lane]
-                        } else {
-                            Logic::Z
-                        },
-                    );
+                    for lane in 0..2 {
+                        values.insert(
+                            format!("SEV{lane}"),
+                            if self.severity {
+                                self.last_severity[lane]
+                            } else {
+                                Logic::Z
+                            },
+                        );
+                        values.insert(
+                            format!("ECC{lane}"),
+                            if self.metadata {
+                                self.last_metadata[lane]
+                            } else {
+                                Logic::Z
+                            },
+                        );
+                    }
                     for byte in 0..4 {
-                        if byte % 2 == usize::from(odd) {
-                            device.insert(
-                                format!("DBI{byte}"),
-                                if self.rdbi {
-                                    self.encoder.last_dbi[byte]
-                                } else {
-                                    Logic::Z
-                                },
-                            );
+                        values.insert(
+                            format!("DBI{byte}"),
+                            if self.rdbi {
+                                self.encoder.last_dbi[byte]
+                            } else {
+                                Logic::Z
+                            },
+                        );
+                    }
+                    for (logical, value) in values {
+                        if Self::physical_odd(&self.physical(&logical)) == Some(odd) {
+                            device.insert(logical, value);
                         }
                     }
                 }
@@ -363,8 +403,17 @@ impl ReadPinBus {
             device.insert("RDQS_c".into(), Logic::One);
             device.insert("DERR".into(), Logic::Zero);
         }
+        // Logical lanes onto their bumps; repaired bumps are tri-stated
+        // (section 6.7.2). Non-DWORD names pass through unchanged.
+        let mut physical: BTreeMap<String, Logic> = BTreeMap::new();
+        for (pin, value) in device {
+            physical.insert(self.physical(&pin), value);
+        }
+        for pin in &self.lane_disabled {
+            physical.insert(pin.clone(), Logic::Z);
+        }
         let mut updates = controller.to_vec();
-        updates.extend(device.into_iter().map(|(pin, value)| PinDrive {
+        updates.extend(physical.into_iter().map(|(pin, value)| PinDrive {
             pin,
             driver: Driver::Device,
             value,

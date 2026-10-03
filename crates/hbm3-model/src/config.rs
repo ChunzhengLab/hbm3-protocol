@@ -264,6 +264,14 @@ pub struct ModeRegisterPortConfig {
     /// Vendor tUPDMRS, Table 134 note 14, independently of CA tMOD.
     pub update_delay: Parameter,
 }
+/// SOFT_LANE_REPAIR / HARD_LANE_REPAIR (section 13.5.15). Table 134 leaves
+/// tSLREP and tHLREP blank; both need a sourced value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneRepairConfig {
+    pub soft_delay: Parameter,
+    pub hard_delay: Parameter,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelIdConfig {
@@ -321,6 +329,8 @@ pub struct Config {
     pub channel_id: Option<ChannelIdConfig>,
     #[serde(default)]
     pub mode_register_port: Option<ModeRegisterPortConfig>,
+    #[serde(default)]
+    pub lane_repair: Option<LaneRepairConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -698,6 +708,17 @@ impl Config {
             validate_parameter(&port.update_delay, self.kind)?;
             if port.update_delay.unit != Unit::Fs {
                 return Err("tUPDMRS requires fs".into());
+            }
+        }
+        if let Some(lanes) = &self.lane_repair {
+            if !self.features.iter().any(|f| f == "mbist") {
+                return Err("lane repair requires IEEE1500 wrapper support (mbist feature)".into());
+            }
+            for p in [&lanes.soft_delay, &lanes.hard_delay] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("tSLREP/tHLREP require fs".into());
+                }
             }
         }
         if let Some(channel_id) = &self.channel_id {

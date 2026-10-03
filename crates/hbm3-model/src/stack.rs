@@ -585,6 +585,28 @@ impl DeviceState {
         }
     }
 
+    /// Table 133 note 4: while a hard lane repair runs or awaits its chip
+    /// reset, no channel may be in normal operation.
+    pub(crate) fn hard_repair_conflict(cores: &Cores) -> Option<(u8, String)> {
+        let repairing = cores.iter().find(|(_, s)| {
+            let lanes = s.lane_repair();
+            lanes.reset_required
+                || lanes
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.kind == crate::lane_repair::RepairKind::Hard)
+        })?;
+        let ready = cores
+            .iter()
+            .find(|(_, s)| s.initialization_state() == crate::lifecycle::InitState::Ready)?;
+        Some((
+            *repairing.0,
+            format!(
+                "hard lane repair on channel {} while channel {} is in normal operation; JESD238B.01 Table 133 note 4",
+                repairing.0, ready.0
+            ),
+        ))
+    }
     /// Record changes of channel-derived stack facts (CATTRIP force bits and
     /// ARFM levels) with the channel facts they come from.
     pub(crate) fn derive_facts(&mut self, at: SimTime, cores: &Cores) {
@@ -740,6 +762,11 @@ impl Stack {
                     .values()
                     .filter_map(|s| s.next_event_at().map(|t| t.0)),
             )
+            .chain(
+                self.channels
+                    .values()
+                    .filter_map(|s| s.next_lane_repair_at().map(|t| t.0)),
+            )
             .chain(self.device.next_thermal_wake(self.now))
             .min()
     }
@@ -766,10 +793,14 @@ impl Stack {
         for (&channel, config) in &self.configs {
             let mut config = config.clone();
             config.startup = Startup::Reset;
-            channels.insert(
-                channel,
-                Simulator::with_channel(config.validate()?, channel),
-            );
+            let mut sim = Simulator::with_channel(config.validate()?, channel);
+            // Fused lane repairs survive power removal (section 6.7).
+            if let Some(old) = self.channels.get(&channel) {
+                let mut lanes = old.lane_repair().clone();
+                lanes.settle(SimTime(at));
+                sim.restore_hard_lanes(lanes.hard);
+            }
+            channels.insert(channel, sim);
         }
         self.channels = channels;
         self.device.power_off(at);
@@ -786,10 +817,29 @@ impl Stack {
         let levels = DeviceState::level_snapshot(&self.cores());
         let mut channel_inputs: BTreeMap<u8, InputBatch> = BTreeMap::new();
         let mut bands = vec![];
+        let mut failures = vec![];
         if let Some(batch) = batch {
             for input in &batch.stack {
                 let command = match &input.event {
                     StackEvent::PowerOff => {
+                        // Section 13.5.15: tHLREP lets the device store the
+                        // vector permanently; power removed earlier leaves
+                        // the fuses unknown, which is not modeled.
+                        if let Some((channel, until)) = self.channels.iter().find_map(|(c, s)| {
+                            s.lane_repair()
+                                .hard_in_progress(SimTime(at))
+                                .map(|p| (*c, p.until))
+                        }) {
+                            failures.push((
+                                channel,
+                                format!(
+                                    "power removed at {at} fs before the hard lane repair store completes at {} fs leaves the fuses unknown; unsupported (JESD238B.01 section 13.5.15, Table 134 note 18)",
+                                    until.0
+                                ),
+                                None,
+                            ));
+                            break;
+                        }
                         self.power_off(at)?;
                         self.device.stack_fact(
                             &input.id,
@@ -890,9 +940,9 @@ impl Stack {
                 merged.ecs_cycles.extend(input.ecs_cycles);
             }
         }
-        let mut failures = vec![];
         let first_observation = self.observations.len();
-        for (&channel, sim) in &mut self.channels {
+        let refused = !failures.is_empty();
+        for (&channel, sim) in self.channels.iter_mut().filter(|_| !refused) {
             // The band the stack reports is evidence for every channel's
             // refresh obligation (the hottest die decides, 6.6.1).
             if let Some(error) = bands
@@ -915,9 +965,18 @@ impl Stack {
                 self.observations.push((channel, observation));
             }
         }
+        // A device-wide restriction is not any one channel's input: the
+        // whole step is withdrawn, so the outcome does not depend on how the
+        // inputs were batched.
+        let mut withdraw = broadcast;
+        // Other failures in the step do not mask it.
+        if let Some((channel, error)) = DeviceState::hard_repair_conflict(&self.cores()) {
+            failures.push((channel, error, None));
+            withdraw = true;
+        }
         if !failures.is_empty() {
             let mut attempt = vec![];
-            if broadcast {
+            if withdraw {
                 // Stack-wide inputs take effect in every channel or none. The
                 // trace keeps only committed work; the attempt is kept apart.
                 attempt = self.observations.split_off(first_observation);
@@ -925,7 +984,7 @@ impl Stack {
                 self.pending.remove(&at);
             }
             self.stopped = true;
-            if !broadcast {
+            if !withdraw {
                 // Channels that committed keep their work; the device view
                 // must include it.
                 self.now = at;
@@ -955,7 +1014,7 @@ impl Stack {
                 self.device.diagnostics.push(StackDiagnostic {
                     channel: Some(channel),
                     diagnostic,
-                    withdrawn: broadcast,
+                    withdrawn: withdraw,
                     attempt: attempt.clone(),
                 });
             }
@@ -997,10 +1056,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-07\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-08\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-07\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-08\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

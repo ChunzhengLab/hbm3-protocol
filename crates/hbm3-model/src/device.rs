@@ -24,6 +24,8 @@ mod decision_sources;
 mod ecs_execution;
 #[path = "initialization_evaluation.rs"]
 mod initialization_evaluation;
+#[path = "lane_repair_port.rs"]
+mod lane_repair_port;
 #[path = "mode_register_port.rs"]
 mod mode_register_port;
 #[path = "test_port_evaluation.rs"]
@@ -415,6 +417,8 @@ pub struct Simulator {
     /// committed band changes (time, multiplier) the accounting replays.
     refresh_band: Option<crate::thermal::RefreshBand>,
     refresh_rates: Vec<(u64, u64)>,
+    /// Lane remapping (section 6.7): the hard image survives power-off.
+    lane_repair: crate::lane_repair::LaneRepairState,
     mrs_windows: BTreeSet<u64>,
     wrapper_mode_update: Option<crate::registers::ProgrammingEvent>,
     self_refresh_entered: Option<u64>,
@@ -562,6 +566,7 @@ impl Simulator {
             refresh_accounting: None,
             refresh_band,
             refresh_rates: vec![],
+            lane_repair: Default::default(),
             mrs_windows: BTreeSet::new(),
             wrapper_mode_update: None,
             self_refresh_entered: None,
@@ -726,10 +731,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-18\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-19\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-18\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-19\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -773,6 +778,15 @@ impl Simulator {
     }
     pub fn next_event_at(&self) -> Option<SimTime> {
         self.queue.next_at()
+    }
+    /// When a pending lane repair completes by time alone (13.5.15); a
+    /// container with no other work must still advance the channel there.
+    pub(crate) fn next_lane_repair_at(&self) -> Option<SimTime> {
+        self.lane_repair
+            .pending
+            .as_ref()
+            .map(|p| p.until)
+            .filter(|t| t.0 > self.now)
     }
     pub fn inspect(&self) -> Inspection {
         Inspection {
@@ -1326,6 +1340,15 @@ impl Simulator {
             .wrapper_bits(&self.config)
             .get(usize::from(address) * 8 + usize::from(bit))
             .and_then(|logic| logic.known())
+    }
+    pub fn lane_repair(&self) -> &crate::lane_repair::LaneRepairState {
+        &self.lane_repair
+    }
+    /// Power cycle (a re-created channel): fused repairs persist (6.7);
+    /// `hard` is the stored image after `LaneRepairState::settle`.
+    pub(crate) fn restore_hard_lanes(&mut self, hard: crate::lane_repair::LaneVector) {
+        self.lane_repair.hard = hard;
+        self.lane_repair.set_shadow(hard);
     }
     pub fn refresh_band(&self) -> Option<crate::thermal::RefreshBand> {
         self.refresh_band
@@ -2340,7 +2363,9 @@ impl Simulator {
         Ok(())
     }
     pub(crate) fn next_initialization_ready_at(&self) -> Result<Option<SimTime>> {
-        if self.config.raw().ecs.is_some() && self.registers.read(9)?.is_none() {
+        if (self.config.raw().ecs.is_some() && self.registers.read(9)?.is_none())
+            || self.lane_repair.reset_required
+        {
             return Ok(None);
         }
         self.lifecycle
@@ -2352,7 +2377,18 @@ impl Simulator {
                     .map_or(0, |m| m.mode_delay.value),
                 crate::lifecycle::SUPPORTED_MRS_MASK,
             )
-            .map(|t| t.map(SimTime))
+            .map(|t| {
+                // Section 4.4: a lane repair's minimum time also holds back
+                // normal operation.
+                t.map(|t| {
+                    SimTime(
+                        self.lane_repair
+                            .pending
+                            .as_ref()
+                            .map_or(t, |p| t.max(p.until.0)),
+                    )
+                })
+            })
     }
     pub(crate) fn enqueue_sampled_writes(
         &mut self,
@@ -2496,6 +2532,9 @@ impl Simulator {
         self.closed = Some(at.0);
         self.queue.seal(at);
         self.now = at.0;
+        // A repair's minimum time elapsing is itself the completion
+        // (13.5.15): the stored image never waits for a later input.
+        self.lane_repair.settle(at);
         self.contracts
             .retire_completed(SimTime(at.0.saturating_sub(self.ck())));
         self.retain_bounded()?;
@@ -2515,6 +2554,7 @@ impl Simulator {
             }
         }
         self.now = time;
+        self.lane_repair.settle(SimTime(time));
         self.contracts
             .retire_completed(SimTime(time.saturating_sub(self.ck())));
         self.retain_bounded()?;
@@ -3134,6 +3174,17 @@ impl Simulator {
         self.test_port = prepared.port;
         self.contracts
             .bind_state_source(crate::contracts::StateSubject::Lifecycle, reference.clone());
+        if prepared.external_reset {
+            // A chip reset copies the hard lane register into the shadow
+            // (section 13.5.15) and satisfies a hard repair's reset, also
+            // while HBM_RESET already holds the device in reset. A hard
+            // store still in progress was rejected in preparation.
+            self.lane_repair.settle(SimTime(self.now));
+            self.lane_repair.pending = None;
+            self.lane_repair.reset_required = false;
+            let hard = self.lane_repair.hard;
+            self.lane_repair.set_shadow(hard);
+        }
         if let Some(source) = prepared.reset_source {
             self.contracts.reset_state_sources(reference);
             self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
@@ -3244,6 +3295,20 @@ impl Simulator {
         self.lifecycle = prepared.lifecycle;
         let mut report = prepared.report;
         let reset_started = prepared.reset_started;
+        if let Some(lanes) = prepared.lanes {
+            let started = lanes.pending != self.lane_repair.pending && lanes.pending.is_some();
+            self.lane_repair = lanes;
+            if started {
+                self.observe(
+                    "LaneRepairUpdated",
+                    &input.id,
+                    serde_json::to_string(&self.lane_repair)
+                        .map_err(|e| Failure::internal(e.to_string()))?,
+                    None,
+                    None,
+                );
+            }
+        }
         if let Some(prepared) = prepared.modes {
             let before = self.registers.values();
             self.apply_prepared(prepared).map_err(Failure::internal)?;
@@ -3290,6 +3355,11 @@ impl Simulator {
             self.reset_mission_state(
                 "HBM_RESET; JESD238B.01 section 13.5.3; SPEC section 10 reset policy",
             );
+            // HBM_RESET is a functional reset (13.5.3) and reloads the
+            // shadow; a hard repair's reset must still be RESET_n (Table 133
+            // note 4 names it), so `reset_required` stays.
+            let hard = self.lane_repair.hard;
+            self.lane_repair.set_shadow(hard);
             self.observe_reset_started(&input.id, crate::lifecycle::ResetSource::HbmReset)?;
         }
         if matches!(

@@ -13,6 +13,9 @@ pub(super) struct PreparedInitialization {
     pub port: crate::ieee1500::PortState,
     pub fact: ControlFact,
     pub reset_source: Option<crate::lifecycle::ResetSource>,
+    /// RESET_n or power-up asserted, even under an HBM_RESET hold: a chip
+    /// reset reloads the lane shadow and satisfies a hard repair's reset.
+    pub external_reset: bool,
 }
 fn missing(
     out: &mut CommandDecision,
@@ -120,6 +123,58 @@ impl Simulator {
         decision.coverage.control_input = Some(input_source);
         let mut dependencies = preparation.dependencies;
         let mut constraints = preparation.rules;
+        if matches!(action, InitAction::FunctionalReset { .. })
+            && self.lane_repair.pending.as_ref().is_some_and(|p| {
+                p.kind == crate::lane_repair::RepairKind::Hard && SimTime(at) < p.until
+            })
+        {
+            missing(
+                &mut decision,
+                S::Unsupported,
+                "chip reset during hard lane repair",
+                "JESD238B.01 section 13.5.15; Table 134 note 18",
+                "a chip reset before tHLREP completes leaves the fuse outcome unknown; not modeled",
+                self.lifecycle.configuration_origin(),
+            );
+        }
+        // Section 4.4: tSLREP/tHLREP must be met before continuing to Th
+        // (Figure 6: PDE/CNOP driven, then CK, PDX and normal operation).
+        if matches!(
+            action,
+            InitAction::DrivePdeCnop
+                | InitAction::StartClock
+                | InitAction::ExitPowerDown { .. }
+                | InitAction::Complete
+        ) && let Some(pending) = &self.lane_repair.pending
+            && SimTime(at) < pending.until
+        {
+            decision.blockers.push(Blocker {
+                facts: vec![],
+                status: S::NeedsAction,
+                scope: Scope::Channel,
+                rule: RuleRef::new(
+                    "lane repair minimum time before Th",
+                    "JESD238B.01 section 4.4; Figure 6; Table 134 notes 17/18",
+                ),
+                at: SimTime(at),
+                conditional_earliest_start: Some(pending.until),
+                evidence: Evidence::References(vec![Cause::Fact(pending.origin.clone())]),
+                detail: format!(
+                    "{:?} lane repair completes at {} fs; initialization may not continue before it",
+                    pending.kind, pending.until.0
+                ),
+            });
+        }
+        if matches!(action, InitAction::Complete) && self.lane_repair.reset_required {
+            missing(
+                &mut decision,
+                S::NeedsAction,
+                "chip reset after hard lane repair",
+                "JESD238B.01 section 13.5.15; Table 133 note 4",
+                "a hard lane repair requires RESET_n LOW for tPW_RESET before normal operation",
+                self.lifecycle.configuration_origin(),
+            );
+        }
         if matches!(action, InitAction::Complete)
             && self.config.raw().ecs.is_some()
             && self.registers.read(9)?.is_none()
@@ -197,6 +252,7 @@ impl Simulator {
                 port,
                 fact,
                 reset_source,
+                external_reset: is_reset,
             }),
         ))
     }

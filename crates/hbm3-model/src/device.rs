@@ -3752,7 +3752,7 @@ impl Simulator {
                         issued.start,
                         self.grid(),
                         "PRE recovery",
-                        "JESD238B.01 Table 33; Figure 44; Table 93 note 32",
+                        "JESD238B.01 Table 33; section 6.3.2.4; Figure 44",
                     )
                 })
                 .collect()),
@@ -4200,7 +4200,7 @@ impl Simulator {
                         at.0,
                         self.grid(),
                         "PRE recovery",
-                        "JESD238B.01 Table 33; Figure 44; Table 93 note 32",
+                        "JESD238B.01 Table 33; section 6.3.2.4; Figure 44",
                     ));
                 }
                 None
@@ -4449,13 +4449,20 @@ impl Simulator {
             .iter()
             .filter(|i| {
                 i.ca_parity_enabled
-                    // Figure 56 note 6: a PDE after SRE is an RNOP.
+                    // "Access command": ACT/READ/WRITE (with AP) by the text;
+                    // PRE/REF/RFM included as a declared project policy. Low
+                    // power entry/exit/hold, MRS, NOPs and port actions are
+                    // not accesses (user decision 2026-10-03, HANDOFF item 9).
                     && !matches!(
                         i.command,
                         Command::ModeRegisterSet { .. }
                             | Command::RowNop
                             | Command::ColumnNop
                             | Command::SelfRefreshHold
+                            | Command::PowerDownEnter
+                            | Command::PowerDownExit
+                            | Command::SelfRefreshEnter
+                            | Command::SelfRefreshExit
                             | Command::Initialize { .. }
                             | Command::TestPort { .. }
                     )

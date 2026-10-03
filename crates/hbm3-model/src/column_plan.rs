@@ -411,7 +411,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     let timing = |t| config.timing(t).map(|d| d.0);
     let close_rule = rule(
         if input.write { "Wr" } else { "Rtp" },
-        "JESD238B.01 Table 33; section 6.3.2.4; Table 93 note 32; Figure 44",
+        "JESD238B.01 Table 33; section 6.3.2.4; Figure 44",
     );
     let reference = if input.write { end } else { input.start };
     let delay = timing(if input.write { Timing::Wr } else { Timing::Rtp })?;
@@ -429,9 +429,13 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             close_deps.clone(),
             close_rule.clone(),
         );
+        // Section 6.3.2.4: NXX = 0.5 x RU(2 x tXX/tCK), the earliest rising or
+        // falling edge that meets the analog bound; the edge grid picks it.
+        // Table 93 note 32's fragment (RU(tXX/tCK) + 0.5) is not used (user
+        // decision 2026-10-03, HANDOFF item 7).
         plan.add_fact(
             FactKey::RowCloseFallingReady,
-            add(reference, add(cycles(delay.div_ceil(ck), ck)?, ck / 2)?)?,
+            add(reference, delay)?,
             close_deps,
             close_rule,
         );

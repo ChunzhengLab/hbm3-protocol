@@ -433,7 +433,11 @@ fn pre_and_pde_use_distinct_boundaries_and_falling_pre_rounding() {
     for wr in [20 * CK, 20 * CK + CK / 4] {
         for falling in [false, true] {
             let rounded = wr.div_ceil(CK);
-            let boundary = (106 + rounded) * CK + if falling { CK / 2 } else { 0 };
+            // Section 6.3.2.4: 0.5 x RU(2 x tWR/tCK), the first edge of the
+            // PRE's kind at or after the analog bound (20.25 CK -> 20.5 on a
+            // falling edge, not note 32's RU + 0.5 = 21.5; HANDOFF item 7).
+            let falling_offset = (wr + CK / 2).div_ceil(CK) * CK - CK / 2;
+            let boundary = 106 * CK + if falling { falling_offset } else { rounded * CK };
             for at in [boundary - CK, boundary, boundary + CK] {
                 let mut c = config();
                 c.timings.get_mut(&Timing::Wr).unwrap().value = wr;

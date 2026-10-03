@@ -106,7 +106,9 @@ impl Simulator {
                 } | PortEvent::Falling { update: true, .. }
             )
         {
-            let window = self.lifecycle.assess_wrapper_instruction(at);
+            let window = self
+                .lifecycle
+                .assess_wrapper_instruction(at, matches!(port.instruction, Instruction::HbmReset));
             decision.blockers.extend(window.blockers);
             decision
                 .coverage

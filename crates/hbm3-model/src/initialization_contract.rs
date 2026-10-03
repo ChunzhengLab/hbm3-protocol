@@ -497,15 +497,24 @@ impl Lifecycle {
             self.bind(Origin::Mrs, &origin);
         }
     }
-    pub(crate) fn assess_wrapper_instruction(&self, at: u64) -> CommandDecision {
+    /// Before Ready, a non-BYPASS instruction needs tINIT3 after the last
+    /// reset release. Section 4.1 step 4 admits "a subset" during tINIT3 but
+    /// defers its members to section 4.4 and clause 13; section 4.4 only
+    /// allows all instructions after tINIT3, section 13.2 points back to it,
+    /// and Table 133's "at any time" is about mission-mode interaction. No
+    /// member is enumerated, so earlier use is unsupported, not forbidden.
+    /// While HBM_RESET holds the device in reset, only the HBM_RESET
+    /// instruction itself (to clear it, section 13.5.3) is exempt, the same
+    /// as an external RESET_n hold for every other instruction.
+    pub(crate) fn assess_wrapper_instruction(&self, at: u64, hbm_reset: bool) -> CommandDecision {
         let mut checks = Checks::new(at);
-        if self.state != InitState::Ready && self.test_reset_at.is_none() {
+        if self.state != InitState::Ready && !(self.test_reset_at.is_some() && hbm_reset) {
             let before_window = self
                 .released
                 .and_then(|start| start.checked_add(4_000_000_000_000));
             checks.check(before_window.is_some_and(|ready| at >= ready), S::Unsupported,
                 ("IEEE1500 documented initialization window",
-                "IEEE1500 instruction before reset release / documented tINIT3 window is unsupported; sections 4.1/4.4 do not enumerate an earlier subset"),
+                "IEEE1500 instruction before reset release / documented tINIT3 window is unsupported; section 4.1 admits a subset but sections 4.4/13.2 enumerate none before tINIT3"),
                 self.origin(Origin::Released), vec![fs("tINIT3", 4_000_000_000_000)], None);
         }
         checks.decision.finish();

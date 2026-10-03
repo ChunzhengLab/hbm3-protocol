@@ -332,7 +332,7 @@ fn mrs_needs_both_read_and_write_recovery_even_after_banks_become_idle() {
                                 value: u32::from(index),
                                 known_mask: u32::MAX,
                                 ..Default::default()
-                            },
+                            }, raw: None,
                         }],
                         ecc_reads: vec![],
                         ecs_cycles: vec![],

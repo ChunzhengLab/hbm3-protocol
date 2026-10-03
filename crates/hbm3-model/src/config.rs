@@ -272,6 +272,25 @@ pub struct LaneRepairConfig {
     pub soft_delay: Parameter,
     pub hard_delay: Parameter,
 }
+/// Loopback test modes (section 6.8). Timings have no standard value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopbackConfig {
+    /// tSMISR (Table 134 note 11).
+    pub capture_delay: Parameter,
+    /// tCMISR (Table 134 note 16).
+    pub config_delay: Parameter,
+    /// Table 19 note 2: which half of a register-mode write is kept; None
+    /// keeps the vendor's choice unknown.
+    #[serde(default)]
+    pub register_storage: Option<RegisterStorageDeclaration>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterStorageDeclaration {
+    pub storage: crate::loopback::RegisterStorage,
+    pub evidence: Evidence,
+}
 /// Memory array repair (sections 13.5.5/13.5.6/6.12). Resource counts,
 /// timings and self repair channel groups are vendor specific.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +387,8 @@ pub struct Config {
     pub lane_repair: Option<LaneRepairConfig>,
     #[serde(default)]
     pub row_repair: Option<RowRepairConfig>,
+    #[serde(default)]
+    pub loopback: Option<LoopbackConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -756,6 +777,27 @@ impl Config {
                 if p.unit != Unit::Fs {
                     return Err("tSLREP/tHLREP require fs".into());
                 }
+            }
+        }
+        if let Some(loopback) = &self.loopback {
+            if !self.features.iter().any(|f| f == "mbist") {
+                return Err("loopback requires IEEE1500 wrapper support (mbist feature)".into());
+            }
+            for p in [&loopback.capture_delay, &loopback.config_delay] {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("tSMISR/tCMISR require fs".into());
+                }
+            }
+            if let Some(storage) = &loopback.register_storage {
+                validate_parameter_source(
+                    &Parameter {
+                        value: 1,
+                        unit: Unit::Fs,
+                        evidence: storage.evidence.clone(),
+                    },
+                    self.kind,
+                )?;
             }
         }
         if let Some(rows) = &self.row_repair {

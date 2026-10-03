@@ -77,7 +77,7 @@ fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
                             value: 100 + u32::from(lane) * 100 + u32::from(index),
                             known_mask: u32::MAX,
                             ..Default::default()
-                        },
+                        }, raw: None,
                     });
             }
         }

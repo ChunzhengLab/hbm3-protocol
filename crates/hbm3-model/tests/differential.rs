@@ -504,7 +504,7 @@ fn command_path(config: &Config, trace: &[Step], end: u64) -> Result<Projection,
                             value: *value,
                             known_mask: u32::MAX,
                             ..Default::default()
-                        },
+                        }, raw: None,
                     });
             }
         }

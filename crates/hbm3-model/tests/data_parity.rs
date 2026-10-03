@@ -96,7 +96,7 @@ fn supply(s: &mut Simulator, pl: u64, errors: &[u8], dbi: bool, omit: Option<u8>
                 value: 100 + u32::from(index),
                 known_mask: u32::MAX,
                 ..Default::default()
-            },
+            }, raw: None,
         });
         if omit == Some(index) {
             continue;
@@ -518,7 +518,7 @@ fn unknown_parity_is_not_a_clean_result_and_small_report_delay_respects_causalit
                     value: data,
                     known_mask: u32::MAX,
                     ..Default::default()
-                },
+                }, raw: None,
             }],
             ecc_reads: vec![],
             ecs_cycles: vec![],

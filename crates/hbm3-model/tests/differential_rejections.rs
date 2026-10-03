@@ -498,7 +498,7 @@ fn command_run(c: &Config, trace: &[Step], through: u64, memory: &[BurstAddress]
                             value,
                             known_mask: u32::MAX,
                             ..Default::default()
-                        },
+                        }, raw: None,
                     });
             }
         }

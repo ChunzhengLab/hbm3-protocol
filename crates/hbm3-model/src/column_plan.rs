@@ -80,7 +80,9 @@ pub(crate) fn self_refresh_requirement(at: u64) -> Requirement {
 
 pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<OperationPlan> {
     let ck = input.mode.ck_fs;
-    let test_mode = crate::ecc_test::enabled(input.mode.mr9);
+    // ECC test and DWORD loopback transfers have no row to close.
+    let test_mode =
+        crate::ecc_test::enabled(input.mode.mr9) || crate::loopback::enabled(input.mode.mr7);
     let profile_binding =
         |name: &str,
          field: &str,

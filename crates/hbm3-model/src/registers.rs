@@ -477,6 +477,12 @@ impl ModeRegisters {
             7 | 11 if value == 0 => {} // Defined disabled / no-DCA states, also for CA MRS.
             // Table 18: OP7 forces CATTRIP HIGH; the stack ORs it over channels.
             7 if value & 0x7f == 0 => {}
+            // Table 18: OP6/OP2 RFU; OP[5:3] 101-111 reserved; DWORD
+            // loopback (OP0, OP1, OP[5:3]) needs the declared test timings.
+            7 if value & 0x44 != 0 || (value >> 3) & 7 > 4 => {
+                return issue(ReservedEncoding, "MR7 RFU or reserved DWORD MISR control", None);
+            }
+            7 if config.raw().loopback.is_some() => {}
             7 | 11 => {
                 return issue(
                     UnsupportedMode,

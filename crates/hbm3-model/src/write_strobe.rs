@@ -551,7 +551,7 @@ impl WriteStrobeReceiver {
                     input: WriteInput {
                         transfer,
                         index,
-                        beat,
+                        beat, raw: None,
                     },
                     lane_reports: data_reports,
                     metadata_reports,

@@ -103,7 +103,7 @@ fn setup(sevr: bool) -> Simulator {
                         value: i % 4,
                         known_mask: 3,
                     }),
-                },
+                }, raw: None,
             }],
         })
         .unwrap();

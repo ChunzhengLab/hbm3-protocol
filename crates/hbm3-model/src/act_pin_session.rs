@@ -13,6 +13,9 @@ use crate::{
 /// never inserted into an already closed protocol timestamp.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActPinSession {
+    /// The rising-edge half of an AWORD MISR cycle awaiting its falling edge.
+    #[serde(default)]
+    aword_rise: Option<[crate::pins::Logic; 19]>,
     initialization: crate::pin_initialization::PinInitialization,
     init_output_at: Option<SimTime>,
     power: Option<crate::pin_power::Episode>,
@@ -152,10 +155,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE21\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE22\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE21\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE22\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -307,6 +310,9 @@ impl ActPinSession {
             ]);
             if config.raw().ca_parity.is_some() {
                 lanes.extend(["ARFU".into(), "APAR".into()]);
+            } else if config.raw().loopback.is_some() {
+                // ARFU is an AWORD MISR lane (Table 117).
+                lanes.push("ARFU".into());
             }
         }
         let sampler = ClockedSampler::new(
@@ -373,6 +379,7 @@ impl ActPinSession {
             output_queue.insert(SimTime(0), work);
         }
         Ok(Self {
+            aword_rise: None,
             initialization: crate::pin_initialization::PinInitialization::new(preinitialized),
             init_output_at: None,
             wsp,
@@ -1773,6 +1780,46 @@ impl ActPinSession {
             std::mem::take(&mut context.physical_read_declarations);
         let result: Result<()> = (|| {
             for mut frame in batch.frames {
+                // Section 6.8.2 b/d: the AWORD MISR modes re-enable the AWORD
+                // input buffers and disable command decode; each CK cycle's
+                // logical samples (after lane repair) feed the AWORD MISR.
+                if self.core.loopback().aword_config.enabled {
+                    let lane = |name: &str| -> crate::pins::Logic {
+                        let index = match name {
+                            "ARFU" => Some(18),
+                            n if n.starts_with('R') => n[1..].parse::<usize>().ok(),
+                            n => n[1..].parse::<usize>().ok().map(|i| 10 + i),
+                        };
+                        index
+                            .and_then(|i| frame.lanes.get(i))
+                            .and_then(|l| l.value.filter(|_| l.faults.is_empty()))
+                            .map_or(crate::pins::Logic::X, crate::pins::Logic::from)
+                    };
+                    let values: [crate::pins::Logic; 19] =
+                        std::array::from_fn(|p| lane(crate::loopback::AWORD_LANES[p]));
+                    if frame.edge == crate::pins::Edge::Rising {
+                        self.aword_rise = Some(values);
+                    } else if let Some(rise) = self.aword_rise.take() {
+                        let id = format!("pin-aword-loopback-{}", self.next_id);
+                        self.next_id = self.next_id.checked_add(1).ok_or("loopback ID overflow")?;
+                        self.core.enqueue_pin_batch(crate::device::InputBatch {
+                            at: frame.at,
+                            commands: vec![crate::device::CommandInput {
+                                id,
+                                command: crate::device::Command::AwordLoopbackCycle {
+                                    rise: rise.to_vec(),
+                                    fall: values.to_vec(),
+                                },
+                            }],
+                            writes: vec![],
+                            parities: vec![],
+                            ecc_reads: vec![],
+                            ecs_cycles: vec![],
+                        })?;
+                    }
+                    continue;
+                }
+                self.aword_rise = None;
                 if !self.initialization.mission() {
                     let static_wdqs = self.data_buses.iter().all(|bus| {
                         bus.inspect("WDQS_t")
@@ -1940,6 +1987,9 @@ impl ActPinSession {
                     }
                     frame.lanes.truncate(18);
                 }
+                // The ARFU lane sampled for the AWORD MISR is not part of a
+                // command frame.
+                frame.lanes.truncate(18);
                 if let Some(column) = &mut self.column {
                     let mut column_frame = frame.clone();
                     column_frame.lanes = frame.lanes.split_off(10);

@@ -428,7 +428,7 @@ fn reset_n_cancels_pending_work_in_every_channel_without_ghosts() {
                     value: 7,
                     known_mask: u32::MAX,
                     ..Default::default()
-                },
+                }, raw: None,
             });
     }
     let reset = (100 + wl + 1) * CK;

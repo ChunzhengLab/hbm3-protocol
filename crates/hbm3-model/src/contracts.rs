@@ -229,6 +229,9 @@ pub struct ModeSnapshot {
     pub ck_origin_fs: u64,
     pub pl_cycles: u64,
     pub mr0: u8,
+    /// MR7 at issue (DWORD loopback, Table 18).
+    #[serde(default)]
+    pub mr7: u8,
     pub mr9: Option<u8>,
     pub wl_cycles: u64,
     pub rl_cycles: u64,
@@ -2703,7 +2706,7 @@ mod physical_tests {
                     value: 0,
                     known_mask: u32::MAX,
                     ..Default::default()
-                },
+                }, raw: None,
             },
             lane_reports: (0..32)
                 .map(|lane| crate::sampling::SampleReport {

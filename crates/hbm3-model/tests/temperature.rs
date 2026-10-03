@@ -306,7 +306,7 @@ fn mid_write_temperature_capture_and_snapshot_preserve_future_read() {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                },
+                }, raw: None,
             }],
         })
         .unwrap();

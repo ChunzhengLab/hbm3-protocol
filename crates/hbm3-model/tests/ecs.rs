@@ -99,7 +99,7 @@ fn seeded_config(c: Config) -> Simulator {
             b.writes.push(WriteInput {
                 transfer: format!("w{pc}"),
                 index: i,
-                beat: data(100)[i as usize],
+                beat: data(100)[i as usize], raw: None,
             });
             s.enqueue_batch(b).unwrap();
         }
@@ -562,7 +562,7 @@ fn vendor_cycles_from_one_refab_can_cover_distinct_accesses() {
         b.writes.push(WriteInput {
             transfer: "write-extra".into(),
             index,
-            beat: data(300)[index as usize],
+            beat: data(300)[index as usize], raw: None,
         });
         s.enqueue_batch(b).unwrap();
     }

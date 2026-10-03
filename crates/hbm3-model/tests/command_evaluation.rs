@@ -89,7 +89,7 @@ fn write_setup(automatic: bool) -> Simulator {
                     value: index.into(),
                     known_mask: u32::MAX,
                     ..Default::default()
-                },
+                }, raw: None,
             }],
         })
         .unwrap();

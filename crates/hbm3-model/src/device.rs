@@ -28,6 +28,8 @@ mod initialization_evaluation;
 mod lane_repair_port;
 #[path = "row_repair_port.rs"]
 mod row_repair_port;
+#[path = "loopback_port.rs"]
+mod loopback_port;
 #[path = "mode_register_port.rs"]
 mod mode_register_port;
 #[path = "test_port_evaluation.rs"]
@@ -111,6 +113,14 @@ pub enum Command {
     PowerDownExit,
     RowNop,
     ColumnNop,
+    /// One CK cycle on the AWORD while the AWORD MISR modes are enabled
+    /// (section 6.8.2 d: no command decode). Rise and fall samples of the
+    /// 19 logical lanes in Table 117 order (R1, R2, R3, R0, R4..R9, ARFU,
+    /// C7..C0).
+    AwordLoopbackCycle {
+        rise: Vec<crate::pins::Logic>,
+        fall: Vec<crate::pins::Logic>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,6 +134,11 @@ pub struct WriteInput {
     pub transfer: String,
     pub index: u8,
     pub beat: Beat,
+    /// DWORD loopback only (section 6.8.2 f): the raw DBI and SEV lanes of
+    /// this pseudo channel, which carry pure data in the MISR modes. `beat`
+    /// then holds the undecoded DQ lanes and the ECC lanes as metadata.
+    #[serde(default)]
+    pub raw: Option<crate::loopback::RawLanes>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +213,9 @@ struct Issued {
     ca_parity_enabled: bool,
     parity_latency: u64,
     mr0: u8,
+    /// MR7 at issue: OP0 selects DWORD loopback (section 6.8, Table 18).
+    #[serde(default)]
+    mr7: u8,
     mr9: Option<u8>,
     mr8: Option<u8>,
     read_latency: u64,
@@ -423,6 +441,8 @@ pub struct Simulator {
     lane_repair: crate::lane_repair::LaneRepairState,
     /// Memory array repair (sections 13.5.5/13.5.6/6.12).
     row_repair: crate::row_repair::RowRepairState,
+    /// Loopback test modes (section 6.8).
+    loopback: crate::loopback::LoopbackState,
     /// Table 133 note 4 raised by another channel's hard or self repair:
     /// set by the device container before each step.
     device_repair_lock: Option<crate::ieee1500::DestructiveAccess>,
@@ -579,6 +599,7 @@ impl Simulator {
             refresh_rates: vec![],
             lane_repair: Default::default(),
             row_repair: Default::default(),
+            loopback: Default::default(),
             device_repair_lock: None,
             last_mission_at: None,
             mrs_windows: BTreeSet::new(),
@@ -764,10 +785,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-20\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-21\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-20\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-21\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1718,6 +1739,7 @@ impl Simulator {
                         "internal: external failure refers to a device-owned transfer".into(),
                     );
                 }
+                let loopback_mr7 = Some(plan.mode.mr7).filter(|m| crate::loopback::enabled(*m));
                 rules.push(plan.obligations[reference.index as usize].evidence.clone());
                 let parity_failure = plan.obligations[reference.index as usize].parity.is_some();
                 rules.push(crate::contracts::RuleRef::new(
@@ -1749,6 +1771,10 @@ impl Simulator {
                     .cloned()
                     .unwrap_or_else(|| (Beat::default(), DataEvidence::failed(fault)));
                 let invalidated_data = if parity_failure {
+                    None
+                } else if let Some(mr7) = loopback_mr7 {
+                    // DWORD loopback data go to the MISR, never the array.
+                    self.loopback_lose_write(&reference.operation, address.pc, reference.index, mr7);
                     None
                 } else {
                     self.transfer_memory_mut(&reference.operation)?
@@ -1968,6 +1994,22 @@ impl Simulator {
         {
             return Err("closed, duplicate timestamp or stopped session".into());
         }
+        // The pin-level DWORD loopback data path (raw DBI/SEV sampling and
+        // undecoded output, section 6.8.2 f) is not modeled.
+        if pins
+            && self.registers.read(7)?.is_some_and(crate::loopback::enabled)
+            && batch.commands.iter().any(|i| {
+                matches!(
+                    i.command,
+                    Command::Read { .. }
+                        | Command::Write { .. }
+                        | Command::ReadAuto { .. }
+                        | Command::WriteAuto { .. }
+                )
+            })
+        {
+            return Err("unsupported: pin-level DWORD loopback data path is not modeled; section 6.8.2 f".into());
+        }
         let submitted = batch.commands.clone();
         let mut automatic = BTreeSet::new();
         for input in &mut batch.commands {
@@ -2017,7 +2059,9 @@ impl Simulator {
             .partition(|i| {
                 matches!(
                     i.command,
-                    Command::Initialize { .. } | Command::TestPort { .. }
+                    Command::Initialize { .. }
+                        | Command::TestPort { .. }
+                        | Command::AwordLoopbackCycle { .. }
                 )
             });
         // The release goes first among the controls it brings along.
@@ -2038,7 +2082,7 @@ impl Simulator {
                             crate::lifecycle::InitAction::PowerStable { .. }
                             | crate::lifecycle::InitAction::FunctionalReset { .. },
                     } => PHASE_ASYNC_RESET,
-                    Command::TestPort { .. } => PHASE_WRAPPER,
+                    Command::TestPort { .. } | Command::AwordLoopbackCycle { .. } => PHASE_WRAPPER,
                     Command::Initialize {
                         action: crate::lifecycle::InitAction::ReleaseReset,
                     } => Region::Release,
@@ -2130,6 +2174,7 @@ impl Simulator {
         let issued = Issued {
             parity_latency: self.registers.parity_latency().unwrap_or(0),
             mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+            mr7: self.registers.read(7).ok().flatten().unwrap_or(0),
             mr9: self.registers.read(9).ok().flatten(),
             mr8: self.registers.read(8).ok().flatten(),
             received_command: None,
@@ -2229,6 +2274,7 @@ impl Simulator {
         let issued = Issued {
             parity_latency: self.registers.parity_latency().unwrap_or(0),
             mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+            mr7: self.registers.read(7).ok().flatten().unwrap_or(0),
             mr9: self.registers.read(9).ok().flatten(),
             mr8: self.registers.read(8).ok().flatten(),
             received_command: None,
@@ -2723,6 +2769,21 @@ impl Simulator {
             if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_slice() {
                 self.contracts
                     .receive_parities(SimTime(time), &batch.parities)?;
+                for write in batch.writes.iter().filter(|w| w.raw.is_some()) {
+                    let loopback = self
+                        .contracts
+                        .get(&write.transfer)
+                        .is_ok_and(|plan| crate::loopback::enabled(plan.mode.mr7));
+                    if !loopback {
+                        return Err(Failure::from(
+                            "raw DBI/SEV lanes are only defined for DWORD loopback writes; section 6.8.2 f"
+                                .to_string(),
+                        ));
+                    }
+                    self.loopback
+                        .raw_inputs
+                        .insert(format!("{}#{}", write.transfer, write.index), write.raw.unwrap());
+                }
                 self.receive_ecc_reads(SimTime(time), &batch.ecc_reads)?;
                 self.receive_ecs_cycles(SimTime(time), &batch.ecs_cycles)?;
             }
@@ -2940,6 +3001,7 @@ impl Simulator {
             Event::ObligationDue { operation, index } => {
                 let plan = self.contracts.get(&operation).map_err(Failure::internal)?;
                 let (address, write) = (plan.address, plan.is_write());
+                let loopback = crate::loopback::enabled(plan.mode.mr7);
                 let obligation = plan
                     .obligations
                     .get(index as usize)
@@ -2949,6 +3011,11 @@ impl Simulator {
                         return Err(Failure::internal(
                             "internal: failed obligation audit has invalid evidence",
                         ));
+                    }
+                    if loopback && write {
+                        // Missing input never completes a MISR update.
+                        let mr7 = self.contracts.get(&operation).map_err(Failure::internal)?.mode.mr7;
+                        self.loopback_lose_write(&operation, address.pc, index, mr7);
                     }
                     return Ok(());
                 }
@@ -2967,6 +3034,11 @@ impl Simulator {
                     .map_err(Failure::internal)?
                     .mode
                     .clone();
+                if loopback {
+                    return self
+                        .commit_loopback_beat(&operation, index, write, supplied, address.pc, &mode)
+                        .map_err(Failure::internal);
+                }
                 let md_enabled = mode.mr9.is_some_and(|m| m & 1 != 0);
                 let ecc = if !write && self.config.raw().features.iter().any(|f| f == "on_die_ecc")
                 {
@@ -3273,6 +3345,17 @@ impl Simulator {
             // Soft row repairs revert and unlock; the original rows were not
             // refreshed while mapped out (section 13.5.5). Hard and self
             // repair in progress were rejected in preparation.
+            // Loopback MISR contents are not defined after a reset; only
+            // WRST_n disables the AWORD MISR modes (section 13.3.4).
+            let aword_config = self.loopback.aword_config;
+            self.loopback.wrapper_reset();
+            if !matches!(
+                action,
+                crate::lifecycle::InitAction::PowerStable { wrst_low: true, .. }
+                    | crate::lifecycle::InitAction::FunctionalReset { wrst_low: true }
+            ) {
+                self.loopback.aword_config = aword_config;
+            }
             self.row_repair.settle(SimTime(self.now));
             for group in self.row_repair.chip_reset() {
                 self.invalidate_row_group(group, "SOFT_REPAIR reverted by RESET_n", &input.id);
@@ -3414,6 +3497,23 @@ impl Simulator {
                     "RowRepairUpdated",
                     &input.id,
                     serde_json::to_string(&self.row_repair)
+                        .map_err(|e| Failure::internal(e.to_string()))?,
+                    None,
+                    None,
+                );
+            }
+        }
+        if let Some(loopback) = prepared.loopback {
+            if loopback.memory_loss {
+                self.memory
+                    .invalidate_for_ieee1500("AWORD_MISR_CONFIG", &input.id, SimTime(self.now));
+            }
+            if loopback.state != self.loopback {
+                self.loopback = loopback.state;
+                self.observe(
+                    "LoopbackUpdated",
+                    &input.id,
+                    serde_json::to_string(&self.loopback)
                         .map_err(|e| Failure::internal(e.to_string()))?,
                     None,
                     None,
@@ -3593,6 +3693,42 @@ impl Simulator {
         if batch
             .commands
             .iter()
+            .any(|i| matches!(i.command, Command::AwordLoopbackCycle { .. }))
+        {
+            if batch.commands.len() != 1
+                || !batch.writes.is_empty()
+                || !batch.parities.is_empty()
+                || !batch.ecs_cycles.is_empty()
+                || !batch.ecc_reads.is_empty()
+            {
+                return Err("normalized AWORD loopback cycle requires its own timestamp batch".into());
+            }
+            let input = &batch.commands[0];
+            let Command::AwordLoopbackCycle { rise, fall } = &input.command else {
+                unreachable!()
+            };
+            if !self.loopback.aword_config.enabled {
+                return Err("AWORD loopback cycle while the AWORD MISR modes are disabled; section 6.8.2 b".into());
+            }
+            let lanes = |v: &Vec<crate::pins::Logic>| -> ExecutionResult<[crate::pins::Logic; 19]> {
+                v.as_slice()
+                    .try_into()
+                    .map_err(|_| Failure::from("AWORD loopback cycle needs 19 lanes; Table 117".to_string()))
+            };
+            let (rise, fall) = (lanes(rise)?, lanes(fall)?);
+            self.loopback_aword_cycle(SimTime(self.now), rise, fall);
+            self.observe(
+                "AwordLoopbackCycle",
+                &input.id,
+                serde_json::to_string(&self.loopback.aword).map_err(|e| Failure::internal(e.to_string()))?,
+                None,
+                None,
+            );
+            return Ok(());
+        }
+        if batch
+            .commands
+            .iter()
             .any(|i| matches!(i.command, Command::Initialize { .. }))
         {
             if batch.commands.len() != 1
@@ -3629,7 +3765,30 @@ impl Simulator {
         }
         for input in &batch.commands {
             let mut decision = crate::decision::CommandDecision::new(self.now);
-            self.assess_lifecycle(&self.issued_at(self.now, input), &mut decision);
+            let issued = self.issued_at(self.now, input);
+            if crate::loopback::enabled(issued.mr7)
+                && self.lifecycle.state() != crate::lifecycle::InitState::Ready
+                && matches!(
+                    input.command,
+                    Command::Read { .. } | Command::Write { .. } | Command::ReadAuto { .. } | Command::WriteAuto { .. }
+                )
+            {
+                decision.coverage.unsupported_command = true;
+                decision.blockers.push(crate::decision::Blocker {
+                    facts: vec![],
+                    status: crate::decision::DecisionStatus::Unsupported,
+                    scope: crate::contracts::Scope::Channel,
+                    rule: crate::contracts::RuleRef::new(
+                        "DWORD loopback during initialization",
+                        "JESD238B.01 section 6.8.2 c",
+                    ),
+                    at: SimTime(self.now),
+                    conditional_earliest_start: None,
+                    evidence: crate::decision::Evidence::References(vec![]),
+                    detail: "initialization-time DWORD loopback is not modeled".into(),
+                });
+            }
+            self.assess_lifecycle(&issued, &mut decision);
             self.assess_bus(&self.issued_at(self.now, input), false, &mut decision)?;
             decision.finish();
             if decision.status != crate::decision::DecisionStatus::Allowed {
@@ -3745,6 +3904,7 @@ impl Simulator {
                 activation_origin: activation_reference,
                 mode: ModeSnapshot {
                     mr0: issued.mr0,
+                    mr7: issued.mr7,
                     mr9: issued.mr9,
                     parameters: issued.mode_parameters.clone(),
                     ck_fs: self.ck(),
@@ -3766,6 +3926,7 @@ impl Simulator {
         Issued {
             parity_latency: self.registers.parity_latency().unwrap_or(0),
             mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+            mr7: self.registers.read(7).ok().flatten().unwrap_or(0),
             mr9: self.registers.read(9).ok().flatten(),
             mr8: self.registers.read(8).ok().flatten(),
             received_command: ignored.then(|| input.command.clone()),
@@ -3831,7 +3992,7 @@ impl Simulator {
             id: issued.id.clone(),
             ..StateContract::default()
         };
-        if crate::ecc_test::enabled(issued.mr9)
+        if (crate::ecc_test::enabled(issued.mr9) || crate::loopback::enabled(issued.mr7))
             && matches!(issued.command, Command::Read { .. } | Command::Write { .. })
         {
             return Ok(contract);
@@ -4010,6 +4171,7 @@ impl Simulator {
                         history.push(Issued {
                             parity_latency: self.registers.parity_latency().unwrap_or(0),
                             mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+                            mr7: self.registers.read(7).ok().flatten().unwrap_or(0),
                             mr9: self.registers.read(9).ok().flatten(),
                             mr8: self.registers.read(8).ok().flatten(),
                             command: Command::Precharge { bank },
@@ -4084,7 +4246,9 @@ impl Simulator {
                 .check_snapshot(SimTime(self.now), |bank| self.bank(bank))?;
             data.push(match issued.command {
                 Command::Read { bank, .. } | Command::Write { bank, .. } => {
-                    let row = if crate::ecc_test::enabled(issued.mr9) {
+                    let row = if crate::ecc_test::enabled(issued.mr9)
+                        || crate::loopback::enabled(issued.mr7)
+                    {
                         0
                     } else if let BankState::Active { row } = self.bank(bank) {
                         row
@@ -4148,11 +4312,19 @@ impl Simulator {
     fn apply_prepared(&mut self, prepared: PreparedCommand) -> Result<()> {
         for fact in prepared.control_facts {
             if let crate::contracts::ControlEvent::ModeProgramming { values, .. } = &fact.event {
-                for (address, _) in values {
+                for (address, value) in values {
                     self.contracts.bind_state_source(
                         crate::contracts::StateSubject::Mode(*address),
                         fact.reference.clone(),
                     );
+                    // Table 18: with loopback enabled, OP[5:3]=000 presets the
+                    // DWORD MISR and clears the DWORD sticky bits.
+                    if *address == 7
+                        && crate::loopback::enabled(*value)
+                        && (*value >> 3) & 7 == 0
+                    {
+                        self.loopback.dword_preset();
+                    }
                 }
             }
             self.contracts.commit_control(fact)?;
@@ -4367,6 +4539,7 @@ impl Simulator {
                         &Issued {
                             parity_latency: self.registers.parity_latency().unwrap_or(0),
                             mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+                            mr7: self.registers.read(7).ok().flatten().unwrap_or(0),
                             mr9: self.registers.read(9).ok().flatten(),
                             mr8: self.registers.read(8).ok().flatten(),
                             received_command: None,
@@ -4473,6 +4646,7 @@ impl Simulator {
                 .map(|&bank| Issued {
                     parity_latency: self.registers.parity_latency().unwrap_or(0),
                     mr0: self.registers.read(0).ok().flatten().unwrap_or(0),
+                    mr7: self.registers.read(7).ok().flatten().unwrap_or(0),
                     mr9: self.registers.read(9).ok().flatten(),
                     mr8: self.registers.read(8).ok().flatten(),
                     received_command: None,
@@ -4551,6 +4725,7 @@ impl Simulator {
             | Command::SelfRefreshHold
             | Command::Initialize { .. }
             | Command::TestPort { .. }
+            | Command::AwordLoopbackCycle { .. }
             | Command::ModeRegisterSet { .. }
             | Command::RefreshAll { .. }
             | Command::RefreshBank { .. }
@@ -4663,6 +4838,7 @@ impl Simulator {
                             | Command::SelfRefreshExit
                             | Command::Initialize { .. }
                             | Command::TestPort { .. }
+                            | Command::AwordLoopbackCycle { .. }
                     )
             })
             .map(|i| TimingEvent {
@@ -4865,6 +5041,9 @@ impl Simulator {
                 "MBIST/IEEE1500 feature not enabled",
                 c.features.iter().any(|f| f == "mbist"),
             ),
+            Command::AwordLoopbackCycle { .. } => {
+                ("loopback test modes not configured", c.loopback.is_some())
+            }
             Command::SelfRefreshEnter | Command::SelfRefreshExit | Command::SelfRefreshHold => {
                 ("self refresh not enabled", c.self_refresh.is_some())
             }
@@ -5164,7 +5343,7 @@ mod response_tests {
                             value: 0x1234,
                             known_mask: u32::MAX,
                             ..Default::default()
-                        },
+                        }, raw: None,
                     }],
                 })
                 .unwrap();

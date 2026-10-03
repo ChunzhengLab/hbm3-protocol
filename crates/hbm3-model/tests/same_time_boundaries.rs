@@ -65,7 +65,7 @@ fn beat(s: &mut Simulator, at: u64, transfer: &str, index: u8) {
                 value: 0x55,
                 known_mask: u32::MAX,
                 ..Default::default()
-            },
+            }, raw: None,
         }],
     ))
     .unwrap();

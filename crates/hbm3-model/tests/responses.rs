@@ -79,7 +79,7 @@ fn setup(policy: ViolationPolicy, unknown: Option<u8>, missing: Option<u8>) -> S
                         u32::MAX
                     },
                     ..Default::default()
-                },
+                }, raw: None,
             }],
         })
         .unwrap();
@@ -291,7 +291,7 @@ fn report_pause_retains_other_pc_evidence_and_same_time_deadline() {
                         value: 0x1000 + u32::from(pc) * 0x100 + u32::from(index),
                         known_mask: if pc == 0 && index == 4 { !1 } else { u32::MAX },
                         ..Default::default()
-                    },
+                    }, raw: None,
                 });
         }
     }
@@ -571,7 +571,7 @@ fn same_time_conflicts_carry_receipts_rules_and_proposed_peer_facts() {
         writes: vec![WriteInput {
             transfer: "ghost".into(),
             index: 0,
-            beat: Beat::default(),
+            beat: Beat::default(), raw: None,
         }],
     })
     .unwrap();

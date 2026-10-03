@@ -12,6 +12,7 @@ pub(super) struct PreparedPort {
     pub modes: Option<PreparedCommand>,
     pub lanes: Option<crate::lane_repair::LaneRepairState>,
     pub rows: Option<super::row_repair_port::PreparedRows>,
+    pub loopback: Option<super::loopback_port::PreparedLoopback>,
     pub report: PortReport,
     pub reset_started: bool,
     pub fact: ControlFact,
@@ -55,6 +56,13 @@ impl Simulator {
                     .map(|s| (mask(&s.group_1c), mask(&s.group_1d))),
             });
         }
+        if self.config.raw().loopback.is_some() {
+            port.set_loopback_views(crate::ieee1500::LoopbackViews {
+                dword: self.loopback.dword_bits(),
+                aword: self.loopback.aword_bits(),
+                sticky: self.loopback.sticky_bits(),
+            });
+        }
         let before_port = port.clone();
         let mut modes = match self.prepare_wrapper_modes(at, &mut port, input, event) {
             Ok(modes) => modes,
@@ -74,6 +82,43 @@ impl Simulator {
                 None
             }
         };
+        // Section 6.8.2 a: the AWORD and DWORD MISR modes are exclusive on
+        // either MR programming path.
+        if self.loopback.aword_config.enabled
+            && modes
+                .as_ref()
+                .and_then(|p| p.registers.as_ref())
+                .is_some_and(|r| r.read(7).ok().flatten().is_some_and(crate::loopback::enabled))
+        {
+            decision.blockers.push(Blocker {
+                facts: vec![],
+                status: S::NeedsAction,
+                scope: Scope::Channel,
+                rule: RuleRef::new("AWORD and DWORD MISR modes exclusive", "JESD238B.01 section 6.8.2 a"),
+                at: SimTime(at),
+                conditional_earliest_start: None,
+                evidence: Evidence::References(vec![Cause::Fact(self.test_port.evidence_ref())]),
+                detail: "the AWORD MISR modes are enabled".into(),
+            });
+        }
+        if self.loopback.aword_config.enabled
+            && modes
+                .as_ref()
+                .and_then(|p| p.registers.as_ref())
+                .is_some_and(|r| r.read(0).ok().flatten().is_some_and(|mr0| mr0 & 0x40 != 0))
+        {
+            decision.coverage.unsupported_command = true;
+            decision.blockers.push(Blocker {
+                facts: vec![],
+                status: S::Unsupported,
+                scope: Scope::Channel,
+                rule: RuleRef::new("AWORD MISR with CA parity", "JESD238B.01 section 6.8.2 h"),
+                at: SimTime(at),
+                conditional_earliest_start: None,
+                evidence: Evidence::References(vec![Cause::Fact(self.test_port.evidence_ref())]),
+                detail: "CA parity checking during the AWORD MISR modes is not modeled".into(),
+            });
+        }
         if let Some(prepared) = &mut modes {
             for fact in &mut prepared.control_facts {
                 fact.input =
@@ -144,6 +189,7 @@ impl Simulator {
             self.prepare_wrapper_lanes(at, &before_port, &port, event, &reference, &mut decision)?;
         let rows =
             self.prepare_wrapper_rows(at, &before_port, &port, event, &reference, &mut decision)?;
+        let loopback = self.prepare_wrapper_loopback(at, &before_port, &port, event, &mut decision)?;
         let mut lifecycle = self.lifecycle.clone();
         let mut constraints = vec![RuleRef::new(
             "wrapper event interpretation",
@@ -197,6 +243,7 @@ impl Simulator {
                 modes,
                 lanes,
                 rows,
+                loopback,
                 report,
                 reset_started,
                 fact,

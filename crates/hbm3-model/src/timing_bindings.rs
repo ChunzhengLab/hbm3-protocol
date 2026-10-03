@@ -38,7 +38,7 @@ pub(crate) fn events(
         Command::SelfRefreshExit => K::SelfRefreshExit,
         Command::SelfRefreshHold => K::SelfRefreshHold,
         Command::RowNop | Command::ColumnNop => return Ok(vec![]),
-        Command::Initialize { .. } | Command::TestPort { .. } => {
+        Command::Initialize { .. } | Command::TestPort { .. } | Command::AwordLoopbackCycle { .. } => {
             return Err(
                 "initialization/test-port control is outside command interval evaluation".into(),
             );

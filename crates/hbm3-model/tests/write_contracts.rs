@@ -57,7 +57,7 @@ fn beats(s: &mut Simulator, id: &str, first: u64, omit: Option<u8>) {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                },
+                }, raw: None,
             }],
         })
         .unwrap();
@@ -341,7 +341,7 @@ fn future_close_can_commit_with_pending_prior_data_and_retains_the_dependency() 
                         value: 100 + u32::from(index),
                         known_mask: u32::MAX,
                         ..Default::default()
-                    },
+                    }, raw: None,
                 }],
             })
             .unwrap();

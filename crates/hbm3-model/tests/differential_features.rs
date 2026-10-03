@@ -854,7 +854,7 @@ fn command_path(config: Config, trace: &[Step], mode: Mode) -> (Projection, Vec<
                 batch(&mut batches, at).writes.push(WriteInput {
                     transfer: id.clone(),
                     index: i as u8,
-                    beat,
+                    beat, raw: None,
                 });
                 if mode.wpar {
                     let (_, dbi, par) = wire[i];

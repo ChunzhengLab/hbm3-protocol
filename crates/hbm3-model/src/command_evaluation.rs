@@ -518,7 +518,121 @@ impl Simulator {
                 );
             }
         }
-        let mut active_row = test_mode.then_some(0);
+        // Section 6.8.2 c and Table 18 OP0: in DWORD loopback, READ/WRITE
+        // reach the MISR without row activation; the column is ignored. The
+        // column bus carries only RD, WR, CNOP and MRS to MR7/MR15.
+        let loopback = crate::loopback::enabled(issued.mr7);
+        // Section 6.8.2 d: command decode is disabled in the AWORD MISR
+        // modes; AWORD traffic is test data (AwordLoopbackCycle), and leaving
+        // the modes needs Disable first (section 6.8.2 b step 5).
+        if self.loopback.aword_config.enabled {
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "AWORD MISR modes: command decode disabled",
+                "JESD238B.01 section 6.8.2 b/d",
+                None,
+                "disable the AWORD MISR modes before issuing commands",
+                vec![self.source_cause(StateSubject::Mode(7))],
+            );
+        }
+        if loopback
+            && self.lifecycle.state() != crate::lifecycle::InitState::Ready
+            && matches!(issued.command, Command::Read { .. } | Command::Write { .. })
+        {
+            out.coverage.unsupported_command = true;
+            gate(
+                &mut out,
+                S::Unsupported,
+                "DWORD loopback during initialization",
+                "JESD238B.01 section 6.8.2 c",
+                None,
+                "initialization-time DWORD loopback is not modeled",
+                vec![self.source_cause(StateSubject::Mode(7))],
+            );
+        }
+        if matches!(issued.command, Command::ModeRegisterSet { address: 7, value } if value & 1 != 0)
+            && self.loopback.aword_config.enabled
+        {
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "AWORD and DWORD MISR modes exclusive",
+                "JESD238B.01 section 6.8.2 a",
+                None,
+                "the AWORD MISR modes are enabled",
+                vec![self.source_cause(StateSubject::Mode(7))],
+            );
+        }
+        if loopback
+            && matches!(issued.command, Command::Read { .. })
+            && issued.mr0 & 0x10 != 0
+        {
+            out.coverage.unsupported_command = true;
+            gate(
+                &mut out,
+                S::Unsupported,
+                "DWORD loopback read parity",
+                "JESD238B.01 section 6.8.2 g",
+                None,
+                "loopback reads copy DQ2/DQ34 onto DPAR with PL=0; not modeled",
+                vec![self.source_cause(StateSubject::Mode(0))],
+            );
+        }
+        if loopback {
+            let allowed = matches!(
+                issued.command,
+                Command::ColumnNop
+                    | Command::RowNop
+                    | Command::Read { .. }
+                    | Command::Write { .. }
+                    | Command::PowerDownEnter
+                    | Command::PowerDownExit
+                    | Command::SelfRefreshEnter
+                    | Command::SelfRefreshExit
+                    | Command::SelfRefreshHold
+                    | Command::ModeRegisterSet { .. }
+            );
+            // RDA/WRA arrive as READ/WRITE marked automatic.
+            if matches!(issued.command, Command::ReadAuto { .. } | Command::WriteAuto { .. })
+                || (automatic && matches!(issued.command, Command::Read { .. } | Command::Write { .. }))
+            {
+                out.coverage.unsupported_command = true;
+                gate(
+                    &mut out,
+                    S::Unsupported,
+                    "DWORD loopback auto precharge",
+                    "JESD238B.01 section 6.8.2 c",
+                    None,
+                    "the loopback column command set lists RD/WR only; RDA/WRA are not modeled",
+                    vec![self.source_cause(StateSubject::Mode(7))],
+                );
+            } else if !allowed {
+                gate(
+                    &mut out,
+                    S::NeedsAction,
+                    "DWORD loopback command set",
+                    "JESD238B.01 section 6.8.2 c",
+                    None,
+                    "DWORD loopback allows RD, WR, CNOP, MRS and the power-down/self-refresh entry and exit",
+                    vec![self.source_cause(StateSubject::Mode(7))],
+                );
+            }
+            if (self.power_down_entered.is_some() || self.self_refresh_entered.is_some())
+                && matches!(issued.command, Command::ModeRegisterSet { address, .. } if address != 7 && address != 15)
+            {
+                gate(
+                    &mut out,
+                    S::NeedsAction,
+                    "DWORD loopback MRS in low power",
+                    "JESD238B.01 section 6.8.2 c",
+                    None,
+                    "only MR7 and MR15 may be set while in power-down or self refresh loopback",
+                    vec![self.source_cause(StateSubject::PowerDown)],
+                );
+            }
+        }
+        let mut active_row = (test_mode || loopback).then_some(0);
         for requirement in states.requirements {
             let (state, projected, certain) =
                 self.project_bank(requirement.bank, requirement.at, forecast, &mut out)?;
@@ -642,7 +756,7 @@ impl Simulator {
         }
         let mut plan = if matches!(issued.command, Command::Read { .. } | Command::Write { .. }) {
             active_row
-                .map(|row| self.compile_column(issued, row, automatic && !test_mode))
+                .map(|row| self.compile_column(issued, row, automatic && !test_mode && !loopback))
                 .transpose()?
         } else {
             None
@@ -1028,7 +1142,13 @@ impl Simulator {
     pub(super) fn assess_power(&self, issued: &Issued, out: &mut CommandDecision) -> Result<()> {
         out.coverage.evaluated_domains.push(Domain::Power);
         let command = &issued.command;
+        // Section 6.8.2 c: DWORD loopback runs RD/WR and MR7/MR15 MRS in
+        // precharge power-down or self refresh.
+        let loopback_access = crate::loopback::enabled(issued.mr7)
+            && (matches!(command, Command::Read { .. } | Command::Write { .. })
+                || matches!(command, Command::ModeRegisterSet { address: 7 | 15, .. }));
         if self.power_down_entered.is_some()
+            && !loopback_access
             && !matches!(
                 command,
                 Command::PowerDownEnter | Command::PowerDownExit | Command::ColumnNop
@@ -1072,6 +1192,7 @@ impl Simulator {
             }
         }
         if self.self_refresh_entered.is_some()
+            && !loopback_access
             && !matches!(
                 command,
                 Command::PowerDownEnter

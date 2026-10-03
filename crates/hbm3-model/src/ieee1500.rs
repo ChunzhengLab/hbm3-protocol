@@ -105,6 +105,11 @@ pub enum Instruction {
     /// channels (Table 108 notes 4/5), resolved into `channels` at decode.
     SelfRep { channel_select: u8, channels: u16 },
     SelfRepResults { channel_select: u8, channels: u16 },
+    /// 09h/0Ah/0Dh/11h (Table 108): one channel or all (1Fh).
+    DwordMisr { channel_select: u8 },
+    AwordMisr { channel_select: u8 },
+    AwordMisrConfig { channel_select: u8 },
+    ReadLfsrCompareSticky { channel_select: u8 },
 }
 impl Instruction {
     /// Table 108 / section 13.2.3: global instructions (WIR[12:8] = Xh) act on
@@ -124,7 +129,13 @@ impl Instruction {
             | Instruction::HardLaneRepair { channel_select }
             | Instruction::SoftRepair { channel_select }
             | Instruction::HardRepair { channel_select }
-            | Instruction::HsRepCap { channel_select } => Self::names(channel_select, channel),
+            | Instruction::HsRepCap { channel_select }
+            | Instruction::DwordMisr { channel_select }
+            | Instruction::AwordMisr { channel_select }
+            | Instruction::AwordMisrConfig { channel_select }
+            | Instruction::ReadLfsrCompareSticky { channel_select } => {
+                Self::names(channel_select, channel)
+            }
             Instruction::SelfRep { channels, .. } | Instruction::SelfRepResults { channels, .. } => {
                 channels & (1 << channel) != 0
             }
@@ -168,6 +179,12 @@ pub struct DestructiveAccess {
     pub operation: String,
     pub at: SimTime,
     pub instruction: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoopbackViews {
+    pub dword: Vec<Logic>,
+    pub aword: Vec<Logic>,
+    pub sticky: Vec<Logic>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RowRepairViews {
@@ -224,6 +241,18 @@ pub struct PortState {
     self_shift: Vec<Logic>,
     #[serde(default)]
     results_shift: Vec<Logic>,
+    /// Loopback views set by the core before each event (None when loopback
+    /// is not configured): DWORD/AWORD MISR and sticky (Tables 116/117/123).
+    #[serde(default)]
+    loopback_views: Option<LoopbackViews>,
+    #[serde(default)]
+    dword_misr_shift: Vec<Logic>,
+    #[serde(default)]
+    aword_misr_shift: Vec<Logic>,
+    #[serde(default)]
+    aword_config_shift: Vec<Logic>,
+    #[serde(default)]
+    sticky_shift: Vec<Logic>,
     ecs_log_shift: Vec<Logic>,
     temperature_shift: u64,
     temperature_known: u64,
@@ -267,6 +296,11 @@ impl Default for PortState {
             hs_cap_shift: vec![Logic::X; 256],
             self_shift: vec![Logic::X; 9],
             results_shift: vec![Logic::X; 8],
+            loopback_views: None,
+            dword_misr_shift: vec![Logic::X; 320],
+            aword_misr_shift: vec![Logic::X; 38],
+            aword_config_shift: vec![Logic::X; 8],
+            sticky_shift: vec![Logic::X; 99],
             ecs_log_shift: vec![Logic::X; 216],
             temperature_shift: 0,
             temperature_known: 0,
@@ -327,6 +361,14 @@ impl PortState {
             Instruction::SelfRep { .. } => self.self_shift.first().copied().unwrap_or(Logic::X),
             Instruction::SelfRepResults { .. } => {
                 self.results_shift.first().copied().unwrap_or(Logic::X)
+            }
+            Instruction::DwordMisr { .. } => self.dword_misr_shift.first().copied().unwrap_or(Logic::X),
+            Instruction::AwordMisr { .. } => self.aword_misr_shift.first().copied().unwrap_or(Logic::X),
+            Instruction::AwordMisrConfig { .. } => {
+                self.aword_config_shift.first().copied().unwrap_or(Logic::X)
+            }
+            Instruction::ReadLfsrCompareSticky { .. } => {
+                self.sticky_shift.first().copied().unwrap_or(Logic::X)
             }
             Instruction::Temperature => {
                 if self.temperature_known & 1 == 0 {
@@ -390,6 +432,15 @@ impl PortState {
     pub(crate) fn shifted_self_repair(&self) -> &[Logic] {
         &self.self_shift
     }
+    pub(crate) fn set_loopback_views(&mut self, views: LoopbackViews) {
+        self.loopback_views = Some(views);
+    }
+    pub(crate) fn shifted_dword_misr(&self) -> &[Logic] {
+        &self.dword_misr_shift
+    }
+    pub(crate) fn shifted_aword_config(&self) -> &[Logic] {
+        &self.aword_config_shift
+    }
     pub(crate) fn set_ecs_log(&mut self, bits: Vec<Logic>) {
         self.ecs_log = Some(bits);
     }
@@ -420,6 +471,11 @@ impl PortState {
         // Section 13.3.4: WRST_n leaves the SOFT_REPAIR/HARD_REPAIR register
         // content unchanged.
         let row_shift = self.row_shift.clone();
+        // Section 13.3.4: the AWORD MISR is disabled by clearing bit 2.
+        let mut aword_config = self.aword_config_shift.clone();
+        if let Some(bit) = aword_config.get_mut(2) {
+            *bit = Logic::Zero;
+        }
         let mbist = if self.mbist == MbistState::VendorSpecific {
             MbistState::Terminated { at }
         } else {
@@ -437,6 +493,7 @@ impl PortState {
         self.device_identity = identity;
         self.channel = channel;
         self.row_shift = row_shift;
+        self.aword_config_shift = aword_config;
     }
     pub(crate) fn functional_reset(&mut self, at: SimTime) {
         self.wrapper_reset(at);
@@ -711,6 +768,61 @@ impl PortState {
                                 next.results_shift.push(Logic::X); // Read-only (§13.3.1).
                             }
                         }
+                        Instruction::DwordMisr { channel_select }
+                        | Instruction::AwordMisr { channel_select }
+                        | Instruction::ReadLfsrCompareSticky { channel_select }
+                            if chosen(channel_select) =>
+                        {
+                            let (width, writable) = match next.instruction {
+                                Instruction::DwordMisr { .. } => (320, true),
+                                Instruction::AwordMisr { .. } => (38, false),
+                                _ => (99, false),
+                            };
+                            let views = next.loopback_views.clone().ok_or_else(|| {
+                                PortViolation::unsupported(
+                                    "loopback configuration",
+                                    "JESD238B.01 sections 13.5.7/13.5.8/13.5.14; Table 134",
+                                    "loopback test modes require declared tSMISR/tCMISR",
+                                )
+                            })?;
+                            let register = match next.instruction {
+                                Instruction::DwordMisr { .. } => &mut next.dword_misr_shift,
+                                Instruction::AwordMisr { .. } => &mut next.aword_misr_shift,
+                                _ => &mut next.sticky_shift,
+                            };
+                            if capture {
+                                *register = match next.instruction {
+                                    Instruction::DwordMisr { .. } => views.dword,
+                                    Instruction::AwordMisr { .. } => views.aword,
+                                    _ => views.sticky,
+                                };
+                            } else if shift {
+                                if register.len() != width {
+                                    *register = vec![Logic::X; width];
+                                }
+                                next.serial_out = register.remove(0);
+                                // Read-only fields discard WSI (section 13.3.1).
+                                register.push(if writable && input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
+                        Instruction::AwordMisrConfig { channel_select } if chosen(channel_select) => {
+                            // Write-only (Table 119): Capture has no effect.
+                            if shift {
+                                if next.aword_config_shift.len() != 8 {
+                                    next.aword_config_shift = vec![Logic::X; 8];
+                                }
+                                next.serial_out = next.aword_config_shift.remove(0);
+                                next.aword_config_shift.push(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
                         Instruction::EcsErrorLog { channel_select } if chosen(channel_select) => {
                             if capture {
                                 next.ecs_log_shift = next.ecs_log.clone().ok_or_else(|| {
@@ -807,7 +919,8 @@ impl PortState {
                     let channel = (next.wir_value >> 8) as u8;
                     if matches!(
                         opcode,
-                        6 | 7 | 8 | 0x0b | 0x0e | 0x10 | 0x12 | 0x13 | 0x15 | 0x18 | 0x19 | 0x1a | 0x1b
+                        6 | 7 | 8 | 9 | 0x0a | 0x0b | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x13 | 0x15
+                            | 0x18 | 0x19 | 0x1a | 0x1b
                     )
                         && next.wir_known_mask & 0x1f00 != 0x1f00
                     {
@@ -925,6 +1038,29 @@ impl PortState {
                                 "lane repair channel selection",
                                 "JESD238B.01 Table 108",
                                 "lane repair selects one channel (00h-0Fh); 1Fh is reserved; Table 108",
+                            ));
+                        }
+                        9 | 0x0a | 0x0d | 0x11 if channel <= 0x0f || channel == 0x1f => {
+                            if chosen(channel) && next.loopback_views.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "loopback configuration",
+                                    "JESD238B.01 sections 6.8/13.5.7/13.5.8/13.5.10/13.5.14; Table 134",
+                                    "loopback test modes require declared tSMISR/tCMISR",
+                                ));
+                            }
+                            let channel_select = channel;
+                            match opcode {
+                                9 => Instruction::DwordMisr { channel_select },
+                                0x0a => Instruction::AwordMisr { channel_select },
+                                0x0d => Instruction::AwordMisrConfig { channel_select },
+                                _ => Instruction::ReadLfsrCompareSticky { channel_select },
+                            }
+                        }
+                        9 | 0x0a | 0x0d | 0x11 => {
+                            return Err(PortViolation::needs(
+                                "loopback channel selection",
+                                "JESD238B.01 Table 108",
+                                "MISR instructions select one channel (00h-0Fh) or all (1Fh); Table 108",
                             ));
                         }
                         7 | 8 | 0x19 if channel <= 0x0f => {

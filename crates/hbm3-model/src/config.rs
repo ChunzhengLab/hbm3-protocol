@@ -272,6 +272,13 @@ pub struct LaneRepairConfig {
     pub soft_delay: Parameter,
     pub hard_delay: Parameter,
 }
+/// EXTEST boundary scan (section 13.5.2). tOVEXT has no standard value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtestConfig {
+    /// tOVEXT (Table 134 note 7): output valid after the ShiftWR edge.
+    pub output_valid: Parameter,
+}
 /// Loopback test modes (section 6.8). Timings have no standard value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,6 +396,8 @@ pub struct Config {
     pub row_repair: Option<RowRepairConfig>,
     #[serde(default)]
     pub loopback: Option<LoopbackConfig>,
+    #[serde(default)]
+    pub extest: Option<ExtestConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -777,6 +786,15 @@ impl Config {
                 if p.unit != Unit::Fs {
                     return Err("tSLREP/tHLREP require fs".into());
                 }
+            }
+        }
+        if let Some(extest) = &self.extest {
+            if !self.features.iter().any(|f| f == "mbist") {
+                return Err("EXTEST requires IEEE1500 wrapper support (mbist feature)".into());
+            }
+            validate_parameter(&extest.output_valid, self.kind)?;
+            if extest.output_valid.unit != Unit::Fs {
+                return Err("tOVEXT requires fs".into());
             }
         }
         if let Some(loopback) = &self.loopback {

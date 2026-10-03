@@ -140,7 +140,25 @@ impl PinStack {
             .collect()
     }
     pub fn cattrip(&self) -> Logic {
-        self.device.cattrip_at(self.frontier.map_or(0, |t| t.0))
+        self.boundary_pin(crate::boundary::CATTRIP_CHANNEL, 120)
+            .unwrap_or_else(|| self.device.cattrip_at(self.frontier.map_or(0, |t| t.0)))
+    }
+    /// A mid-stack bump under EXTEST on its channel (Table 110 bits
+    /// 120/121): Z under EXTEST_RX, the WBR under EXTEST_TX.
+    fn boundary_pin(&self, channel: u8, bit: usize) -> Option<Logic> {
+        let session = self.channels.get(&channel)?;
+        let port = session.core().test_port();
+        if !port.selected() || port.reset_asserted {
+            return None;
+        }
+        match port.instruction {
+            crate::ieee1500::Instruction::ExtestRx { .. } => Some(Logic::Z),
+            crate::ieee1500::Instruction::ExtestTx { .. } => session
+                .boundary_outputs(self.frontier.unwrap_or(SimTime(0)))
+                .get(bit)
+                .map(|(_, v)| *v),
+            _ => None,
+        }
     }
     pub fn arfm_agreement(&self) -> ArfmAgreement {
         DeviceState::arfm_agreement(&self.cores())
@@ -171,7 +189,11 @@ impl PinStack {
     }
     /// TEMP[1:0] at the frontier, as [TEMP1, TEMP0].
     pub fn temp(&self) -> [Logic; 2] {
-        self.device.temp()
+        let [t1, t0] = self.device.temp();
+        [
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120).unwrap_or(t1),
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 121).unwrap_or(t0),
+        ]
     }
     /// TEMP and CATTRIP output changes at the times they took effect.
     pub fn drain_thermal_outputs(&mut self) -> Vec<crate::thermal::ThermalOutput> {
@@ -413,10 +435,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-08\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-09\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-08\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-09\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum ReadPinAction {
+    /// EXTEST (section 13.5.2): the device drives exactly these physical
+    /// bus pins (Z under EXTEST_RX, the WBR under EXTEST_TX); None leaves
+    /// boundary scan.
+    Boundary(Option<BTreeMap<String, Logic>>),
     Rdqs(Edge),
     PreconditionOdd,
     PreconditionEven,
@@ -41,6 +45,8 @@ pub struct ReadPinSnapshot {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReadPinBus {
     bus: PinBus,
+    #[serde(default)]
+    boundary: Option<BTreeMap<String, Logic>>,
     /// Lane repair (section 6.7.2): logical -> physical names and repaired
     /// bumps; empty means the identity mapping.
     #[serde(default)]
@@ -65,6 +71,7 @@ pub struct ReadPinBus {
 impl ReadPinBus {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            boundary: None,
             bus: PinBus::new(
                 [
                     ("RDQS_t".into(), Direction::Output),
@@ -164,6 +171,9 @@ impl ReadPinBus {
         }
         for action in actions {
             match action {
+                ReadPinAction::Boundary(map) => {
+                    self.boundary = map.clone();
+                }
                 ReadPinAction::InterfaceUndefined => {
                     self.interface_undefined = true;
                     self.channel_identification = None;
@@ -411,6 +421,12 @@ impl ReadPinBus {
         }
         for pin in &self.lane_disabled {
             physical.insert(pin.clone(), Logic::Z);
+        }
+        // Boundary scan acts on the bumps themselves, repaired ones included.
+        if let Some(boundary) = &self.boundary {
+            for name in dword_pins().chain(["RDQS_t", "RDQS_c", "DERR"].map(str::to_owned)) {
+                physical.insert(name.clone(), boundary.get(&name).copied().unwrap_or(Logic::Z));
+            }
         }
         let mut updates = controller.to_vec();
         updates.extend(physical.into_iter().map(|(pin, value)| PinDrive {

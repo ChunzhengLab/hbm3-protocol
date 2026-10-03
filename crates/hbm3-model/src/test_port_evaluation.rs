@@ -56,6 +56,15 @@ impl Simulator {
                     .map(|s| (mask(&s.group_1c), mask(&s.group_1d))),
             });
         }
+        if self.config.raw().extest.is_some() {
+            port.set_boundary_view(
+                self.boundary_views
+                    .range(..=SimTime(at))
+                    .next_back()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| vec![crate::pins::Logic::X; crate::boundary::WBR_BITS]),
+            );
+        }
         if self.config.raw().loopback.is_some() {
             port.set_loopback_views(crate::ieee1500::LoopbackViews {
                 dword: self.loopback.dword_bits(),
@@ -185,6 +194,32 @@ impl Simulator {
             operation: input.id.clone(),
             fact: FactKey::TestPortAction,
         };
+        // Section 13.8: boundary scan belongs to initialization, before
+        // normal operation; entering it afterwards is not modeled.
+        if matches!(
+            event,
+            PortEvent::Falling {
+                select_wir: true,
+                update: true
+            }
+        ) && matches!(
+            port.instruction,
+            Instruction::ExtestRx { .. } | Instruction::ExtestTx { .. }
+        ) && port.selected()
+            && self.lifecycle.state() == crate::lifecycle::InitState::Ready
+        {
+            decision.coverage.unsupported_command = true;
+            decision.blockers.push(Blocker {
+                facts: vec![],
+                status: S::Unsupported,
+                scope: Scope::Channel,
+                rule: RuleRef::new("EXTEST after initialization", "JESD238B.01 sections 4.4/13.8"),
+                at: SimTime(at),
+                conditional_earliest_start: None,
+                evidence: Evidence::References(vec![Cause::Fact(self.test_port.evidence_ref())]),
+                detail: "boundary scan after normal operation has begun is not modeled".into(),
+            });
+        }
         let lanes =
             self.prepare_wrapper_lanes(at, &before_port, &port, event, &reference, &mut decision)?;
         let rows =

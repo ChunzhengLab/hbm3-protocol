@@ -13,6 +13,15 @@ use crate::{
 /// never inserted into an already closed protocol timestamp.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActPinSession {
+    /// The last controller level on every physical bump (EXTEST_RX capture
+    /// evidence, section 13.5.2), and the EXTEST_TX outputs with the time
+    /// they become valid (tOVEXT).
+    #[serde(default)]
+    controller_levels: std::collections::BTreeMap<String, crate::pins::Logic>,
+    #[serde(default)]
+    boundary_tx: Option<(SimTime, Vec<crate::pins::Logic>)>,
+    #[serde(default)]
+    boundary_active: bool,
     /// The rising-edge half of an AWORD MISR cycle awaiting its falling edge.
     #[serde(default)]
     aword_rise: Option<[crate::pins::Logic; 19]>,
@@ -95,6 +104,7 @@ enum WakeSource {
     AlignmentOutput,
     CoreEvent,
     CaParityOutput,
+    BoundaryOutput,
 }
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum PinStage {
@@ -155,10 +165,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE22\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE23\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE22\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE23\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -380,6 +390,9 @@ impl ActPinSession {
         }
         Ok(Self {
             aword_rise: None,
+            controller_levels: std::collections::BTreeMap::new(),
+            boundary_tx: None,
+            boundary_active: false,
             initialization: crate::pin_initialization::PinInitialization::new(preinitialized),
             init_output_at: None,
             wsp,
@@ -783,6 +796,69 @@ impl ActPinSession {
                     );
                 }
             }
+            // EXTEST (section 13.5.2): RX tri-states the device drivers; TX
+            // drives the WBR shift stage onto the bumps after tOVEXT.
+            let extest = match report.state.instruction {
+                crate::ieee1500::Instruction::ExtestRx { .. } => Some(true),
+                crate::ieee1500::Instruction::ExtestTx { .. } => Some(false),
+                _ => None,
+            };
+            match extest.filter(|_| report.state.selected() && !report.state.reset_asserted) {
+                Some(rx) => {
+                    let delay = self
+                        .core
+                        .config()
+                        .raw()
+                        .extest
+                        .as_ref()
+                        .map_or(0, |e| e.output_valid.value);
+                    let bits = if rx {
+                        vec![crate::pins::Logic::Z; crate::boundary::WBR_BITS]
+                    } else {
+                        report.state.boundary_bits().to_vec()
+                    };
+                    let valid = if rx {
+                        observation.at
+                    } else {
+                        observation.at.checked_add(SimDuration(delay))?
+                    };
+                    if !self.boundary_active
+                        || self.boundary_tx.as_ref().map(|(_, b)| b) != Some(&bits)
+                    {
+                        self.boundary_active = true;
+                        self.boundary_tx = (!rx).then(|| (valid, bits.clone()));
+                        let channel = report.state.channel();
+                        let mut maps: [std::collections::BTreeMap<String, crate::pins::Logic>; 2] =
+                            Default::default();
+                        for (pin, bit) in crate::boundary::wbr_pins(channel).into_iter().zip(&bits) {
+                            if let Some((pc, local)) = pin.as_deref().and_then(boundary_local) {
+                                maps[pc].insert(local, *bit);
+                            }
+                        }
+                        for (pc, map) in maps.into_iter().enumerate() {
+                            self.output_queue.entry(valid).or_default().actions[pc]
+                                .push(crate::read_pins::ReadPinAction::Boundary(Some(map)));
+                        }
+                    }
+                }
+                None if self.boundary_active => {
+                    self.boundary_active = false;
+                    self.boundary_tx = None;
+                    // A TX output not yet valid never takes the bus back.
+                    for (_, work) in self.output_queue.range_mut(observation.at..) {
+                        for actions in &mut work.actions {
+                            actions.retain(|a| {
+                                !matches!(a, crate::read_pins::ReadPinAction::Boundary(Some(_)))
+                            });
+                        }
+                    }
+                    for pc in 0..2 {
+                        self.output_queue.entry(observation.at).or_default().actions[pc]
+                            .push(crate::read_pins::ReadPinAction::Boundary(None));
+                    }
+                }
+                None => {}
+            }
             if matches!(report.event, crate::ieee1500::PortEvent::Reset)
                 && !matches!(
                     self.initialization.state,
@@ -903,6 +979,18 @@ impl ActPinSession {
     pub(crate) fn core(&self) -> &Simulator {
         &self.core
     }
+    /// EXTEST_TX outputs on every WBR bump at `at` (Table 110 order, with
+    /// the pin name); X before tOVEXT has elapsed; empty outside EXTEST_TX.
+    pub fn boundary_outputs(&self, at: SimTime) -> Vec<(Option<String>, crate::pins::Logic)> {
+        let Some((valid, bits)) = &self.boundary_tx else {
+            return vec![];
+        };
+        crate::boundary::wbr_pins(self.core.test_port().channel())
+            .into_iter()
+            .zip(bits)
+            .map(|(pin, bit)| (pin, if at < *valid { crate::pins::Logic::X } else { *bit }))
+            .collect()
+    }
     pub(crate) fn set_device_repair_lock(
         &mut self,
         lock: Option<crate::ieee1500::DestructiveAccess>,
@@ -1000,6 +1088,14 @@ impl ActPinSession {
             .filter(after_confirmed),
         );
         wakes.extend(held(WakeSource::CoreEvent, self.core.next_event_at()));
+        // EXTEST_TX output becoming valid (tOVEXT) needs no further input.
+        wakes.extend(
+            held(
+                WakeSource::BoundaryOutput,
+                self.boundary_tx.as_ref().map(|(valid, _)| *valid),
+            )
+            .filter(after_confirmed),
+        );
         wakes.extend(held(
             WakeSource::CaParityOutput,
             self.ca_parity.as_ref().and_then(|ca| ca.next_output()),
@@ -1298,7 +1394,28 @@ impl ActPinSession {
             .stage
             .as_mut()
             .ok_or("internal: pin stage context missing")?;
-        let physical_drives = std::mem::take(&mut pending.drives);
+        let mut physical_drives = std::mem::take(&mut pending.drives);
+        if self.core.config().raw().extest.is_some() {
+            for drive in &physical_drives {
+                self.controller_levels.insert(drive.pin.clone(), drive.value);
+            }
+
+            let channel = self.core.test_port().channel();
+            let view = crate::boundary::wbr_pins(channel)
+                .into_iter()
+                .map(|pin| match pin {
+                    // Reserved bits read 0 (Table 110).
+                    None => crate::pins::Logic::Zero,
+                    Some(pin) => self
+                        .controller_levels
+                        .get(&pin)
+                        .copied()
+                        .filter(|l| l.known().is_some())
+                        .unwrap_or(crate::pins::Logic::X),
+                })
+                .collect();
+            self.core.set_boundary_view(at, view);
+        }
         // Section 6.7: receivers see logical lanes. A repaired bump's input
         // buffer is off; a remapped lane is read from its new bump; RA/RD
         // carry the chain's last lane or nothing. A mapping change re-routes
@@ -1314,6 +1431,22 @@ impl ActPinSession {
             .any(|d| !seen.insert((d.pin.as_str(), d.driver)))
         {
             return Err("duplicate driver update in pin batch".into());
+        }
+        // Under EXTEST_RX the output bumps are tri-stated and sampled like
+        // any other (section 13.5.2); they have no receiver path.
+        let port = self.core.test_port();
+        if self.core.config().raw().extest.is_some()
+            && matches!(port.instruction, crate::ieee1500::Instruction::ExtestRx { .. })
+            && port.selected()
+            && !port.reset_asserted
+        {
+            physical_drives.retain(|d| {
+                !matches!(
+                    d.pin.as_str(),
+                    "RDQS0_t" | "RDQS0_c" | "RDQS1_t" | "RDQS1_c" | "DERR0" | "DERR1" | "AERR"
+                        | "TEMP0" | "TEMP1" | "CATTRIP"
+                )
+            });
         }
         let mut data_physical: [Vec<PinDrive>; 2] = [Vec::new(), Vec::new()];
         let mut changed = std::collections::BTreeSet::new();
@@ -1471,6 +1604,18 @@ impl ActPinSession {
                         .inspect(&format!("C{i}"))
                         .is_ok_and(|p| p.value == crate::pins::Logic::One)
                 });
+            // Under EXTEST the AWORD carries scan data, not PDE/PDX drives
+            // (section 13.5.2).
+            let scan = {
+                let port = self.core.test_port();
+                matches!(
+                    port.instruction,
+                    crate::ieee1500::Instruction::ExtestRx { .. }
+                        | crate::ieee1500::Instruction::ExtestTx { .. }
+                ) && port.selected()
+                    && !port.reset_asserted
+            };
+            let initial_pde = initial_pde && !scan;
             let init_actions = self.initialization.observe_inputs(
                 (!self.sampler.inspect("RESET_n")?.drivers.is_empty())
                     .then_some(self.sampler.inspect("RESET_n")?.value),
@@ -1508,6 +1653,7 @@ impl ActPinSession {
                 self.enqueue_initialization(at, action)?;
             }
             if self.initialization.state == crate::lifecycle::InitState::PrechargedPowerDown
+                && !scan
                 && [0, 2].into_iter().any(|lane| {
                     self.sampler.inspect(&format!("R{lane}")).is_ok_and(|pin| {
                         pin.value == crate::pins::Logic::One && pin.changed_at == Some(at)
@@ -1609,6 +1755,7 @@ impl ActPinSession {
             }
 
             if self.read_config.is_some()
+                || self.core.config().raw().extest.is_some()
                 || self.core.config().raw().data_parity.is_some()
                 || self.alignment.is_some()
                 || self.duty.is_some()
@@ -2564,6 +2711,7 @@ impl ActPinSession {
                     .zip(duty_frontier)
                     .map(|(output, duty)| output.min(duty));
                 if self.read_config.is_some()
+                    || self.core.config().raw().extest.is_some()
                     || self.core.config().raw().data_parity.is_some()
                     || self.alignment.is_some()
                     || self.duty.is_some()
@@ -2723,4 +2871,21 @@ fn clock_monitor(config: &ValidatedConfig) -> Result<crate::clock_monitor::Clock
             .map(|p| SimDuration(p / 2))
             .collect(),
     )
+}
+/// A WBR bump on a pseudo channel's read bus, as (PC, bus pin name).
+fn boundary_local(pin: &str) -> Option<(usize, String)> {
+    if let Some(local) = crate::lane_repair::dword_local(pin) {
+        return Some(local);
+    }
+    for (prefix, local) in [("RDQS", None), ("DERR", Some("DERR")), ("DPAR", Some("DPAR"))] {
+        if let Some(rest) = pin.strip_prefix(prefix) {
+            let pc = rest[..1].parse::<usize>().ok().filter(|pc| *pc < 2)?;
+            let name = match local {
+                Some(name) => name.to_string(),
+                None => format!("RDQS{}", &rest[1..]),
+            };
+            return Some((pc, name));
+        }
+    }
+    None
 }

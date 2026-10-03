@@ -110,6 +110,9 @@ pub enum Instruction {
     AwordMisr { channel_select: u8 },
     AwordMisrConfig { channel_select: u8 },
     ReadLfsrCompareSticky { channel_select: u8 },
+    /// 01h/02h (Table 108): one channel or all (1Fh).
+    ExtestRx { channel_select: u8 },
+    ExtestTx { channel_select: u8 },
 }
 impl Instruction {
     /// Table 108 / section 13.2.3: global instructions (WIR[12:8] = Xh) act on
@@ -133,9 +136,9 @@ impl Instruction {
             | Instruction::DwordMisr { channel_select }
             | Instruction::AwordMisr { channel_select }
             | Instruction::AwordMisrConfig { channel_select }
-            | Instruction::ReadLfsrCompareSticky { channel_select } => {
-                Self::names(channel_select, channel)
-            }
+            | Instruction::ReadLfsrCompareSticky { channel_select }
+            | Instruction::ExtestRx { channel_select }
+            | Instruction::ExtestTx { channel_select } => Self::names(channel_select, channel),
             Instruction::SelfRep { channels, .. } | Instruction::SelfRepResults { channels, .. } => {
                 channels & (1 << channel) != 0
             }
@@ -253,6 +256,13 @@ pub struct PortState {
     aword_config_shift: Vec<Logic>,
     #[serde(default)]
     sticky_shift: Vec<Logic>,
+    /// Physical bump levels in WBR order, set by the pin layer before each
+    /// event (None when EXTEST is not configured; normalized input has no
+    /// physical evidence, so its capture is X).
+    #[serde(default)]
+    boundary_view: Option<Vec<Logic>>,
+    #[serde(default)]
+    boundary_shift: Vec<Logic>,
     ecs_log_shift: Vec<Logic>,
     temperature_shift: u64,
     temperature_known: u64,
@@ -301,6 +311,8 @@ impl Default for PortState {
             aword_misr_shift: vec![Logic::X; 38],
             aword_config_shift: vec![Logic::X; 8],
             sticky_shift: vec![Logic::X; 99],
+            boundary_view: None,
+            boundary_shift: vec![Logic::X; crate::boundary::WBR_BITS],
             ecs_log_shift: vec![Logic::X; 216],
             temperature_shift: 0,
             temperature_known: 0,
@@ -369,6 +381,9 @@ impl PortState {
             }
             Instruction::ReadLfsrCompareSticky { .. } => {
                 self.sticky_shift.first().copied().unwrap_or(Logic::X)
+            }
+            Instruction::ExtestRx { .. } | Instruction::ExtestTx { .. } => {
+                self.boundary_shift.first().copied().unwrap_or(Logic::X)
             }
             Instruction::Temperature => {
                 if self.temperature_known & 1 == 0 {
@@ -440,6 +455,14 @@ impl PortState {
     }
     pub(crate) fn shifted_aword_config(&self) -> &[Logic] {
         &self.aword_config_shift
+    }
+    pub(crate) fn set_boundary_view(&mut self, view: Vec<Logic>) {
+        self.boundary_view = Some(view);
+    }
+    /// The WBR shift stage; under EXTEST_TX it drives the bumps (there is
+    /// no update stage, section 13.5.2).
+    pub fn boundary_bits(&self) -> &[Logic] {
+        &self.boundary_shift
     }
     pub(crate) fn set_ecs_log(&mut self, bits: Vec<Logic>) {
         self.ecs_log = Some(bits);
@@ -809,6 +832,32 @@ impl PortState {
                                 });
                             }
                         }
+                        Instruction::ExtestRx { channel_select }
+                        | Instruction::ExtestTx { channel_select }
+                            if chosen(channel_select) =>
+                        {
+                            let rx = matches!(next.instruction, Instruction::ExtestRx { .. });
+                            if next.boundary_shift.len() != crate::boundary::WBR_BITS {
+                                next.boundary_shift = vec![Logic::X; crate::boundary::WBR_BITS];
+                            }
+                            // RX samples the bumps; TX CaptureWR has no
+                            // effect (section 13.5.2).
+                            if capture && rx {
+                                next.boundary_shift = next
+                                    .boundary_view
+                                    .clone()
+                                    .unwrap_or_else(|| vec![Logic::X; crate::boundary::WBR_BITS]);
+                            } else if shift {
+                                next.serial_out = next.boundary_shift.remove(0);
+                                // RX is read-only and ignores WSI (Table 108,
+                                // section 13.3.1).
+                                next.boundary_shift.push(if !rx && input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
                         Instruction::AwordMisrConfig { channel_select } if chosen(channel_select) => {
                             // Write-only (Table 119): Capture has no effect.
                             if shift {
@@ -919,7 +968,7 @@ impl PortState {
                     let channel = (next.wir_value >> 8) as u8;
                     if matches!(
                         opcode,
-                        6 | 7 | 8 | 9 | 0x0a | 0x0b | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x13 | 0x15
+                        1 | 2 | 6 | 7 | 8 | 9 | 0x0a | 0x0b | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x13 | 0x15
                             | 0x18 | 0x19 | 0x1a | 0x1b
                     )
                         && next.wir_known_mask & 0x1f00 != 0x1f00
@@ -1040,6 +1089,27 @@ impl PortState {
                                 "lane repair selects one channel (00h-0Fh); 1Fh is reserved; Table 108",
                             ));
                         }
+                        1 | 2 if channel <= 0x0f || channel == 0x1f => {
+                            if chosen(channel) && next.boundary_view.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "EXTEST configuration",
+                                    "JESD238B.01 section 13.5.2; Table 134",
+                                    "EXTEST requires a declared tOVEXT",
+                                ));
+                            }
+                            if opcode == 1 {
+                                Instruction::ExtestRx { channel_select: channel }
+                            } else {
+                                Instruction::ExtestTx { channel_select: channel }
+                            }
+                        }
+                        1 | 2 => {
+                            return Err(PortViolation::needs(
+                                "EXTEST channel selection",
+                                "JESD238B.01 Table 108",
+                                "EXTEST selects one channel (00h-0Fh) or all (1Fh); Table 108",
+                            ));
+                        }
                         9 | 0x0a | 0x0d | 0x11 if channel <= 0x0f || channel == 0x1f => {
                             if chosen(channel) && next.loopback_views.is_none() {
                                 return Err(PortViolation::unsupported(
@@ -1153,6 +1223,8 @@ impl PortState {
                         Instruction::HardLaneRepair { .. } => Some("HARD_LANE_REPAIR"),
                         Instruction::HardRepair { .. } => Some("HARD_REPAIR"),
                         Instruction::SelfRep { .. } => Some("SELF_REP"),
+                        Instruction::ExtestRx { .. } => Some("EXTEST_RX"),
+                        Instruction::ExtestTx { .. } => Some("EXTEST_TX"),
                         _ => None,
                     };
                     if let Some(name) = destructive_name

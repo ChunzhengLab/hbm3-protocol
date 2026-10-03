@@ -804,7 +804,22 @@ impl Stack {
     }
     /// The CATTRIP pin at the current frontier.
     pub fn cattrip(&self) -> Logic {
-        self.device.cattrip_at(self.now)
+        self.boundary_pin(crate::boundary::CATTRIP_CHANNEL, 120)
+            .unwrap_or_else(|| self.device.cattrip_at(self.now))
+    }
+    /// A mid-stack bump under EXTEST on its channel (Table 110 bits
+    /// 120/121): Z under EXTEST_RX; the WBR under EXTEST_TX (normalized
+    /// input has no physical output timing).
+    fn boundary_pin(&self, channel: u8, bit: usize) -> Option<Logic> {
+        let port = self.channels.get(&channel)?.test_port();
+        if !port.selected() || port.reset_asserted {
+            return None;
+        }
+        match port.instruction {
+            crate::ieee1500::Instruction::ExtestRx { .. } => Some(Logic::Z),
+            crate::ieee1500::Instruction::ExtestTx { .. } => port.boundary_bits().get(bit).copied(),
+            _ => None,
+        }
     }
     pub fn enqueue(&mut self, batch: StackBatch) -> Result<()> {
         if self.stopped
@@ -1147,7 +1162,11 @@ impl Stack {
     }
     /// TEMP[1:0] at the current frontier, as [TEMP1, TEMP0].
     pub fn temp(&self) -> [Logic; 2] {
-        self.device.temp()
+        let [t1, t0] = self.device.temp();
+        [
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120).unwrap_or(t1),
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 121).unwrap_or(t0),
+        ]
     }
     /// TEMP and CATTRIP output changes at the times they took effect.
     pub fn drain_thermal_outputs(&mut self) -> Vec<crate::thermal::ThermalOutput> {
@@ -1159,10 +1178,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-10\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-11\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-10\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-11\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

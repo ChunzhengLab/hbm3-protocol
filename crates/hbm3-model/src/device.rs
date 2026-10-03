@@ -443,6 +443,10 @@ pub struct Simulator {
     row_repair: crate::row_repair::RowRepairState,
     /// Loopback test modes (section 6.8).
     loopback: crate::loopback::LoopbackState,
+    /// The physical bump levels in WBR order the pin layer last observed
+    /// (EXTEST_RX capture evidence, section 13.5.2).
+    #[serde(default)]
+    boundary_views: BTreeMap<SimTime, Vec<crate::pins::Logic>>,
     /// Table 133 note 4 raised by another channel's hard or self repair:
     /// set by the device container before each step.
     device_repair_lock: Option<crate::ieee1500::DestructiveAccess>,
@@ -600,6 +604,7 @@ impl Simulator {
             lane_repair: Default::default(),
             row_repair: Default::default(),
             loopback: Default::default(),
+            boundary_views: BTreeMap::new(),
             device_repair_lock: None,
             last_mission_at: None,
             mrs_windows: BTreeSet::new(),
@@ -785,10 +790,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-21\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-22\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-21\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-22\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1424,6 +1429,21 @@ impl Simulator {
         self.row_repair.hard = old.hard.clone();
         self.row_repair.capacity = old.capacity.clone();
         self.row_repair.capacity_unknown = old.capacity_unknown.clone();
+    }
+    /// Bump levels from `at` on; a CaptureWR reads the view at its own
+    /// protocol time, not the pin layer's later confirmation time.
+    pub(crate) fn set_boundary_view(&mut self, at: SimTime, view: Vec<crate::pins::Logic>) {
+        if self.boundary_views.values().next_back() != Some(&view) {
+            self.boundary_views.insert(at, view);
+        }
+        if let Some(keep) = self
+            .boundary_views
+            .range(..=SimTime(self.now))
+            .next_back()
+            .map(|(k, _)| *k)
+        {
+            self.boundary_views = self.boundary_views.split_off(&keep);
+        }
     }
     pub(crate) fn last_mission_at(&self) -> Option<SimTime> {
         self.last_mission_at

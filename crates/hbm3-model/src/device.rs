@@ -267,6 +267,11 @@ enum Event {
     /// Table 30: PDE/SRE eligibility is judged at the first of their two
     /// edges, after every same-time effect, exactly as the pin path does.
     PowerEntryCheck(Issued),
+    /// External Table 44 band evidence (section 6.6.1).
+    RefreshBand {
+        band: crate::thermal::RefreshBand,
+        source: String,
+    },
 }
 impl Event {
     fn causes(&self) -> Vec<Cause> {
@@ -406,6 +411,10 @@ pub struct Simulator {
     auto_ids: BTreeSet<String>,
     refresh_rounds: crate::refresh::RefreshRounds,
     refresh_accounting: Option<crate::refresh::RefreshAccounting>,
+    /// The Table 44 band currently reported by external evidence and the
+    /// committed band changes (time, multiplier) the accounting replays.
+    refresh_band: Option<crate::thermal::RefreshBand>,
+    refresh_rates: Vec<(u64, u64)>,
     mrs_windows: BTreeSet<u64>,
     wrapper_mode_update: Option<crate::registers::ProgrammingEvent>,
     self_refresh_entered: Option<u64>,
@@ -491,6 +500,12 @@ impl Simulator {
         &self.config
     }
     pub fn new(config: ValidatedConfig) -> Self {
+        let refresh_band = config
+            .raw()
+            .refresh_accounting
+            .as_ref()
+            .and_then(|a| a.temperature.as_ref())
+            .map(|t| t.initial);
         let catalog = Catalog::embedded().expect("validated embedded catalog");
         let geometry = catalog
             .profile(&config.raw().density_code)
@@ -545,6 +560,8 @@ impl Simulator {
             auto_ids: BTreeSet::new(),
             refresh_rounds: crate::refresh::RefreshRounds::default(),
             refresh_accounting: None,
+            refresh_band,
+            refresh_rates: vec![],
             mrs_windows: BTreeSet::new(),
             wrapper_mode_update: None,
             self_refresh_entered: None,
@@ -709,10 +726,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-17\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-18\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-17\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-18\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1267,6 +1284,52 @@ impl Simulator {
     }
     /// A clock epoch with rising-edge reference `origin`, known at `at` (the
     /// pin path learns a restart's period at its first falling edge).
+    /// External evidence that the stack now reports `band` (Table 44). The
+    /// model never derives it from a temperature (section 6.6.1).
+    pub fn enqueue_refresh_band(
+        &mut self,
+        at: SimTime,
+        band: crate::thermal::RefreshBand,
+        source: &str,
+    ) -> Result<()> {
+        if self.stopped || self.closed.is_some_and(|t| at.0 <= t) {
+            return Err("refresh band at closed frontier or in a stopped session".into());
+        }
+        if source.trim().is_empty() {
+            return Err("refresh band evidence requires a source".into());
+        }
+        if self
+            .config
+            .raw()
+            .refresh_accounting
+            .as_ref()
+            .is_some_and(|a| a.temperature.is_none())
+        {
+            return Err(
+                "fixed-temperature refresh profile cannot take band evidence; declare refresh_accounting.temperature"
+                    .into(),
+            );
+        }
+        self.schedule(
+            at.0,
+            Region::Completion,
+            Event::RefreshBand {
+                band,
+                source: source.into(),
+            },
+        )
+    }
+    /// A mode-register bit as currently known, including documented reset
+    /// defaults of unprogrammed fields (Tables 10-27).
+    pub fn known_mode_bit(&self, address: u8, bit: u8) -> Option<bool> {
+        self.registers
+            .wrapper_bits(&self.config)
+            .get(usize::from(address) * 8 + usize::from(bit))
+            .and_then(|logic| logic.known())
+    }
+    pub fn refresh_band(&self) -> Option<crate::thermal::RefreshBand> {
+        self.refresh_band
+    }
     pub(crate) fn enqueue_clock_epoch(
         &mut self,
         at: SimTime,
@@ -2612,6 +2675,31 @@ impl Simulator {
     }
     fn execute(&mut self, event: Event) -> ExecutionResult<()> {
         match event {
+            Event::RefreshBand { band, source } => {
+                self.refresh_band = Some(band);
+                if self.refresh_accounting.is_some() {
+                    self.refresh_rates.push((self.now, band.multiplier()));
+                    // Re-project from the committed facts and band changes;
+                    // a cache can lag a rebuild done elsewhere (ECC test).
+                    let ledger = self
+                        .project_refresh_accounting(self.now)?
+                        .ok_or_else(|| Failure::internal("refresh accounting vanished"))?;
+                    // The next deadline moves with the rate.
+                    self.queue.retain(|_, e| !matches!(e, Event::RefreshAudit));
+                    if let Some(deadline) = ledger.next_deadline() {
+                        self.schedule(deadline.max(self.now), Region::Audit, Event::RefreshAudit)?;
+                    }
+                    self.refresh_accounting = Some(ledger);
+                }
+                self.observe(
+                    "RefreshBandChanged",
+                    "",
+                    serde_json::json!({ "band": band, "source": source }).to_string(),
+                    None,
+                    None,
+                );
+                Ok(())
+            }
             Event::PowerEntryCheck(issued) => {
                 // Judge as a not-yet-claimed candidate, like the pin path.
                 let (column, slots) = self.command_slots(&issued.command, issued.start)?;
@@ -3131,6 +3219,8 @@ impl Simulator {
                     | Event::SampledPort { .. }
                     | Event::SampledInitialization { .. }
                     | Event::ChannelIdOutput
+                    // External environment evidence, not mission work.
+                    | Event::RefreshBand { .. }
             )
         });
     }
@@ -3260,6 +3350,7 @@ impl Simulator {
                         | Event::SampledPort { .. }
                         | Event::SampledInitialization { .. }
                         | Event::ChannelIdOutput
+                        | Event::RefreshBand { .. }
                 )
             });
             self.derr_windows.clear();
@@ -4449,14 +4540,21 @@ impl Simulator {
     ) -> Result<Option<crate::refresh::RefreshAccounting>> {
         self.refresh_accounting
             .as_ref()
-            .map(|ledger| ledger.rebuilt(&self.contracts, at))
+            .map(|ledger| ledger.rebuilt(&self.contracts, at, &self.refresh_rates))
             .transpose()
     }
     fn start_refresh_accounting(&mut self, epoch: u64) -> Result<()> {
         if let Some(config) = &self.config.raw().refresh_accounting {
             let keys = [self.pc_banks(0)?, self.pc_banks(1)?].concat();
-            let ledger =
-                crate::refresh::RefreshAccounting::new(epoch, config.interval.value, keys)?;
+            // A re-initialization starts from the band in effect now.
+            let rate = self.refresh_band.map_or(1, |band| band.multiplier());
+            let ledger = crate::refresh::RefreshAccounting::new_with_rate(
+                epoch,
+                config.interval.value,
+                rate,
+                keys,
+            )?;
+            self.refresh_rates.clear();
             if let Some(deadline) = ledger.next_deadline() {
                 self.schedule(deadline, Region::Audit, Event::RefreshAudit)?;
             }

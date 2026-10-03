@@ -40,6 +40,11 @@ pub enum StackEvent {
     /// External evidence that a die exceeded the catastrophic trip point.
     /// The model does not compute temperatures.
     CattripSensorTrip,
+    /// External evidence of the Table 44 band the stack reports (6.6.1).
+    RefreshBand {
+        band: crate::thermal::RefreshBand,
+        source: String,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackInput {
@@ -63,6 +68,7 @@ pub enum StackFactEvent {
     CattripSensorTrip,
     CattripForce { channel: u8, forced: Option<bool> },
     ArfmLevel { channel: u8, level: Option<u8> },
+    RefreshBand { band: crate::thermal::RefreshBand },
 }
 /// A device-scoped fact. `sources` are channel facts it derives from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +151,23 @@ pub struct DeviceState {
     levels: BTreeMap<u8, Option<u8>>,
     pub(crate) facts: Vec<StackFact>,
     pub(crate) diagnostics: Vec<StackDiagnostic>,
+    /// Latest external Table 44 band evidence; cleared at power-off.
+    band: Option<crate::thermal::RefreshBand>,
+    /// TEMP1, TEMP0, CATTRIP as last delivered, with the last change time.
+    emitted: Option<(u64, [Logic; 3])>,
+    thermal_outputs: Vec<crate::thermal::ThermalOutput>,
+    /// The thermal state at the start of the current step, and the force-bit
+    /// changes this step derived with their own effect times.
+    #[serde(skip)]
+    step_start: Option<ThermalState>,
+    #[serde(skip)]
+    force_changes: Vec<(u64, u8, Option<bool>)>,
+    /// Start of the current power cycle: no channel fact before it can be
+    /// the cause of a device change (a re-created core's configuration).
+    power_epoch: u64,
 }
+/// CATTRIP state, reported band and per-channel force bits.
+type ThermalState = (Cattrip, Option<crate::thermal::RefreshBand>, BTreeMap<u8, Option<bool>>);
 /// A channel's CATTRIP force bit and ARFM level with their source facts.
 type ChannelModes = (u8, Option<bool>, Option<u8>, FactRef, FactRef);
 /// Level-dependent commands for the ARFM agreement check (SPEC 4.7 choice):
@@ -178,10 +200,106 @@ impl DeviceState {
             levels: BTreeMap::new(),
             facts: vec![],
             diagnostics: vec![],
+            band: None,
+            emitted: None,
+            thermal_outputs: vec![],
+            step_start: None,
+            force_changes: vec![],
+            power_epoch: 0,
         }
+    }
+    /// Record the pre-step thermal state.
+    pub(crate) fn begin_step(&mut self) {
+        self.step_start = Some((self.cattrip.clone(), self.band, self.forced.clone()));
+        self.force_changes.clear();
+    }
+    /// Accept band evidence only while powered; the caller forwards it to
+    /// the channels only when accepted, so both layers agree (6.6.1).
+    pub(crate) fn set_refresh_band(&mut self, band: crate::thermal::RefreshBand) -> bool {
+        let powered = self.cattrip.phase != CattripPhase::Unpowered;
+        if powered {
+            self.band = Some(band);
+        }
+        powered
+    }
+    /// TEMP[1:0] (Table 44) as [TEMP1, TEMP0]: unknown without power or
+    /// without band evidence; never a default code.
+    pub(crate) fn temp(&self) -> [Logic; 2] {
+        match self.band {
+            Some(band) if self.cattrip.phase != CattripPhase::Unpowered => band.temp_code(),
+            _ => [Logic::X, Logic::X],
+        }
+    }
+    /// The next CATTRIP phase boundary after `after` (tINIT6 after the
+    /// power-up reset, tINIT3 after release), so the output changes at its
+    /// own time even without other work.
+    pub(crate) fn next_thermal_wake(&self, after: u64) -> Option<u64> {
+        let mut candidates = vec![];
+        match self.cattrip.phase {
+            CattripPhase::PowerUp { reset_at, released } => {
+                candidates.push(reset_at.saturating_add(T_INIT6_FS));
+                candidates.extend(released.map(|r| r.saturating_add(T_INIT3_FS)));
+            }
+            CattripPhase::Hold { released, .. } => {
+                candidates.extend(released.map(|r| r.saturating_add(T_INIT3_FS)));
+            }
+            _ => {}
+        }
+        candidates.into_iter().filter(|t| *t > after).min()
+    }
+    fn emit_levels(&mut self, at: u64, now: [Logic; 3]) {
+        let before = self.emitted.map(|(_, levels)| levels);
+        if before == Some(now) {
+            // Unchanged output: no record, and no later timestamp, so the
+            // result does not depend on how often the host steps.
+            return;
+        }
+        let at = self.emitted.map_or(at, |(last, _)| at.max(last));
+        use crate::thermal::ThermalPin as P;
+        for (index, pin) in [P::Temp1, P::Temp0, P::Cattrip].into_iter().enumerate() {
+            if before.is_none_or(|levels| levels[index] != now[index]) {
+                self.thermal_outputs.push(crate::thermal::ThermalOutput {
+                    at: SimTime(at),
+                    pin,
+                    value: now[index],
+                });
+            }
+        }
+        self.emitted = Some((at, now));
+    }
+    /// Deliver this step's output changes at their own times: force-bit
+    /// changes confirmed late (pin hold) take effect at their fact time on
+    /// the pre-step device state; all same-time changes are applied together
+    /// (no channel-order glitch); the step time shows the full state.
+    pub(crate) fn emit_thermal(&mut self, at: u64) {
+        if let Some((cattrip, band, mut forced)) = self.step_start.take() {
+            let mut changes = std::mem::take(&mut self.force_changes);
+            changes.sort();
+            let mut index = 0;
+            while index < changes.len() && changes[index].0 < at {
+                let time = changes[index].0;
+                while index < changes.len() && changes[index].0 == time {
+                    forced.insert(changes[index].1, changes[index].2);
+                    index += 1;
+                }
+                let temp = match band {
+                    Some(band) if cattrip.phase != CattripPhase::Unpowered => band.temp_code(),
+                    _ => [Logic::X, Logic::X],
+                };
+                let level = Self::cattrip_of(&cattrip, &forced, time);
+                self.emit_levels(time, [temp[0], temp[1], level]);
+            }
+        }
+        let [temp1, temp0] = self.temp();
+        let level = self.cattrip_at(at);
+        self.emit_levels(at, [temp1, temp0, level]);
+    }
+    pub(crate) fn drain_thermal_outputs(&mut self) -> Vec<crate::thermal::ThermalOutput> {
+        std::mem::take(&mut self.thermal_outputs)
     }
     /// Supplies became stable (section 4.1 steps 1-2).
     pub(crate) fn power_stable(&mut self, at: u64, reset_low: bool, wrst_low: bool) {
+        self.power_epoch = self.power_epoch.max(at);
         self.reset_n_low = reset_low;
         self.wrst_low = wrst_low;
         self.cattrip.phase = CattripPhase::PowerUp {
@@ -189,11 +307,13 @@ impl DeviceState {
             released: None,
         };
     }
-    pub(crate) fn power_off(&mut self) {
+    pub(crate) fn power_off(&mut self, at: u64) {
+        self.power_epoch = at;
         self.cattrip = Cattrip {
             phase: CattripPhase::Unpowered,
             sensor: false,
         };
+        self.band = None;
         self.reset_n_low = false;
         self.hbm_reset = false;
     }
@@ -243,23 +363,22 @@ impl DeviceState {
             );
         }
     }
-    fn live_cattrip(&self) -> Logic {
-        if self.cattrip.sensor || self.forced.values().any(|f| *f == Some(true)) {
+    fn live_cattrip_of(cattrip: &Cattrip, forced: &BTreeMap<u8, Option<bool>>) -> Logic {
+        if cattrip.sensor || forced.values().any(|f| *f == Some(true)) {
             Logic::One
-        } else if self.forced.values().any(Option::is_none) {
+        } else if forced.values().any(Option::is_none) {
             Logic::X
         } else {
             Logic::Zero
         }
     }
-
-    pub(crate) fn cattrip_at(&self, at: u64) -> Logic {
+    fn cattrip_of(cattrip: &Cattrip, forced: &BTreeMap<u8, Option<bool>>, at: u64) -> Logic {
         let settled = |released: Option<u64>| released.is_some_and(|r| at >= r + T_INIT3_FS);
-        match self.cattrip.phase {
+        match cattrip.phase {
             CattripPhase::Unpowered => Logic::X,
             CattripPhase::PowerUp { reset_at, released } => {
                 if settled(released) {
-                    self.live_cattrip()
+                    Self::live_cattrip_of(cattrip, forced)
                 } else if at < reset_at + T_INIT6_FS {
                     Logic::X
                 } else {
@@ -268,13 +387,16 @@ impl DeviceState {
             }
             CattripPhase::Hold { value, released } => {
                 if settled(released) {
-                    self.live_cattrip()
+                    Self::live_cattrip_of(cattrip, forced)
                 } else {
                     value
                 }
             }
-            CattripPhase::Valid => self.live_cattrip(),
+            CattripPhase::Valid => Self::live_cattrip_of(cattrip, forced),
         }
+    }
+    pub(crate) fn cattrip_at(&self, at: u64) -> Logic {
+        Self::cattrip_of(&self.cattrip, &self.forced, at)
     }
 
     pub(crate) fn stack_fact(
@@ -464,7 +586,9 @@ impl DeviceState {
         let channels: Vec<ChannelModes> = cores
             .iter()
             .map(|(&c, s)| {
-                let mr7 = s.mode_register(7).ok().flatten().map(|v| v & 0x80 != 0);
+                // MR7 OP7 has a known reset default 0 (Table 18) even
+                // before MR7 is programmed.
+                let mr7 = s.known_mode_bit(7, 7);
                 let level = s.mode_register(8).ok().flatten().map(|v| (v >> 4) & 3);
                 (c, mr7, level, s.mode_source(7), s.mode_source(8))
             })
@@ -472,11 +596,16 @@ impl DeviceState {
         // A derived fact takes the time of the channel fact that changed the
         // mode (MRS commit, wrapper update, reset), not the time the stack
         // step confirmed it: pin channels confirm inputs one hold later.
+        // Never before the current power cycle: a re-created core's
+        // configuration source dates from time 0 but takes effect now. A pin
+        // channel's fact may predate the previous step (confirmed one hold
+        // later), so the previous frontier is not a bound.
+        let since = self.power_epoch;
         let effect = |channel: u8, source: &FactRef| {
             cores
                 .get(&channel)
                 .and_then(|core| core.fact_time(source))
-                .filter(|t| *t <= at)
+                .filter(|t| *t <= at && t.0 >= since)
                 .unwrap_or(at)
         };
         for (channel, forced, level, mr7, mr8) in channels {
@@ -489,6 +618,7 @@ impl DeviceState {
                     StackFactEvent::CattripForce { channel, forced },
                     vec![(channel, mr7)],
                 );
+                self.force_changes.push((when.0, channel, forced));
             }
             if self.levels.get(&channel) != Some(&level) {
                 self.levels.insert(channel, level);
@@ -544,6 +674,7 @@ impl Stack {
         let cores = stack.cores();
         let mut device = stack.device.clone();
         device.derive_facts(SimTime(0), &cores);
+        device.emit_thermal(0);
         stack.device = device;
         Ok(stack)
     }
@@ -604,6 +735,7 @@ impl Stack {
                     .values()
                     .filter_map(|s| s.next_event_at().map(|t| t.0)),
             )
+            .chain(self.device.next_thermal_wake(self.now))
             .min()
     }
     pub fn run_until(&mut self, at: SimTime) -> Result<()> {
@@ -635,7 +767,7 @@ impl Stack {
             );
         }
         self.channels = channels;
-        self.device.power_off();
+        self.device.power_off(at);
         self.now = at;
         Ok(())
     }
@@ -643,10 +775,12 @@ impl Stack {
     /// with stack-wide inputs is a transaction over all channels.
     fn step(&mut self, at: u64) -> Result<()> {
         let backup = self.clone();
+        self.device.begin_step();
         let batch = self.pending.remove(&at);
         let broadcast = batch.as_ref().is_some_and(|b| !b.stack.is_empty());
         let levels = DeviceState::level_snapshot(&self.cores());
         let mut channel_inputs: BTreeMap<u8, InputBatch> = BTreeMap::new();
+        let mut bands = vec![];
         if let Some(batch) = batch {
             for input in &batch.stack {
                 let command = match &input.event {
@@ -668,6 +802,18 @@ impl Stack {
                             StackFactEvent::CattripSensorTrip,
                             vec![],
                         );
+                        continue;
+                    }
+                    StackEvent::RefreshBand { band, source } => {
+                        if self.device.set_refresh_band(*band) {
+                            self.device.stack_fact(
+                                &input.id,
+                                at,
+                                StackFactEvent::RefreshBand { band: *band },
+                                vec![],
+                            );
+                            bands.push((*band, source.clone()));
+                        }
                         continue;
                     }
                     StackEvent::PowerStable {
@@ -742,6 +888,15 @@ impl Stack {
         let mut failures = vec![];
         let first_observation = self.observations.len();
         for (&channel, sim) in &mut self.channels {
+            // The band the stack reports is evidence for every channel's
+            // refresh obligation (the hottest die decides, 6.6.1).
+            if let Some(error) = bands
+                .iter()
+                .find_map(|(band, source)| sim.enqueue_refresh_band(SimTime(at), *band, source).err())
+            {
+                failures.push((channel, error, None));
+                continue;
+            }
             if let Some(input) = channel_inputs.remove(&channel)
                 && let Err(error) = sim.enqueue_batch(input)
             {
@@ -818,9 +973,18 @@ impl Stack {
         self.device.check_arfm(at, levels, committed, &cores);
         self.device.derive_facts(SimTime(at), &cores);
         self.device.settle_cattrip(at);
+        self.device.emit_thermal(at);
     }
     fn cores(&self) -> Cores<'_> {
         self.channels.iter().map(|(c, s)| (*c, s)).collect()
+    }
+    /// TEMP[1:0] at the current frontier, as [TEMP1, TEMP0].
+    pub fn temp(&self) -> [Logic; 2] {
+        self.device.temp()
+    }
+    /// TEMP and CATTRIP output changes at the times they took effect.
+    pub fn drain_thermal_outputs(&mut self) -> Vec<crate::thermal::ThermalOutput> {
+        self.device.drain_thermal_outputs()
     }
     /// What the stack knows about section 6.3.2.8's same-RFM-level
     /// requirement; no diagnostic is not evidence of agreement.
@@ -828,10 +992,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-06\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-07\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-06\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-07\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

@@ -504,6 +504,7 @@ fn ecs_refab_keeps_refresh_credit_and_mbist_invalidates_log_without_false_comple
     c.refresh_accounting = Some(hbm3_model::config::RefreshAccountingConfig {
         interval,
         epoch_fs: 0,
+        temperature: None,
     });
     let mut s = seeded_config(c);
     result(&mut s, 100, "a", Severity::Ue, None, 0);
@@ -696,6 +697,7 @@ fn accounting_config() -> Config {
     c.refresh_accounting = Some(hbm3_model::config::RefreshAccountingConfig {
         interval,
         epoch_fs: 0,
+        temperature: None,
     });
     let mut interval = c.ecs.as_ref().unwrap().period.clone();
     interval.value = 500 * CK;

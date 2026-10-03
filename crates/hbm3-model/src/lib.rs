@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod memory;
 pub mod pins;
 pub mod refresh;
+pub mod thermal;
 pub mod registers;
 pub mod response;
 pub mod rfm;

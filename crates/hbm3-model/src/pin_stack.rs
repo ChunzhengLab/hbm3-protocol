@@ -56,6 +56,8 @@ pub struct PinStack {
     /// Last driven level of the common RESET_n pin.
     reset_n: Option<Logic>,
     observations: Vec<(u8, Observation)>,
+    /// Device-level thermal evidence, applied in the global step at its time.
+    thermal: BTreeMap<SimTime, Vec<crate::thermal::ThermalEvidence>>,
 }
 impl PinStack {
     /// `channels` maps available channel indices (a = 0 .. p = 15) to their
@@ -97,9 +99,11 @@ impl PinStack {
             device: DeviceState::new(powered),
             reset_n: None,
             observations: vec![],
+            thermal: BTreeMap::new(),
         };
         let mut device = stack.device.clone();
         device.derive_facts(SimTime(0), &stack.cores());
+        device.emit_thermal(0);
         stack.device = device;
         Ok(stack)
     }
@@ -139,12 +143,37 @@ impl PinStack {
     pub fn arfm_agreement(&self) -> ArfmAgreement {
         DeviceState::arfm_agreement(&self.cores())
     }
-    /// The earliest time any channel has due work.
+    /// The earliest time any channel or the device has due work.
     pub fn next_completion(&self) -> Option<SimTime> {
+        let after = self.frontier.map_or(0, |f| f.0);
         self.channels
             .values()
             .filter_map(ActPinSession::next_completion)
+            .chain(self.thermal.keys().copied())
+            .chain(self.device.next_thermal_wake(after).map(SimTime))
             .min()
+    }
+    /// External device-level thermal evidence (section 6.6) taking effect at
+    /// `at`; it is applied in the global step at that time.
+    pub fn thermal(&mut self, at: SimTime, evidence: crate::thermal::ThermalEvidence) -> Result<()> {
+        if self.stopped || self.frontier.is_some_and(|f| at <= f) {
+            return Err("thermal evidence at a processed time or in a stopped stack".into());
+        }
+        if let crate::thermal::ThermalEvidence::RefreshBand { source, .. } = &evidence
+            && source.trim().is_empty()
+        {
+            return Err("refresh band evidence requires a source".into());
+        }
+        self.thermal.entry(at).or_default().push(evidence);
+        Ok(())
+    }
+    /// TEMP[1:0] at the frontier, as [TEMP1, TEMP0].
+    pub fn temp(&self) -> [Logic; 2] {
+        self.device.temp()
+    }
+    /// TEMP and CATTRIP output changes at the times they took effect.
+    pub fn drain_thermal_outputs(&mut self) -> Vec<crate::thermal::ThermalOutput> {
+        self.device.drain_thermal_outputs()
     }
     /// Deliver one timestamp of drives. Work that falls due earlier in any
     /// channel runs first, one global time at a time.
@@ -212,8 +241,11 @@ impl PinStack {
     }
     fn step(&mut self, step: PinStackStep) -> Result<()> {
         let at = step.at;
-        let broadcast = !step.shared.is_empty() || step.power_stable;
+        let evidence = self.thermal.get(&at).cloned().unwrap_or_default();
+        let broadcast = !step.shared.is_empty() || step.power_stable || !evidence.is_empty();
         let backup = self.clone();
+        self.thermal.remove(&at);
+        self.device.begin_step();
         let levels = DeviceState::level_snapshot(&self.cores());
         let first = self.observations.len();
         // Device view of the common inputs; each channel samples the same
@@ -249,8 +281,34 @@ impl PinStack {
                 vec![],
             );
         }
+        // Supply and reset take effect before same-time thermal evidence.
+        let mut bands = vec![];
+        for item in evidence {
+            match item {
+                crate::thermal::ThermalEvidence::CattripSensorTrip => {
+                    self.device.cattrip_sensor_trip();
+                    self.device
+                        .stack_fact("", at.0, StackFactEvent::CattripSensorTrip, vec![]);
+                }
+                crate::thermal::ThermalEvidence::RefreshBand { band, source } => {
+                    if self.device.set_refresh_band(band) {
+                        self.device
+                            .stack_fact("", at.0, StackFactEvent::RefreshBand { band }, vec![]);
+                        bands.push((band, source));
+                    }
+                }
+            }
+        }
         let mut failures = vec![];
         for (&channel, session) in &mut self.channels {
+            // The reported band is evidence for every channel (6.6.1).
+            if let Some(error) = bands
+                .iter()
+                .find_map(|(band, source)| session.enqueue_refresh_band(at, *band, source).err())
+            {
+                failures.push((channel, error, None));
+                continue;
+            }
             let mut drives = step.shared.clone();
             drives.extend(step.channels.get(&channel).cloned().unwrap_or_default());
             let result = session.advance_with_power(at, &drives, &[], &[], step.power_stable);
@@ -324,12 +382,13 @@ impl PinStack {
         self.device.check_arfm(at.0, levels, committed, &cores);
         self.device.derive_facts(at, &cores);
         self.device.settle_cattrip(at.0);
+        self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-04\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-05\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-04\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-05\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

@@ -243,6 +243,7 @@ fn accounting_deadline_requires_refresh_even_without_inputs() {
     c.refresh_accounting = Some(hbm3_model::config::RefreshAccountingConfig {
         interval: param(100 * CK),
         epoch_fs: 0,
+        temperature: None,
     });
     let mut s = Simulator::new(c.validate().unwrap());
     s.run_until(SimTime(900 * CK - 1)).unwrap();
@@ -324,6 +325,7 @@ fn monitored_refresh_scenario_catches_later_average_deficit() {
     c.refresh_accounting = Some(hbm3_model::config::RefreshAccountingConfig {
         interval: param(100 * CK),
         epoch_fs: 0,
+        temperature: None,
     });
     let mut s = Simulator::new(c.validate().unwrap());
     issue(&mut s, 899, "pc0", Command::RefreshAll { pc: 0 });

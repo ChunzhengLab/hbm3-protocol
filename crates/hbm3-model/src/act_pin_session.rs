@@ -143,10 +143,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE18\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE19\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE18\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE19\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -815,6 +815,17 @@ impl ActPinSession {
     pub fn drain_ca_reports(&mut self) -> Vec<crate::ca_parity::CaParityReport> {
         self.ca_recorded = 0;
         std::mem::take(&mut self.ca_reports)
+    }
+    /// External Table 44 band evidence for this channel's refresh obligation.
+    pub fn enqueue_refresh_band(
+        &mut self,
+        at: SimTime,
+        band: crate::thermal::RefreshBand,
+        source: &str,
+    ) -> Result<()> {
+        self.core.enqueue_refresh_band(at, band, source)?;
+        // The core's new work must be visible to next_completion at once.
+        self.register_wakes()
     }
     pub fn diagnostics(&self) -> &[crate::response::Diagnostic] {
         self.core.diagnostics()

@@ -136,8 +136,21 @@ pub struct RefreshConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshAccountingConfig {
+    /// The effective tREFI of a fixed-temperature profile, or the base
+    /// (TEMP 00, 1 x tREFI) interval when `temperature` is declared.
     pub interval: Parameter,
     pub epoch_fs: u64,
+    /// Table 44 refresh bands from explicit external evidence. Without it
+    /// the profile is fixed-temperature and band evidence is unsupported.
+    #[serde(default)]
+    pub temperature: Option<TemperatureRefresh>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemperatureRefresh {
+    /// The band in effect at the refresh epoch, with its evidence source.
+    pub initial: crate::thermal::RefreshBand,
+    pub evidence: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -752,6 +765,15 @@ impl Config {
                 .value
                 .checked_mul(9)
                 .ok_or("refresh deadline overflow")?;
+            if let Some(temperature) = &accounting.temperature
+                && (temperature.evidence.trim().is_empty()
+                    || !accounting.interval.value.is_multiple_of(4))
+            {
+                return Err(
+                    "temperature refresh bands need an evidence source and a base tREFI divisible by 4"
+                        .into(),
+                );
+            }
         }
         if self.features.iter().any(|f| f == "mrs") != self.mrs.is_some() {
             return Err("mrs feature requires explicit timing parameters".into());

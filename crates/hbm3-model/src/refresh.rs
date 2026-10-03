@@ -99,13 +99,23 @@ impl RefreshRounds {
     }
 }
 
-/// Fixed-temperature refresh accounting from an explicitly declared initialization epoch.
-/// Each bank receives one obligation per tREFI. REFab services every bank in its PC;
-/// REFpb services only its target, so partial rounds cannot erase another bank's debt.
+/// Refresh accounting from an explicitly declared initialization epoch.
+/// Each bank owes one refresh per effective tREFI. REFab services every bank in
+/// its PC; REFpb services only its target, so partial rounds cannot erase
+/// another bank's debt.
+///
+/// Debt is a phase: refreshes owed accumulate at `rate / interval` per fs
+/// (`interval` is the base 1x tREFI; `rate` the Table 44 multiplier) and stop
+/// in self refresh. Postponement (at most 8 owed beyond the serviced count)
+/// and the 9 x tREFI gap are measured in this phase; the dense limit uses
+/// the current effective tREFI in physical time. With a constant rate this is
+/// exactly the fixed-interval rule of section 6.3.2.5; across a band change
+/// it is a model policy (the standard gives no conversion), see SPEC.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Ledger {
     serviced: u64,
     last: u64,
+    last_phase: u128,
     recent: std::collections::VecDeque<u64>,
     service_dependency: Option<String>,
 }
@@ -113,9 +123,13 @@ struct Ledger {
 pub struct RefreshAccounting {
     paused: Option<u64>,
     pause_dependency: Option<String>,
-    epoch: u64,
     base_epoch: u64,
     interval: u64,
+    initial_rate: u64,
+    rate: u64,
+    /// Phase settled at `anchor`, in fs x multiplier (one refresh = interval).
+    anchor: u64,
+    phase: u128,
     banks: BTreeMap<BankKey, Ledger>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -165,10 +179,17 @@ impl AccountingViolation {
         }
     }
 }
+fn div_ceil_signed(n: i128, d: i128) -> i128 {
+    let q = n.div_euclid(d);
+    if n.rem_euclid(d) == 0 { q } else { q + 1 }
+}
 impl RefreshAccounting {
     pub fn new(epoch: u64, interval: u64, keys: Vec<BankKey>) -> Result<Self> {
-        if interval == 0 || keys.is_empty() {
-            return Err("refresh accounting requires interval and banks".into());
+        Self::new_with_rate(epoch, interval, 1, keys)
+    }
+    pub fn new_with_rate(epoch: u64, interval: u64, rate: u64, keys: Vec<BankKey>) -> Result<Self> {
+        if interval == 0 || keys.is_empty() || !matches!(rate, 1 | 2 | 4) {
+            return Err("refresh accounting requires interval, banks and a Table 44 rate".into());
         }
         let span = interval.checked_mul(9).ok_or("refresh interval overflow")?;
         epoch.checked_add(span).ok_or("refresh epoch overflow")?;
@@ -180,6 +201,7 @@ impl RefreshAccounting {
                     Ledger {
                         serviced: 0,
                         last: epoch,
+                        last_phase: 0,
                         recent: Default::default(),
                         service_dependency: None,
                     },
@@ -192,22 +214,82 @@ impl RefreshAccounting {
         Ok(Self {
             paused: None,
             pause_dependency: None,
-            epoch,
             base_epoch: epoch,
             interval,
+            initial_rate: rate,
+            rate,
+            anchor: epoch,
+            phase: 0,
             banks,
         })
     }
-    fn deadlines(&self, ledger: &Ledger) -> (u128, u128) {
-        let debt =
-            u128::from(self.epoch) + (u128::from(ledger.serviced) + 9) * u128::from(self.interval);
+    /// Phase at `at` (not before the last settlement).
+    fn phase_at(&self, at: u64) -> u128 {
+        if self.paused.is_some() || at <= self.anchor {
+            return self.phase;
+        }
+        self.phase + u128::from(at - self.anchor) * u128::from(self.rate)
+    }
+    /// The physical time at which the phase reaches `target` at the current
+    /// rate (may precede the anchor for a target already passed).
+    fn time_of_phase(&self, target: u128, round_up: bool) -> i128 {
+        let delta = target as i128 - self.phase as i128;
+        let rate = i128::from(self.rate);
+        let steps = if round_up {
+            div_ceil_signed(delta, rate)
+        } else {
+            delta.div_euclid(rate)
+        };
+        i128::from(self.anchor) + steps
+    }
+    /// The epoch that gives the phase at `at` at the current rate (reports).
+    fn equivalent_epoch(&self, at: u64) -> u64 {
+        let reference = self.paused.unwrap_or(at.max(self.anchor));
+        let epoch =
+            i128::from(reference) - (self.phase_at(reference) / u128::from(self.rate)) as i128;
+        u64::try_from(epoch.max(0)).unwrap_or(0)
+    }
+    /// The last service time on the same scale (shifted by self refresh).
+    fn equivalent_last(&self, ledger: &Ledger, at: u64) -> u64 {
+        let reference = self.paused.unwrap_or(at.max(self.anchor));
+        let phase = self.phase_at(reference);
+        let back = (phase - ledger.last_phase.min(phase)) / u128::from(self.rate);
+        u64::try_from((i128::from(reference) - back as i128).max(0)).unwrap_or(0)
+    }
+    /// Effective tREFI (Table 44) for reports and the dense limit.
+    fn effective_interval(&self) -> u64 {
+        self.interval / self.rate
+    }
+    fn deadlines(&self, ledger: &Ledger) -> (i128, i128) {
+        let interval = u128::from(self.interval);
+        let debt = self.time_of_phase((u128::from(ledger.serviced) + 9) * interval, true);
         // Gap may equal 9*tREFI. The first failing integer-fs instant is one fs later.
-        let gap = u128::from(ledger.last) + 9 * u128::from(self.interval) + 1;
+        let gap = self.time_of_phase(ledger.last_phase + 9 * interval, false) + 1;
         (debt, gap)
     }
-    fn bank_deadline(&self, ledger: &Ledger) -> u128 {
+    fn bank_deadline(&self, ledger: &Ledger) -> i128 {
         let (debt, gap) = self.deadlines(ledger);
         debt.min(gap)
+    }
+    fn violation(
+        &self,
+        kind: AccountingFailure,
+        bank: BankKey,
+        ledger: &Ledger,
+        at: u64,
+        earliest: Option<u64>,
+    ) -> AccountingViolation {
+        AccountingViolation {
+            kind,
+            bank: Some(bank),
+            at,
+            earliest,
+            epoch: self.equivalent_epoch(at),
+            interval: self.effective_interval(),
+            serviced: ledger.serviced,
+            last: Some(self.equivalent_last(ledger, at)),
+            recent: ledger.recent.iter().copied().collect(),
+        }
     }
     fn overdue(
         &self,
@@ -217,31 +299,22 @@ impl RefreshAccounting {
         service_at_boundary: bool,
     ) -> Vec<AccountingViolation> {
         let (debt, gap) = self.deadlines(ledger);
+        let at_i = i128::from(at);
         [
             (
                 AccountingFailure::EarlierDebt,
-                u128::from(at) > debt || (!service_at_boundary && u128::from(at) == debt),
+                at_i > debt || (!service_at_boundary && at_i == debt),
             ),
-            (AccountingFailure::GapOverdue, u128::from(at) >= gap),
+            (AccountingFailure::GapOverdue, at_i >= gap),
         ]
         .into_iter()
         .filter(|(_, expired)| *expired)
-        .map(|(kind, _)| AccountingViolation {
-            kind,
-            bank: Some(bank),
-            at,
-            earliest: None,
-            epoch: self.epoch,
-            interval: self.interval,
-            serviced: ledger.serviced,
-            last: Some(ledger.last),
-            recent: ledger.recent.iter().copied().collect(),
-        })
+        .map(|(kind, _)| self.violation(kind, bank, ledger, at, None))
         .collect()
     }
     pub fn assess_deadlines(&self, at: u64) -> Result<Vec<AccountingViolation>> {
         let at = self.paused.unwrap_or(at);
-        if at < self.epoch {
+        if at < self.base_epoch {
             return Err("refresh time before initialization epoch".into());
         }
         Ok(self
@@ -261,7 +334,7 @@ impl RefreshAccounting {
                 let failures = self.overdue(*bank, ledger, self.paused.unwrap_or(at), false);
                 RefreshObligation {
                     bank: *bank,
-                    epoch: self.epoch,
+                    epoch: self.equivalent_epoch(at),
                     serviced: ledger.serviced,
                     deadline: u64::try_from(self.bank_deadline(ledger))
                         .ok()
@@ -299,7 +372,7 @@ impl RefreshAccounting {
                 "refresh obligation overdue for {:?}; serviced={} elapsed_fs={}; JESD238B.01 6.3.2.5",
                 v.bank.unwrap(),
                 v.serviced,
-                v.at - v.epoch
+                v.at - v.epoch.min(v.at)
             ));
         }
         Ok(())
@@ -325,7 +398,7 @@ impl RefreshAccounting {
         at: u64,
         targets: &[BankKey],
     ) -> Result<(Self, Vec<AccountingViolation>)> {
-        if at < self.epoch || targets.is_empty() {
+        if at < self.base_epoch || targets.is_empty() {
             return Err("invalid refresh service epoch/targets".into());
         }
         if self.paused.is_some() {
@@ -336,17 +409,22 @@ impl RefreshAccounting {
                     bank: None,
                     at,
                     earliest: None,
-                    epoch: self.epoch,
-                    interval: self.interval,
+                    epoch: self.equivalent_epoch(at),
+                    interval: self.effective_interval(),
                     serviced: 0,
                     last: None,
                     recent: vec![],
                 }],
             ));
         }
+        if at < self.anchor {
+            return Err("refresh service precedes the last rate settlement".into());
+        }
         let mut unique = std::collections::BTreeSet::new();
         let mut staged = self.clone();
         let mut violations = vec![];
+        let phase = self.phase_at(at);
+        let rate = u128::from(self.rate);
         for key in targets {
             if !unique.insert(*key) {
                 return Err("duplicate refresh service target".into());
@@ -356,35 +434,36 @@ impl RefreshAccounting {
                 return Err("nonmonotonic refresh service".into());
             }
             violations.extend(self.overdue(*key, ledger, at, true));
-            let recent: std::collections::VecDeque<_> = ledger
+            // "Within tREFI" uses the current effective tREFI (Table 44).
+            // History is kept for the base window, the widest any band can
+            // reopen, so a later downgrade still sees earlier services.
+            let within = |t: u64| u128::from(at - t) * rate < u128::from(self.interval);
+            let kept: std::collections::VecDeque<_> = ledger
                 .recent
                 .iter()
                 .copied()
                 .filter(|t| at - *t < self.interval)
                 .collect();
+            let recent: Vec<_> = kept.iter().copied().filter(|t| within(*t)).collect();
             if recent.len() >= 9 {
-                violations.push(AccountingViolation {
-                    kind: AccountingFailure::DenseRate,
-                    bank: Some(*key),
+                let earliest = recent[0]
+                    .checked_add(self.interval.div_ceil(self.rate))
+                    .ok_or("refresh rate time overflow")?;
+                violations.push(self.violation(
+                    AccountingFailure::DenseRate,
+                    *key,
+                    ledger,
                     at,
-                    earliest: Some(
-                        recent[0]
-                            .checked_add(self.interval)
-                            .ok_or("refresh rate time overflow")?,
-                    ),
-                    epoch: self.epoch,
-                    interval: self.interval,
-                    serviced: ledger.serviced,
-                    last: Some(ledger.last),
-                    recent: ledger.recent.iter().copied().collect(),
-                });
+                    Some(earliest),
+                ));
             }
-            ledger.recent = recent;
+            ledger.recent = kept;
             ledger.serviced = ledger
                 .serviced
                 .checked_add(1)
                 .ok_or("refresh count overflow")?;
             ledger.last = at;
+            ledger.last_phase = phase;
             ledger.recent.push_back(at);
         }
         if violations.is_empty() {
@@ -396,9 +475,10 @@ impl RefreshAccounting {
     /// Model bookkeeping while test mode gives no array-retention guarantee.
     /// Freeze existing obligations without granting refresh service or clearing failures.
     pub(crate) fn freeze_for_ecc_test(&mut self, at: u64) -> Result<()> {
-        if self.paused.is_some() || at < self.epoch {
+        if self.paused.is_some() || at < self.base_epoch {
             return Err("invalid ECC test retention frontier".into());
         }
+        self.settle(at)?;
         self.paused = Some(at);
         Ok(())
     }
@@ -444,25 +524,39 @@ impl RefreshAccounting {
         }
         self.resume(at.0)
     }
+    /// Advance the settled phase to `at` at the current rate.
+    fn settle(&mut self, at: u64) -> Result<()> {
+        if self.paused.is_none() {
+            if at < self.anchor {
+                return Err("refresh phase settlement backwards".into());
+            }
+            self.phase = self.phase_at(at);
+            self.anchor = at;
+        }
+        Ok(())
+    }
     pub fn pause(&mut self, at: u64) -> Result<()> {
         if self.paused.is_some() {
             return Err("already in self refresh".into());
         }
         self.check(at)?;
+        self.settle(at)?;
         self.paused = Some(at);
         Ok(())
     }
     pub fn resume(&mut self, at: u64) -> Result<()> {
         let start = self.paused.ok_or("not in self refresh")?;
-        let elapsed = at.checked_sub(start).ok_or("self refresh time backwards")?;
+        if at < start {
+            return Err("self refresh time backwards".into());
+        }
         let mut next = self.clone();
-        next.epoch = next.epoch.checked_add(elapsed).ok_or("epoch overflow")?;
+        next.paused = None;
+        next.pause_dependency = None;
+        // The phase stayed frozen; owed refreshes resume from the exit.
+        next.anchor = at;
         for ledger in next.banks.values_mut() {
-            ledger.last = ledger
-                .last
-                .checked_add(elapsed)
-                .ok_or("refresh last time overflow")?;
-            // Rate limits use physical service timestamps, not paused debt time.
+            // Rate limits use physical service timestamps, not paused debt
+            // time; keep the base window (see prepare_service).
             while ledger
                 .recent
                 .front()
@@ -471,18 +565,34 @@ impl RefreshAccounting {
                 ledger.recent.pop_front();
             }
         }
-        next.paused = None;
-        next.pause_dependency = None;
         *self = next;
         Ok(())
+    }
+    /// A Table 44 band change at `at`: the phase owed so far is kept (integer
+    /// debt and fraction); only its future growth changes. Self refresh keeps
+    /// the phase frozen and the new rate applies from the exit.
+    pub fn set_rate(&mut self, at: u64, rate: u64) -> Result<()> {
+        if !matches!(rate, 1 | 2 | 4) {
+            return Err("refresh rate must be a Table 44 multiplier".into());
+        }
+        if at < self.base_epoch {
+            return Err("refresh rate change before initialization epoch".into());
+        }
+        self.settle(at)?;
+        self.rate = rate;
+        Ok(())
+    }
+    pub fn rate(&self) -> u64 {
+        self.rate
     }
     pub fn postponed(&self, key: BankKey, at: u64) -> Result<u64> {
         let at = self.paused.unwrap_or(at);
         let l = self.banks.get(&key).ok_or("unknown refresh bank")?;
-        let elapsed = at
-            .checked_sub(self.epoch)
-            .ok_or("time before refresh epoch")?;
-        Ok((elapsed / self.interval).saturating_sub(l.serviced))
+        if at < self.base_epoch {
+            return Err("time before refresh epoch".into());
+        }
+        let owed = self.phase_at(at) / u128::from(self.interval);
+        Ok(u64::try_from(owed).unwrap_or(u64::MAX).saturating_sub(l.serviced))
     }
 }
 
@@ -494,37 +604,59 @@ impl RefreshAccounting {
     /// The native arithmetic is a projection of committed facts, never an
     /// independent supply/notification ledger. Rebuild also repairs any lost
     /// consumer cache update and keeps referenced facts authoritative.
-    pub(crate) fn rebuilt(&self, facts: &crate::contracts::Ledger, at: u64) -> Result<Self> {
+    /// `rates` are the committed band changes (time, multiplier).
+    pub(crate) fn rebuilt(
+        &self,
+        facts: &crate::contracts::Ledger,
+        at: u64,
+        rates: &[(u64, u64)],
+    ) -> Result<Self> {
         use crate::contracts::{BackgroundKind, Status};
-        let mut next = Self::new(
+        let mut next = Self::new_with_rate(
             self.base_epoch,
             self.interval,
+            self.initial_rate,
             self.banks.keys().copied().collect(),
         )?;
-        let mut events = vec![];
+        // Same-time order: settle the old rate segment and apply the new
+        // band, then resume, service and pause (SPEC section 6).
+        enum Action<'a> {
+            Rate(u64),
+            Resume,
+            Service(&'a crate::contracts::BackgroundFact),
+            Pause(&'a crate::contracts::BackgroundFact),
+        }
+        let mut events: Vec<(u64, u8, String, Action)> = vec![];
+        for &(time, rate) in rates
+            .iter()
+            .filter(|(t, _)| *t >= self.base_epoch && *t <= at)
+        {
+            events.push((time, 0, String::new(), Action::Rate(rate)));
+        }
         for fact in facts
             .background_facts()
             .filter(|f| f.started.0 >= self.base_epoch && f.started.0 <= at)
         {
             if !fact.refresh_targets.is_empty() {
-                events.push((fact.started.0, 1u8, fact));
+                events.push((fact.started.0, 2, fact.operation.clone(), Action::Service(fact)));
             }
             if fact.suspends_external_refresh {
-                events.push((fact.started.0, 2u8, fact));
+                events.push((fact.started.0, 3, fact.operation.clone(), Action::Pause(fact)));
                 let end = match fact.status {
                     Status::Cancelled { at, .. } => Some(at),
                     _ => fact.until,
                 };
                 if let Some(end) = end.filter(|end| end.0 <= at) {
-                    events.push((end.0, 0u8, fact));
+                    events.push((end.0, 1, fact.operation.clone(), Action::Resume));
                 }
             }
         }
-        events.sort_by(|a, b| (a.0, a.1, &a.2.operation).cmp(&(b.0, b.1, &b.2.operation)));
-        for (time, action, fact) in events {
+        events.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+        for (time, _, _, action) in events {
             match action {
-                0 => next.resume(time)?,
-                1 => {
+                Action::Rate(rate) => next.set_rate(time, rate)?,
+                Action::Resume => next.resume(time)?,
+                Action::Service(fact) => {
                     next.service(time, &fact.refresh_targets)?;
                     for bank in &fact.refresh_targets {
                         next.banks
@@ -533,7 +665,7 @@ impl RefreshAccounting {
                             .service_dependency = Some(fact.operation.clone());
                     }
                 }
-                _ => {
+                Action::Pause(fact) => {
                     if fact.kind == BackgroundKind::EccEngineTest {
                         next.freeze_for_ecc_test(time)?;
                     } else {

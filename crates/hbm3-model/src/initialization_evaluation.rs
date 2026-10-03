@@ -145,8 +145,26 @@ impl Simulator {
                 | InitAction::StartClock
                 | InitAction::ExitPowerDown { .. }
                 | InitAction::Complete
-        ) && let Some(pending) = &self.lane_repair.pending
-            && SimTime(at) < pending.until
+        ) && let Some((until, origin, what)) = self
+            .lane_repair
+            .pending
+            .as_ref()
+            .map(|p| (p.until, p.origin.clone(), format!("{:?} lane repair", p.kind)))
+            .into_iter()
+            .chain(
+                self.row_repair
+                    .pending
+                    .as_ref()
+                    .map(|p| (p.until, p.origin.clone(), format!("{:?} row repair", p.kind))),
+            )
+            .chain(match &self.row_repair.self_repair.run {
+                crate::row_repair::SelfRepairRun::Running { until, origin, .. } => {
+                    Some((*until, origin.clone(), "self repair".to_string()))
+                }
+                _ => None,
+            })
+            .filter(|(until, ..)| SimTime(at) < *until)
+            .max_by_key(|(until, ..)| *until)
         {
             decision.blockers.push(Blocker {
                 facts: vec![],
@@ -157,13 +175,47 @@ impl Simulator {
                     "JESD238B.01 section 4.4; Figure 6; Table 134 notes 17/18",
                 ),
                 at: SimTime(at),
-                conditional_earliest_start: Some(pending.until),
-                evidence: Evidence::References(vec![Cause::Fact(pending.origin.clone())]),
+                conditional_earliest_start: Some(until),
+                evidence: Evidence::References(vec![Cause::Fact(origin)]),
                 detail: format!(
-                    "{:?} lane repair completes at {} fs; initialization may not continue before it",
-                    pending.kind, pending.until.0
+                    "{what} completes at {} fs; initialization may not continue before it",
+                    until.0
                 ),
             });
+        }
+        // A chip reset while fuses are blown (tHREP, self repair) leaves the
+        // outcome unknown (Table 134 note 10, section 6.12).
+        if matches!(action, InitAction::FunctionalReset { .. })
+            && (self.row_repair.hard_in_progress(SimTime(at)).is_some()
+                || self.row_repair.self_repair_running(SimTime(at)).is_some())
+        {
+            missing(
+                &mut decision,
+                S::Unsupported,
+                "chip reset during hard or self repair",
+                "JESD238B.01 sections 6.12/13.5.6; Table 134 note 10",
+                "a chip reset before the repair completes leaves the fuse outcome unknown; not modeled",
+                self.lifecycle.configuration_origin(),
+            );
+        }
+        // From the repair's protocol time on; an earlier completion that is
+        // only confirmed later is not barred.
+        if matches!(action, InitAction::Complete)
+            && self
+                .row_repair
+                .reset_required
+                .iter()
+                .chain(self.device_repair_lock.iter())
+                .any(|lock| at >= lock.at.0)
+        {
+            missing(
+                &mut decision,
+                S::NeedsAction,
+                "chip reset after hard or self repair",
+                "JESD238B.01 Table 133 note 4",
+                "a hard or self repair requires RESET_n LOW before normal operation",
+                self.lifecycle.configuration_origin(),
+            );
         }
         if matches!(action, InitAction::Complete) && self.lane_repair.reset_required {
             missing(

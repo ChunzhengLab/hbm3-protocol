@@ -48,6 +48,27 @@ pub struct Beat {
 pub struct SparseMemory {
     bursts: BTreeMap<BurstAddress, [StoredBeat; 8]>,
     default_evidence: Option<DataEvidence>,
+    /// Row groups whose content a row repair left without evidence; later
+    /// in time wins. A whole-memory invalidation clears them.
+    #[serde(default)]
+    row_unknown: Vec<(RowMask, DataEvidence)>,
+}
+/// Rows of one bank whose non-ignored bits equal `row` (PPR_RA, Table 120).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RowMask {
+    pub pc: u8,
+    pub sid: u8,
+    pub bank: u8,
+    pub row: u32,
+    pub ignored: u16,
+}
+impl RowMask {
+    fn contains(&self, a: &BurstAddress) -> bool {
+        a.pc == self.pc
+            && a.sid == self.sid
+            && a.bank == self.bank
+            && (a.row ^ self.row) & !u32::from(self.ignored) == 0
+    }
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredBeat {
@@ -102,12 +123,29 @@ impl SparseMemory {
             self.bursts
                 .get(&addr)
                 .map(|burst| burst[i].evidence.clone())
-                .unwrap_or_else(|| {
-                    self.default_evidence
-                        .clone()
-                        .unwrap_or_else(DataEvidence::uninitialized)
-                })
+                .unwrap_or_else(|| self.fallback(&addr))
         })
+    }
+    fn fallback(&self, addr: &BurstAddress) -> DataEvidence {
+        self.row_unknown
+            .iter()
+            .rev()
+            .find(|(mask, _)| mask.contains(addr))
+            .map(|(_, e)| e.clone())
+            .or_else(|| self.default_evidence.clone())
+            .unwrap_or_else(DataEvidence::uninitialized)
+    }
+    /// A row repair (section 13.5.5) leaves these rows' content unknown.
+    pub(crate) fn invalidate_rows(
+        &mut self,
+        mask: RowMask,
+        instruction: &str,
+        operation: &str,
+        at: crate::types::SimTime,
+    ) {
+        self.bursts.retain(|a, _| !mask.contains(a));
+        self.row_unknown
+            .push((mask, DataEvidence::ieee1500(instruction, operation, at)));
     }
     /// A full logical beat overwrite is the data recovery boundary. It replaces
     /// prior causes only for this beat; it cannot repair protocol ledger facts.
@@ -140,13 +178,11 @@ impl SparseMemory {
         if unknown_mask != !beat.known_mask {
             return Err("data evidence does not cover exactly the unknown value bits".into());
         }
-        let default_evidence = &self.default_evidence;
+        let fallback = self.fallback(&addr);
         self.bursts.entry(addr).or_insert_with(|| {
             std::array::from_fn(|_| StoredBeat {
                 beat: Beat::default(),
-                evidence: default_evidence
-                    .clone()
-                    .unwrap_or_else(DataEvidence::uninitialized),
+                evidence: fallback.clone(),
             })
         })[index as usize] = StoredBeat {
             beat: Beat {
@@ -174,10 +210,12 @@ impl SparseMemory {
         at: crate::types::SimTime,
     ) {
         self.bursts.clear();
+        self.row_unknown.clear();
         self.default_evidence = Some(DataEvidence::ieee1500(instruction, operation, at));
     }
     pub(crate) fn invalidate_for_ecc_test(&mut self, operation: &str, at: crate::types::SimTime) {
         self.bursts.clear();
+        self.row_unknown.clear();
         self.default_evidence = Some(DataEvidence {
             unknown: vec![crate::data_trust::UnknownBits {
                 mask: u32::MAX,
@@ -191,6 +229,7 @@ impl SparseMemory {
     }
     pub(crate) fn invalidate_for_mbist(&mut self, operation: &str, at: crate::types::SimTime) {
         self.bursts.clear();
+        self.row_unknown.clear();
         self.default_evidence = Some(DataEvidence::mbist(operation, at));
     }
 }

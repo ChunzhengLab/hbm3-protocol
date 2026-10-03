@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod memory;
 pub mod pins;
 pub mod lane_repair;
+pub mod row_repair;
 pub mod refresh;
 pub mod thermal;
 pub mod registers;

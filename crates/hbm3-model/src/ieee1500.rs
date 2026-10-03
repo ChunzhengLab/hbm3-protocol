@@ -97,6 +97,14 @@ pub enum Instruction {
     /// 12h/13h (section 13.5.15): one channel only, no 1Fh form.
     SoftLaneRepair { channel_select: u8 },
     HardLaneRepair { channel_select: u8 },
+    /// 07h/08h/19h (Table 108): one channel only.
+    SoftRepair { channel_select: u8 },
+    HardRepair { channel_select: u8 },
+    HsRepCap { channel_select: u8 },
+    /// 1Ah/1Bh: WIR[12:8] = 1Ch/1Dh selects a vendor-defined group of 8
+    /// channels (Table 108 notes 4/5), resolved into `channels` at decode.
+    SelfRep { channel_select: u8, channels: u16 },
+    SelfRepResults { channel_select: u8, channels: u16 },
 }
 impl Instruction {
     /// Table 108 / section 13.2.3: global instructions (WIR[12:8] = Xh) act on
@@ -113,8 +121,12 @@ impl Instruction {
             | Instruction::EcsErrorLog { channel_select }
             | Instruction::ModeRegisterDumpSet { channel_select }
             | Instruction::SoftLaneRepair { channel_select }
-            | Instruction::HardLaneRepair { channel_select } => {
-                Self::names(channel_select, channel)
+            | Instruction::HardLaneRepair { channel_select }
+            | Instruction::SoftRepair { channel_select }
+            | Instruction::HardRepair { channel_select }
+            | Instruction::HsRepCap { channel_select } => Self::names(channel_select, channel),
+            Instruction::SelfRep { channels, .. } | Instruction::SelfRepResults { channels, .. } => {
+                channels & (1 << channel) != 0
             }
         }
     }
@@ -157,6 +169,14 @@ pub struct DestructiveAccess {
     pub at: SimTime,
     pub instruction: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RowRepairViews {
+    pub hs_cap: Vec<Logic>,
+    pub progress: [Logic; 2],
+    pub results: Vec<Logic>,
+    /// Channel masks of 1Ch and 1Dh; None when self repair is not declared.
+    pub groups: Option<(u16, u16)>,
+}
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelIdOutput {
     /// DWORD bidirectional outputs; RDQS/DERR remain in default mode.
@@ -191,6 +211,19 @@ pub struct PortState {
     lane_shadow: Option<Vec<Logic>>,
     #[serde(default)]
     lane_shift: Vec<Logic>,
+    /// Row repair views set by the core before each event (None when row
+    /// repair is not configured): HS_REP_CAP (Table 130), SR_PROGRESS and
+    /// SELF_REP_RESULTS (Tables 131/132), and the 1Ch/1Dh channel groups.
+    #[serde(default)]
+    row_views: Option<RowRepairViews>,
+    #[serde(default)]
+    row_shift: Vec<Logic>,
+    #[serde(default)]
+    hs_cap_shift: Vec<Logic>,
+    #[serde(default)]
+    self_shift: Vec<Logic>,
+    #[serde(default)]
+    results_shift: Vec<Logic>,
     ecs_log_shift: Vec<Logic>,
     temperature_shift: u64,
     temperature_known: u64,
@@ -229,6 +262,11 @@ impl Default for PortState {
             mode_register_shift: vec![Logic::X; 128],
             lane_shadow: None,
             lane_shift: vec![Logic::X; 40],
+            row_views: None,
+            row_shift: vec![Logic::X; 26],
+            hs_cap_shift: vec![Logic::X; 256],
+            self_shift: vec![Logic::X; 9],
+            results_shift: vec![Logic::X; 8],
             ecs_log_shift: vec![Logic::X; 216],
             temperature_shift: 0,
             temperature_known: 0,
@@ -281,6 +319,15 @@ impl PortState {
                 self.lane_shift.first().copied().unwrap_or(Logic::X)
             }
             Instruction::EcsErrorLog { .. } => self.ecs_log_shift[0],
+            // Write-only WDRs shift out their content (section 13.3.2).
+            Instruction::SoftRepair { .. } | Instruction::HardRepair { .. } => {
+                self.row_shift.first().copied().unwrap_or(Logic::X)
+            }
+            Instruction::HsRepCap { .. } => self.hs_cap_shift.first().copied().unwrap_or(Logic::X),
+            Instruction::SelfRep { .. } => self.self_shift.first().copied().unwrap_or(Logic::X),
+            Instruction::SelfRepResults { .. } => {
+                self.results_shift.first().copied().unwrap_or(Logic::X)
+            }
             Instruction::Temperature => {
                 if self.temperature_known & 1 == 0 {
                     Logic::X
@@ -334,6 +381,15 @@ impl PortState {
     pub(crate) fn shifted_lanes(&self) -> &[Logic] {
         &self.lane_shift
     }
+    pub(crate) fn set_row_views(&mut self, views: RowRepairViews) {
+        self.row_views = Some(views);
+    }
+    pub(crate) fn shifted_rows(&self) -> &[Logic] {
+        &self.row_shift
+    }
+    pub(crate) fn shifted_self_repair(&self) -> &[Logic] {
+        &self.self_shift
+    }
     pub(crate) fn set_ecs_log(&mut self, bits: Vec<Logic>) {
         self.ecs_log = Some(bits);
     }
@@ -361,6 +417,9 @@ impl PortState {
         let identity = self.device_identity.clone();
         let required = self.reset_required.clone();
         let channel = self.channel;
+        // Section 13.3.4: WRST_n leaves the SOFT_REPAIR/HARD_REPAIR register
+        // content unchanged.
+        let row_shift = self.row_shift.clone();
         let mbist = if self.mbist == MbistState::VendorSpecific {
             MbistState::Terminated { at }
         } else {
@@ -377,6 +436,7 @@ impl PortState {
         self.supported_sids = supported_sids;
         self.device_identity = identity;
         self.channel = channel;
+        self.row_shift = row_shift;
     }
     pub(crate) fn functional_reset(&mut self, at: SimTime) {
         self.wrapper_reset(at);
@@ -568,6 +628,89 @@ impl PortState {
                                 });
                             }
                         }
+                        Instruction::SoftRepair { channel_select }
+                        | Instruction::HardRepair { channel_select }
+                            if chosen(channel_select) =>
+                        {
+                            // CaptureWR has no effect (sections 13.5.5/6).
+                            if shift {
+                                if next.row_shift.len() != 26 {
+                                    next.row_shift = vec![Logic::X; 26];
+                                }
+                                next.serial_out = next.row_shift.remove(0);
+                                next.row_shift.push(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
+                        Instruction::HsRepCap { channel_select } if chosen(channel_select) => {
+                            if capture {
+                                next.hs_cap_shift = next
+                                    .row_views
+                                    .as_ref()
+                                    .map(|v| v.hs_cap.clone())
+                                    .ok_or_else(|| {
+                                        PortViolation::unsupported(
+                                            "row repair configuration",
+                                            "JESD238B.01 section 13.5.20",
+                                            "HS_REP_CAP requires declared row repair support",
+                                        )
+                                    })?;
+                            } else if shift {
+                                if next.hs_cap_shift.len() != 256 {
+                                    next.hs_cap_shift = vec![Logic::X; 256];
+                                }
+                                next.serial_out = next.hs_cap_shift.remove(0);
+                                next.hs_cap_shift.push(Logic::X); // Read-only (§13.3.1).
+                            }
+                        }
+                        Instruction::SelfRep { .. } if next.instruction.selects(own) => {
+                            if next.self_shift.len() != 9 {
+                                next.self_shift = vec![Logic::X; 9];
+                            }
+                            if capture {
+                                // Only SR_PROGRESS is captured (section 13.5.21).
+                                let progress = next.row_views.as_ref().map(|v| v.progress).ok_or_else(|| {
+                                    PortViolation::unsupported(
+                                        "row repair configuration",
+                                        "JESD238B.01 section 13.5.21",
+                                        "SELF_REP requires declared self repair support",
+                                    )
+                                })?;
+                                next.self_shift[0] = progress[0];
+                                next.self_shift[1] = progress[1];
+                            } else if shift {
+                                next.serial_out = next.self_shift.remove(0);
+                                next.self_shift.push(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
+                            }
+                        }
+                        Instruction::SelfRepResults { .. } if next.instruction.selects(own) => {
+                            if capture {
+                                next.results_shift = next
+                                    .row_views
+                                    .as_ref()
+                                    .map(|v| v.results.clone())
+                                    .ok_or_else(|| {
+                                        PortViolation::unsupported(
+                                            "row repair configuration",
+                                            "JESD238B.01 section 13.5.21",
+                                            "SELF_REP_RESULTS requires declared self repair support",
+                                        )
+                                    })?;
+                            } else if shift {
+                                if next.results_shift.len() != 8 {
+                                    next.results_shift = vec![Logic::X; 8];
+                                }
+                                next.serial_out = next.results_shift.remove(0);
+                                next.results_shift.push(Logic::X); // Read-only (§13.3.1).
+                            }
+                        }
                         Instruction::EcsErrorLog { channel_select } if chosen(channel_select) => {
                             if capture {
                                 next.ecs_log_shift = next.ecs_log.clone().ok_or_else(|| {
@@ -662,7 +805,10 @@ impl PortState {
                     }
                     let opcode = next.wir_value as u8;
                     let channel = (next.wir_value >> 8) as u8;
-                    if matches!(opcode, 6 | 0x0b | 0x0e | 0x10 | 0x12 | 0x13 | 0x15 | 0x18)
+                    if matches!(
+                        opcode,
+                        6 | 7 | 8 | 0x0b | 0x0e | 0x10 | 0x12 | 0x13 | 0x15 | 0x18 | 0x19 | 0x1a | 0x1b
+                    )
                         && next.wir_known_mask & 0x1f00 != 0x1f00
                     {
                         return Err(PortViolation::unknown(
@@ -781,6 +927,63 @@ impl PortState {
                                 "lane repair selects one channel (00h-0Fh); 1Fh is reserved; Table 108",
                             ));
                         }
+                        7 | 8 | 0x19 if channel <= 0x0f => {
+                            if chosen(channel) && next.row_views.is_none() {
+                                return Err(PortViolation::unsupported(
+                                    "row repair configuration",
+                                    "JESD238B.01 sections 13.5.5/13.5.6/13.5.20; Table 134",
+                                    "row repair requires declared tSREP/tHREP",
+                                ));
+                            }
+                            match opcode {
+                                7 => Instruction::SoftRepair {
+                                    channel_select: channel,
+                                },
+                                8 => Instruction::HardRepair {
+                                    channel_select: channel,
+                                },
+                                _ => Instruction::HsRepCap {
+                                    channel_select: channel,
+                                },
+                            }
+                        }
+                        7 | 8 | 0x19 => {
+                            return Err(PortViolation::needs(
+                                "row repair channel selection",
+                                "JESD238B.01 Table 108",
+                                "SOFT_REPAIR/HARD_REPAIR/HS_REP_CAP select one channel (00h-0Fh); Table 108",
+                            ));
+                        }
+                        0x1a | 0x1b if matches!(channel, 0x1c | 0x1d) => {
+                            // The groups are vendor specific: without them no
+                            // wrapper can tell whether it is selected.
+                            let Some((c, d)) = next.row_views.as_ref().and_then(|v| v.groups) else {
+                                return Err(PortViolation::unsupported(
+                                    "self repair channel groups",
+                                    "JESD238B.01 Table 108 notes 4/5; section 6.12",
+                                    "SELF_REP/SELF_REP_RESULTS need the declared 1Ch/1Dh channel groups",
+                                ));
+                            };
+                            let channels = if channel == 0x1c { c } else { d };
+                            if opcode == 0x1a {
+                                Instruction::SelfRep {
+                                    channel_select: channel,
+                                    channels,
+                                }
+                            } else {
+                                Instruction::SelfRepResults {
+                                    channel_select: channel,
+                                    channels,
+                                }
+                            }
+                        }
+                        0x1a | 0x1b => {
+                            return Err(PortViolation::needs(
+                                "self repair channel selection",
+                                "JESD238B.01 Table 108 notes 4/5",
+                                "SELF_REP/SELF_REP_RESULTS select 1Ch or 1Dh; Table 108",
+                            ));
+                        }
                         // Table 108 note 1: unsupported standard encodings
                         // select BYPASS. Vendor-defined codes remain unknown.
                         3 | 4 | 0x0c | 0x1c..=0x3f => Instruction::Bypass,
@@ -812,6 +1015,8 @@ impl PortState {
                         Instruction::Mbist { .. } => Some("MBIST"),
                         Instruction::ChannelId { .. } => Some("CHANNEL_ID"),
                         Instruction::HardLaneRepair { .. } => Some("HARD_LANE_REPAIR"),
+                        Instruction::HardRepair { .. } => Some("HARD_REPAIR"),
+                        Instruction::SelfRep { .. } => Some("SELF_REP"),
                         _ => None,
                     };
                     if let Some(name) = destructive_name

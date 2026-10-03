@@ -587,6 +587,79 @@ impl DeviceState {
 
     /// Table 133 note 4: while a hard lane repair runs or awaits its chip
     /// reset, no channel may be in normal operation.
+    /// Table 133 note 4: the earliest hard or self repair restriction of any
+    /// channel; it bars normal operation on every channel (read from the
+    /// pre-step state).
+    pub(crate) fn repair_lock(cores: &Cores) -> Option<crate::ieee1500::DestructiveAccess> {
+        cores
+            .values()
+            .filter_map(|s| s.row_repair().reset_required.clone())
+            .min_by_key(|l| l.at)
+    }
+    /// Device-wide row repair restrictions, judged by protocol time after
+    /// each committed step (a pin session's core trails the container by
+    /// its input hold, and holds may differ per channel): note 4 against
+    /// normal operation another channel accepted at or after a repair's
+    /// start, every channel idle while HARD_REPAIR is loaded (section
+    /// 13.5.6), the selected group idle under SELF_REP and never both groups
+    /// running (section 6.12).
+    pub(crate) fn row_repair_conflict(cores: &Cores) -> Result<Option<(u8, String)>> {
+        use crate::ieee1500::Instruction;
+        for (&c, s) in cores {
+            let Some(lock) = s.row_repair().reset_required.as_ref() else {
+                continue;
+            };
+            if let Some((&o, _)) = cores
+                .iter()
+                .find(|(o, t)| **o != c && t.last_mission_at().is_some_and(|m| m >= lock.at))
+            {
+                return Ok(Some((
+                    c,
+                    format!("hard or self repair on channel {c} started at {} fs while channel {o} operated normally at or after it; JESD238B.01 Table 133 note 4", lock.at.0),
+                )));
+            }
+        }
+        for (&c, s) in cores {
+            let (group, rule) = match s.test_port().instruction {
+                Instruction::HardRepair { .. } => (0xffff, "HARD_REPAIR requires all channels idle; JESD238B.01 section 13.5.6"),
+                Instruction::SelfRep { channels, .. } if s.test_port().selected() => {
+                    (channels, "SELF_REP requires its 8 channels idle; JESD238B.01 section 6.12")
+                }
+                _ => continue,
+            };
+            let Some(loaded) = s.row_repair().loaded_at else {
+                continue;
+            };
+            for (&o, t) in cores {
+                if group & (1 << o) != 0
+                    && let Some(bank) = t.busy_since(loaded.0)?
+                {
+                    return Ok(Some((c, format!("{rule}; channel {o} {bank:?} is not idle"))));
+                }
+            }
+        }
+        let at = cores
+            .values()
+            .map(|s| SimTime(s.frontier()))
+            .max()
+            .unwrap_or(SimTime(0));
+        let running: std::collections::BTreeSet<u8> = cores
+            .values()
+            .filter(|s| s.row_repair().self_repair_running(at).is_some())
+            .filter_map(|s| match s.test_port().instruction {
+                Instruction::SelfRep { channel_select, .. } => Some(channel_select),
+                _ => None,
+            })
+            .collect();
+        if running.len() > 1 {
+            let c = *cores.keys().next().unwrap_or(&0);
+            return Ok(Some((
+                c,
+                "self repair on both channel groups in parallel is not supported; JESD238B.01 section 6.12".into(),
+            )));
+        }
+        Ok(None)
+    }
     pub(crate) fn hard_repair_conflict(cores: &Cores) -> Option<(u8, String)> {
         let repairing = cores.iter().find(|(_, s)| {
             let lanes = s.lane_repair();
@@ -799,6 +872,9 @@ impl Stack {
                 let mut lanes = old.lane_repair().clone();
                 lanes.settle(SimTime(at));
                 sim.restore_hard_lanes(lanes.hard);
+                let mut rows = old.row_repair().clone();
+                rows.settle(SimTime(at));
+                sim.restore_hard_rows(&rows);
             }
             channels.insert(channel, sim);
         }
@@ -812,6 +888,10 @@ impl Stack {
     fn step(&mut self, at: u64) -> Result<()> {
         let backup = self.clone();
         self.device.begin_step();
+        let lock = DeviceState::repair_lock(&self.cores());
+        for sim in self.channels.values_mut() {
+            sim.set_device_repair_lock(lock.clone());
+        }
         let batch = self.pending.remove(&at);
         let broadcast = batch.as_ref().is_some_and(|b| !b.stack.is_empty());
         let levels = DeviceState::level_snapshot(&self.cores());
@@ -825,15 +905,25 @@ impl Stack {
                         // Section 13.5.15: tHLREP lets the device store the
                         // vector permanently; power removed earlier leaves
                         // the fuses unknown, which is not modeled.
-                        if let Some((channel, until)) = self.channels.iter().find_map(|(c, s)| {
-                            s.lane_repair()
-                                .hard_in_progress(SimTime(at))
-                                .map(|p| (*c, p.until))
-                        }) {
+                        if let Some((channel, until, what, source)) =
+                            self.channels.iter().find_map(|(c, s)| {
+                                s.lane_repair()
+                                    .hard_in_progress(SimTime(at))
+                                    .map(|p| (p.until, "hard lane repair", "section 13.5.15, Table 134 note 18"))
+                                    .or(s.row_repair().hard_in_progress(SimTime(at)).map(|p| {
+                                        (p.until, "hard repair", "section 13.5.6, Table 134 note 10")
+                                    }))
+                                    .or(s
+                                        .row_repair()
+                                        .self_repair_running(SimTime(at))
+                                        .map(|u| (u, "self repair", "section 6.12, Table 67")))
+                                    .map(|(until, what, source)| (*c, until, what, source))
+                            })
+                        {
                             failures.push((
                                 channel,
                                 format!(
-                                    "power removed at {at} fs before the hard lane repair store completes at {} fs leaves the fuses unknown; unsupported (JESD238B.01 section 13.5.15, Table 134 note 18)",
+                                    "power removed at {at} fs before the {what} completes at {} fs leaves the fuses unknown; unsupported (JESD238B.01 {source})",
                                     until.0
                                 ),
                                 None,
@@ -974,6 +1064,19 @@ impl Stack {
             failures.push((channel, error, None));
             withdraw = true;
         }
+        // A failed check cannot certify the step either: withdraw it.
+        match DeviceState::row_repair_conflict(&self.cores()) {
+            Ok(None) => {}
+            Ok(Some((channel, error))) => {
+                failures.push((channel, error, None));
+                withdraw = true;
+            }
+            Err(error) => {
+                let channel = self.channels.keys().next().copied().unwrap_or(0);
+                failures.push((channel, error, None));
+                withdraw = true;
+            }
+        }
         if !failures.is_empty() {
             let mut attempt = vec![];
             if withdraw {
@@ -1056,10 +1159,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-08\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-09\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-08\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-09\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

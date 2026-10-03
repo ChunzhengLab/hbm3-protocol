@@ -301,6 +301,10 @@ impl PinStack {
                 }
             }
         }
+        let lock = DeviceState::repair_lock(&self.cores());
+        for session in self.channels.values_mut() {
+            session.set_device_repair_lock(lock.clone());
+        }
         let mut failures = vec![];
         for (&channel, session) in &mut self.channels {
             // The reported band is evidence for every channel (6.6.1).
@@ -330,6 +334,19 @@ impl PinStack {
         if let Some((channel, error)) = DeviceState::hard_repair_conflict(&self.cores()) {
             failures.push((channel, error, None));
             withdraw = true;
+        }
+        // A failed check cannot certify the step either: withdraw it.
+        match DeviceState::row_repair_conflict(&self.cores()) {
+            Ok(None) => {}
+            Ok(Some((channel, error))) => {
+                failures.push((channel, error, None));
+                withdraw = true;
+            }
+            Err(error) => {
+                let channel = self.channels.keys().next().copied().unwrap_or(0);
+                failures.push((channel, error, None));
+                withdraw = true;
+            }
         }
         if !failures.is_empty() {
             let mut attempt = vec![];
@@ -396,10 +413,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-06\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-07\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-06\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-07\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

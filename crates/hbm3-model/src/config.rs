@@ -272,6 +272,41 @@ pub struct LaneRepairConfig {
     pub soft_delay: Parameter,
     pub hard_delay: Parameter,
 }
+/// Memory array repair (sections 13.5.5/13.5.6/6.12). Resource counts,
+/// timings and self repair channel groups are vendor specific.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowRepairConfig {
+    /// tSREP / tHREP (Table 134 notes 9/10).
+    pub soft_delay: Parameter,
+    pub hard_delay: Parameter,
+    /// Resources each bank reports before any hard repair; None keeps
+    /// HS_REP_CAP unknown and refuses repairs that need the count.
+    #[serde(default)]
+    pub resources_per_bank: Option<RepairResources>,
+    #[serde(default)]
+    pub self_repair: Option<SelfRepairConfig>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairResources {
+    pub count: u8,
+    pub evidence: Evidence,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfRepairConfig {
+    /// Channels of WIR[12:8] = 1Ch and 1Dh (Table 108 notes 4/5).
+    pub group_1c: Vec<u8>,
+    pub group_1d: Vec<u8>,
+    pub groups_evidence: Evidence,
+    /// Table 67 maxima: tSELF_HEAL (11b), tSELF_REP (10b), tSELF_NR (01b),
+    /// tSELF_CANCEL.
+    pub heal_max: Parameter,
+    pub repair_max: Parameter,
+    pub test_max: Parameter,
+    pub cancel_max: Parameter,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelIdConfig {
@@ -331,6 +366,8 @@ pub struct Config {
     pub mode_register_port: Option<ModeRegisterPortConfig>,
     #[serde(default)]
     pub lane_repair: Option<LaneRepairConfig>,
+    #[serde(default)]
+    pub row_repair: Option<RowRepairConfig>,
     pub input_mode: InputMode,
     pub startup: Startup,
     pub violation_policy: ViolationPolicy,
@@ -718,6 +755,55 @@ impl Config {
                 validate_parameter(p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tSLREP/tHLREP require fs".into());
+                }
+            }
+        }
+        if let Some(rows) = &self.row_repair {
+            if !self.features.iter().any(|f| f == "mbist") {
+                return Err("row repair requires IEEE1500 wrapper support (mbist feature)".into());
+            }
+            let mut parameters = vec![&rows.soft_delay, &rows.hard_delay];
+            if let Some(resources) = &rows.resources_per_bank {
+                validate_parameter_source(
+                    &Parameter {
+                        value: 1,
+                        unit: Unit::Fs,
+                        evidence: resources.evidence.clone(),
+                    },
+                    self.kind,
+                )?;
+            }
+            if let Some(selfr) = &rows.self_repair {
+                parameters.extend([
+                    &selfr.heal_max,
+                    &selfr.repair_max,
+                    &selfr.test_max,
+                    &selfr.cancel_max,
+                ]);
+                validate_parameter_source(
+                    &Parameter {
+                        value: 1,
+                        unit: Unit::Fs,
+                        evidence: selfr.groups_evidence.clone(),
+                    },
+                    self.kind,
+                )?;
+                let mut all: Vec<u8> = selfr.group_1c.iter().chain(&selfr.group_1d).copied().collect();
+                all.sort_unstable();
+                if selfr.group_1c.len() != 8
+                    || selfr.group_1d.len() != 8
+                    || all != (0..16).collect::<Vec<u8>>()
+                {
+                    return Err(
+                        "self repair groups 1Ch/1Dh must split channels 0-15 into two sets of 8; Table 108 notes 4/5"
+                            .into(),
+                    );
+                }
+            }
+            for p in parameters {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("row repair timings require fs".into());
                 }
             }
         }

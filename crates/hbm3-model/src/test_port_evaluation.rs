@@ -11,6 +11,7 @@ pub(super) struct PreparedPort {
     pub lifecycle: crate::lifecycle::Lifecycle,
     pub modes: Option<PreparedCommand>,
     pub lanes: Option<crate::lane_repair::LaneRepairState>,
+    pub rows: Option<super::row_repair_port::PreparedRows>,
     pub report: PortReport,
     pub reset_started: bool,
     pub fact: ControlFact,
@@ -38,6 +39,21 @@ impl Simulator {
         let mut port = self.test_port.clone();
         if self.config.raw().lane_repair.is_some() {
             port.set_lane_shadow(self.lane_repair.shadow.bits());
+        }
+        if let Some(config) = &self.config.raw().row_repair {
+            // The wrapper reads the repair state as of this event.
+            let mut rows = self.row_repair.clone();
+            rows.settle(SimTime(at));
+            let mask = |channels: &[u8]| channels.iter().fold(0u16, |m, c| m | (1 << c));
+            port.set_row_views(crate::ieee1500::RowRepairViews {
+                hs_cap: rows.hs_rep_cap_bits(port.supported_sids),
+                progress: rows.progress_bits(),
+                results: rows.results_bits(port.supported_sids),
+                groups: config
+                    .self_repair
+                    .as_ref()
+                    .map(|s| (mask(&s.group_1c), mask(&s.group_1d))),
+            });
         }
         let before_port = port.clone();
         let mut modes = match self.prepare_wrapper_modes(at, &mut port, input, event) {
@@ -126,6 +142,8 @@ impl Simulator {
         };
         let lanes =
             self.prepare_wrapper_lanes(at, &before_port, &port, event, &reference, &mut decision)?;
+        let rows =
+            self.prepare_wrapper_rows(at, &before_port, &port, event, &reference, &mut decision)?;
         let mut lifecycle = self.lifecycle.clone();
         let mut constraints = vec![RuleRef::new(
             "wrapper event interpretation",
@@ -178,6 +196,7 @@ impl Simulator {
                 lifecycle,
                 modes,
                 lanes,
+                rows,
                 report,
                 reset_started,
                 fact,

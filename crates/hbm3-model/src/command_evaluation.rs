@@ -309,6 +309,70 @@ impl Simulator {
             out.finish();
             return Ok((out, PreparedCommand::default()));
         }
+        // Table 133 note 4: after a hard or self repair is used on any
+        // channel, no channel operates normally before an external RESET_n.
+        if let Some(access) = self
+            .row_repair
+            .reset_required
+            .as_ref()
+            .or(self.device_repair_lock.as_ref())
+            .filter(|lock| {
+                // From the repair's own protocol time; earlier work confirmed
+                // later is not retroactively barred.
+                issued.start >= lock.at.0
+                    && !matches!(issued.command, Command::RowNop | Command::ColumnNop)
+            })
+        {
+            out.coverage.evaluated_domains.push(Domain::Initialization);
+            gate(
+                &mut out,
+                S::NeedsAction,
+                &format!("{} requires external RESET_n", access.instruction),
+                "JESD238B.01 Table 133 note 4",
+                None,
+                format!(
+                    "normal operation on any channel is not supported after {}; RESET_n LOW is required",
+                    access.instruction
+                ),
+                vec![Cause::Fact(FactRef {
+                    operation: access.operation.clone(),
+                    fact: FactKey::TestPortAction,
+                })],
+            );
+            out.finish();
+            return Ok((out, PreparedCommand::default()));
+        }
+        // The channel stays in bank idle while SOFT_REPAIR (selected),
+        // HARD_REPAIR (every channel) or SELF_REP (selected) is loaded.
+        let repair_loaded = match self.test_port.instruction {
+            crate::ieee1500::Instruction::SoftRepair { .. }
+            | crate::ieee1500::Instruction::SelfRep { .. } => self.test_port.selected(),
+            crate::ieee1500::Instruction::HardRepair { .. } => true,
+            _ => false,
+        };
+        // Banks leave the idle state on ACT, REF/RFM (idle again only after
+        // completion) and self refresh.
+        if repair_loaded
+            && matches!(
+                issued.command,
+                Command::Activate { .. }
+                    | Command::RefreshBank { .. }
+                    | Command::RefreshAll { .. }
+                    | Command::RefreshManagementBank { .. }
+                    | Command::RefreshManagementAll { .. }
+                    | Command::SelfRefreshEnter
+            )
+        {
+            gate(
+                &mut out,
+                S::NeedsAction,
+                "bank idle while repair instruction is loaded",
+                "JESD238B.01 sections 6.12/13.5.5/13.5.6; Table 133 note 5",
+                None,
+                "the command would leave the bank idle state the loaded repair instruction requires",
+                vec![Cause::Fact(self.test_port.evidence_ref())],
+            );
+        }
         if matches!(
             self.test_port.instruction,
             crate::ieee1500::Instruction::ChannelId { .. }

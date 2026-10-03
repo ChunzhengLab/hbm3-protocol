@@ -26,6 +26,8 @@ mod ecs_execution;
 mod initialization_evaluation;
 #[path = "lane_repair_port.rs"]
 mod lane_repair_port;
+#[path = "row_repair_port.rs"]
+mod row_repair_port;
 #[path = "mode_register_port.rs"]
 mod mode_register_port;
 #[path = "test_port_evaluation.rs"]
@@ -419,6 +421,15 @@ pub struct Simulator {
     refresh_rates: Vec<(u64, u64)>,
     /// Lane remapping (section 6.7): the hard image survives power-off.
     lane_repair: crate::lane_repair::LaneRepairState,
+    /// Memory array repair (sections 13.5.5/13.5.6/6.12).
+    row_repair: crate::row_repair::RowRepairState,
+    /// Table 133 note 4 raised by another channel's hard or self repair:
+    /// set by the device container before each step.
+    device_repair_lock: Option<crate::ieee1500::DestructiveAccess>,
+    /// Protocol time of the latest normal-operation work: a command other
+    /// than a NOP (which only keeps the bus idle, sections 6.3.2.1/6.3.3.1)
+    /// or entry to Ready. Device containers check it against note 4.
+    last_mission_at: Option<SimTime>,
     mrs_windows: BTreeSet<u64>,
     wrapper_mode_update: Option<crate::registers::ProgrammingEvent>,
     self_refresh_entered: Option<u64>,
@@ -567,6 +578,9 @@ impl Simulator {
             refresh_band,
             refresh_rates: vec![],
             lane_repair: Default::default(),
+            row_repair: Default::default(),
+            device_repair_lock: None,
+            last_mission_at: None,
             mrs_windows: BTreeSet::new(),
             wrapper_mode_update: None,
             self_refresh_entered: None,
@@ -580,6 +594,25 @@ impl Simulator {
             power_down_exit_ck: None,
             self_refresh_exit_ck: None,
         };
+        // Resources each bank reports before any hard repair (Table 130);
+        // a vendor value, so only a declared profile makes it known.
+        if let Some(count) = simulator
+            .config
+            .raw()
+            .row_repair
+            .as_ref()
+            .and_then(|r| r.resources_per_bank.as_ref())
+            .map(|r| r.count)
+        {
+            for pc in 0..2 {
+                for bank in simulator.pc_banks(pc).expect("validated density") {
+                    simulator
+                        .row_repair
+                        .capacity
+                        .insert(crate::row_repair::bank_index(bank), count);
+                }
+            }
+        }
         simulator
             .contracts
             .commit_control(crate::contracts::ControlFact {
@@ -731,10 +764,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-19\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-20\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-19\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-20\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -787,6 +820,23 @@ impl Simulator {
             .as_ref()
             .map(|p| p.until)
             .filter(|t| t.0 > self.now)
+            .into_iter()
+            .chain(self.row_repair.next_completion(self.now))
+            .min()
+    }
+    fn invalidate_row_group(&mut self, group: crate::row_repair::RowGroup, cause: &str, operation: &str) {
+        self.memory.invalidate_rows(
+            crate::memory::RowMask {
+                pc: group.bank.pc,
+                sid: group.bank.sid,
+                bank: group.bank.bank,
+                row: group.row,
+                ignored: group.ignored,
+            },
+            cause,
+            operation,
+            SimTime(self.now),
+        );
     }
     pub fn inspect(&self) -> Inspection {
         Inspection {
@@ -1343,6 +1393,28 @@ impl Simulator {
     }
     pub fn lane_repair(&self) -> &crate::lane_repair::LaneRepairState {
         &self.lane_repair
+    }
+    pub fn row_repair(&self) -> &crate::row_repair::RowRepairState {
+        &self.row_repair
+    }
+    /// Power cycle: stored hard repairs and the reported resources they
+    /// consumed are fuses and persist (section 13.5.6).
+    pub(crate) fn restore_hard_rows(&mut self, old: &crate::row_repair::RowRepairState) {
+        self.row_repair.hard = old.hard.clone();
+        self.row_repair.capacity = old.capacity.clone();
+        self.row_repair.capacity_unknown = old.capacity_unknown.clone();
+    }
+    pub(crate) fn last_mission_at(&self) -> Option<SimTime> {
+        self.last_mission_at
+    }
+    pub(crate) fn frontier(&self) -> u64 {
+        self.now
+    }
+    pub(crate) fn set_device_repair_lock(
+        &mut self,
+        lock: Option<crate::ieee1500::DestructiveAccess>,
+    ) {
+        self.device_repair_lock = lock;
     }
     /// Power cycle (a re-created channel): fused repairs persist (6.7);
     /// `hard` is the stored image after `LaneRepairState::settle`.
@@ -2385,8 +2457,20 @@ impl Simulator {
                         self.lane_repair
                             .pending
                             .as_ref()
-                            .map_or(t, |p| t.max(p.until.0)),
+                            .map(|p| p.until.0)
+                            .into_iter()
+                            .chain(self.row_repair.pending.as_ref().map(|p| p.until.0))
+                            .fold(t, u64::max),
                     )
+                })
+                // Table 133 note 4 bars a Ready at or after a repair's start.
+                .filter(|ready| {
+                    !self
+                        .row_repair
+                        .reset_required
+                        .iter()
+                        .chain(self.device_repair_lock.iter())
+                        .any(|lock| *ready >= lock.at)
                 })
             })
     }
@@ -2535,6 +2619,7 @@ impl Simulator {
         // A repair's minimum time elapsing is itself the completion
         // (13.5.15): the stored image never waits for a later input.
         self.lane_repair.settle(at);
+        self.row_repair.settle(at);
         self.contracts
             .retire_completed(SimTime(at.0.saturating_sub(self.ck())));
         self.retain_bounded()?;
@@ -2555,6 +2640,7 @@ impl Simulator {
         }
         self.now = time;
         self.lane_repair.settle(SimTime(time));
+        self.row_repair.settle(SimTime(time));
         self.contracts
             .retire_completed(SimTime(time.saturating_sub(self.ck())));
         self.retain_bounded()?;
@@ -3184,6 +3270,13 @@ impl Simulator {
             self.lane_repair.reset_required = false;
             let hard = self.lane_repair.hard;
             self.lane_repair.set_shadow(hard);
+            // Soft row repairs revert and unlock; the original rows were not
+            // refreshed while mapped out (section 13.5.5). Hard and self
+            // repair in progress were rejected in preparation.
+            self.row_repair.settle(SimTime(self.now));
+            for group in self.row_repair.chip_reset() {
+                self.invalidate_row_group(group, "SOFT_REPAIR reverted by RESET_n", &input.id);
+            }
         }
         if let Some(source) = prepared.reset_source {
             self.contracts.reset_state_sources(reference);
@@ -3191,6 +3284,7 @@ impl Simulator {
             self.observe_reset_started(&input.id, source)?;
         }
         if matches!(action, crate::lifecycle::InitAction::Complete) {
+            self.last_mission_at = Some(SimTime(self.now));
             self.start_refresh_accounting(self.now)?;
             self.synchronize_ecs_scan()?;
         }
@@ -3309,6 +3403,23 @@ impl Simulator {
                 );
             }
         }
+        if let Some(rows) = prepared.rows {
+            let changed = rows.state != self.row_repair;
+            self.row_repair = rows.state;
+            for (group, cause) in rows.invalidate {
+                self.invalidate_row_group(group, cause, &input.id);
+            }
+            if changed {
+                self.observe(
+                    "RowRepairUpdated",
+                    &input.id,
+                    serde_json::to_string(&self.row_repair)
+                        .map_err(|e| Failure::internal(e.to_string()))?,
+                    None,
+                    None,
+                );
+            }
+        }
         if let Some(prepared) = prepared.modes {
             let before = self.registers.values();
             self.apply_prepared(prepared).map_err(Failure::internal)?;
@@ -3360,6 +3471,16 @@ impl Simulator {
             // note 4 names it), so `reset_required` stays.
             let hard = self.lane_repair.hard;
             self.lane_repair.set_shadow(hard);
+            // A RESET reverts soft row repairs (section 13.5.5); a locked
+            // one is released only by RESET_n or a power cycle (HANDOFF
+            // item 20). The reset requirement of Table 133 note 4 stays.
+            let (kept, reverted): (Vec<_>, Vec<_>) = std::mem::take(&mut self.row_repair.soft)
+                .into_iter()
+                .partition(|s| s.locked);
+            self.row_repair.soft = kept;
+            for soft in reverted {
+                self.invalidate_row_group(soft.group, "SOFT_REPAIR reverted by HBM_RESET", &input.id);
+            }
             self.observe_reset_started(&input.id, crate::lifecycle::ResetSource::HbmReset)?;
         }
         if matches!(
@@ -4171,6 +4292,13 @@ impl Simulator {
         }
         for (at, phase, event) in prepared.events {
             self.schedule(at, phase, event)?;
+        }
+        if prepared
+            .history
+            .iter()
+            .any(|i| !matches!(i.command, Command::RowNop | Command::ColumnNop))
+        {
+            self.last_mission_at = Some(SimTime(self.now));
         }
         self.history.extend(prepared.history);
         self.observations.extend(prepared.observations);

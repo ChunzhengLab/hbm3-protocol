@@ -1320,7 +1320,7 @@ impl Simulator {
         self.mrs_windows.retain(|at| *at >= cut);
         Ok(())
     }
-    /// Measurable retained state (stage 5): live sizes and retired summaries.
+    /// Measurable retained state live sizes and retired summaries.
     /// `input_ids` is the one deliberately linear residual: run-wide command
     /// ID uniqueness is part of the replay contract.
     pub fn retention(&self) -> crate::contracts::RetentionView {
@@ -3652,8 +3652,8 @@ impl Simulator {
             let hard = self.lane_repair.hard;
             self.lane_repair.set_shadow(hard);
             // A RESET reverts soft row repairs (section 13.5.5); a locked
-            // one is released only by RESET_n or a power cycle (HANDOFF
-            // item 20). The reset requirement of Table 133 note 4 stays.
+            // one is released only by RESET_n or a power cycle (design
+            // decision #20). The reset requirement of Table 133 note 4 stays.
             let (kept, reverted): (Vec<_>, Vec<_>) = std::mem::take(&mut self.row_repair.soft)
                 .into_iter()
                 .partition(|s| s.locked);
@@ -4912,7 +4912,7 @@ impl Simulator {
                     // "Access command": ACT/READ/WRITE (with AP) by the text;
                     // PRE/REF/RFM included as a declared project policy. Low
                     // power entry/exit/hold, MRS, NOPs and port actions are
-                    // not accesses (user decision 2026-10-03, HANDOFF item 9).
+                    // not accesses (design decision #9).
                     && !matches!(
                         i.command,
                         Command::ModeRegisterSet { .. }

@@ -140,7 +140,7 @@ impl Simulator {
                 if enabled && !self.loopback.aword_config.enabled {
                     // Section 6.8.2 a/b: not with the DWORD modes; in
                     // precharge power-down or self refresh, or during
-                    // initialization after tINIT3 (HANDOFF item 21).
+                    // initialization after tINIT3 (design decision #21).
                     if self.registers.read(7)?.is_some_and(|mr7| mr7 & 1 != 0) {
                         block(
                             S::NeedsAction,
@@ -316,7 +316,7 @@ impl Simulator {
             }
             if q == 3 {
                 // Table 19: OP1=1 ignores write data (Table 18 reads OP1 for
-                // READ only; HANDOFF item 22).
+                // READ only; design decision #22).
                 if !sticky {
                     for (byte, group) in groups.iter().enumerate() {
                         self.loopback.dword_write_group(

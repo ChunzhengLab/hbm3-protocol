@@ -197,7 +197,7 @@ impl Simulator {
         // Table 133 note 4: a hard or self repair, from the moment it is
         // loaded on a selected channel, bars normal operation on every
         // channel until an external RESET_n (same start as the destructive
-        // effect; HANDOFF item 19's choice for HARD_LANE_REPAIR).
+        // effect; design decision #19 for HARD_LANE_REPAIR).
         if loads
             && selected
             && let Some(name) = match after.instruction {

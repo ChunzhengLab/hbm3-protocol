@@ -555,7 +555,7 @@ fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits
     .unwrap();
     assert_eq!(late.initialization_state(), InitState::Ready);
 }
-/// Unprogrammed MR9 after reset (survey R.1#26): Table 21 marks OP2, OP4,
+/// Unprogrammed MR9 after reset (JEDEC-REVIEW R.1#26): Table 21 marks OP2, OP4,
 /// OP5 and OP7 default 0 and Table 55 ("Default All Disabled") gives OP6
 /// ECSCEM default 0, so the dump reads those bits as 0; OP0/OP1/OP3 have no
 /// default and read X. The register itself stays unprogrammed: completing

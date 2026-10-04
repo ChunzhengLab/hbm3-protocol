@@ -391,7 +391,7 @@ impl DeviceState {
                 } else if cattrip.sensor {
                     // A real trip during the reset hold drives HIGH at once
                     // and stays (6.6.2); the hold only keeps the old level
-                    // from being cleared (user decision 2026-10-03, item 13).
+                    // from being cleared (design decision #13).
                     Logic::One
                 } else {
                     value

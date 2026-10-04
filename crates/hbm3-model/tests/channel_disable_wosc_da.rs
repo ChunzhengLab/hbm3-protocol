@@ -1,0 +1,1335 @@
+//! Independent CHANNEL_DISABLE/WOSC/DA regressions. All profile parameters are synthetic.
+//! Source anchors: ref/hbm3/JESD238B.01-HBM3.md; no core decisions/encoders
+//! or WoscState::bits/stop implementations supply expected results.
+use hbm3_model::{
+    act_pin_session::ActPinSession,
+    config::{Config, Startup},
+    decision::DecisionStatus,
+    device::{Command, CommandInput, InputBatch, Simulator},
+    ieee1500::PortEvent,
+    lifecycle::InitAction,
+    pin_stack::{PinStack, PinStackStep},
+    pins::{Driver, Logic, PinDrive},
+    stack::Stack,
+    types::{SimDuration, SimTime},
+};
+use std::collections::BTreeMap;
+const NS: u64 = 1_000_000;
+const RELEASE: u64 = 200_000 * NS;
+const OPEN: u64 = RELEASE + 4_000_000 * NS;
+const PERIOD: u64 = 10_000;
+const SNAP: &str = "synthetic-l6";
+fn bit(v: bool) -> Logic {
+    if v {
+        Logic::One
+    } else {
+        Logic::Zero
+    }
+}
+fn bits(v: u64, n: usize) -> Vec<Logic> {
+    (0..n).map(|i| bit(v & (1 << i) != 0)).collect()
+}
+fn config(ready: bool) -> Config {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap();
+    let e = serde_json::json!({"kind":"Synthetic","document":"CHANNEL_DISABLE/WOSC/DA independent test","locator":"invented capability and timing, not device certification"});
+    v["channel_disable"] = serde_json::json!({"all_channels":e});
+    v["wosc"] = serde_json::json!({"period":{"value":PERIOD,"unit":"Fs","evidence":e}});
+    v["direct_access"] = serde_json::json!({"evidence":e});
+    // Keep an independent MR8 capability for the broad lockout tests;
+    // da_only_profile_accepts_lockout below separately checks DA alone.
+    v["duty_cycle"] = serde_json::json!({"measurement_time":{"value":NS,"unit":"Fs","evidence":e},"max_ck_period":{"value":NS,"unit":"Fs","evidence":e}});
+    v["extest"] = serde_json::json!({"output_valid":{"value":NS,"unit":"Fs","evidence":e}});
+    v["channel_id"] = serde_json::json!({"drive_high_max":{"value":NS,"unit":"Fs","evidence":e},"return_default_max":{"value":NS,"unit":"Fs","evidence":e}});
+    fn syn(v: &mut serde_json::Value, e: &serde_json::Value) {
+        if let Some(m) = v.as_object_mut() {
+            if m.contains_key("evidence") {
+                m.insert("evidence".into(), e.clone());
+            }
+            for child in m.values_mut() {
+                syn(child, e);
+            }
+        }
+    }
+    syn(&mut v, &e);
+    let mut c: Config = serde_json::from_value(v).unwrap();
+    if ready {
+        c.startup = Startup::Preinitialized;
+    }
+    c
+}
+fn rise(wir: bool, capture: bool, input: Option<Logic>) -> PortEvent {
+    PortEvent::Rising {
+        select_wir: wir,
+        capture,
+        shift: input.is_some(),
+        input: input.unwrap_or(Logic::Zero),
+    }
+}
+fn update(wir: bool) -> PortEvent {
+    PortEvent::Falling {
+        select_wir: wir,
+        update: true,
+    }
+}
+fn wir(code: u16) -> Vec<PortEvent> {
+    std::iter::once(rise(true, false, None))
+        .chain(
+            bits(u64::from(code), 13)
+                .into_iter()
+                .map(|b| rise(true, false, Some(b))),
+        )
+        .chain([update(true), rise(false, false, None)])
+        .collect()
+}
+fn batch(at: u64, cmd: Command) -> InputBatch {
+    InputBatch {
+        at: SimTime(at),
+        commands: vec![CommandInput {
+            id: format!("l6-{at}"),
+            command: cmd,
+        }],
+        writes: vec![],
+        parities: vec![],
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+    }
+}
+struct Core {
+    s: Simulator,
+    t: u64,
+}
+impl Core {
+    fn new(c: Config, channel: u8) -> Self {
+        let reset = c.startup == Startup::Reset;
+        let mut p = Self {
+            s: Simulator::with_channel(c.validate().unwrap(), channel),
+            t: 0,
+        };
+        if reset {
+            p.send(
+                0,
+                Command::Initialize {
+                    action: InitAction::PowerStable {
+                        reset_low: true,
+                        wrst_low: true,
+                    },
+                },
+            );
+            p.send(
+                10 * NS,
+                Command::Initialize {
+                    action: InitAction::ClockStatic,
+                },
+            );
+            p.send(
+                RELEASE,
+                Command::Initialize {
+                    action: InitAction::ReleaseReset,
+                },
+            );
+            p.t = OPEN;
+            p.port(PortEvent::ReleaseReset);
+        }
+        p
+    }
+    fn fresh() -> Self {
+        Self::new(config(false), 0)
+    }
+    fn send(&mut self, at: u64, cmd: Command) {
+        self.s.enqueue_batch(batch(at, cmd)).unwrap();
+        self.s.run_until(SimTime(at)).unwrap();
+        self.t = at;
+    }
+    fn wait(&mut self, at: u64) {
+        self.s.run_until(SimTime(at)).unwrap();
+        self.t = at;
+    }
+    fn port(&mut self, event: PortEvent) -> Logic {
+        self.send(self.t + 1, Command::TestPort { event });
+        self.s.test_port().serial_out
+    }
+    fn load(&mut self, code: u16) {
+        for e in wir(code) {
+            self.port(e);
+        }
+    }
+    fn shift(&mut self, input: &[Logic]) -> Vec<Logic> {
+        input
+            .iter()
+            .map(|&b| self.port(rise(false, false, Some(b))))
+            .collect()
+    }
+    fn program(&mut self, code: u16, v: u64) {
+        self.load(code);
+        self.shift(&bits(v, 1));
+        self.port(update(false));
+    }
+    fn capture(&mut self) -> Vec<Logic> {
+        self.load(0x17);
+        self.port(rise(false, true, None));
+        self.shift(&[Logic::One; 25])
+    }
+    fn stop_at(&mut self, at: u64) {
+        self.load(0x16);
+        self.shift(&[Logic::Zero]);
+        assert!(self.t < at);
+        self.send(
+            at,
+            Command::TestPort {
+                event: update(false),
+            },
+        );
+    }
+    fn fork(&self) -> Self {
+        Self {
+            s: self.s.snapshot(),
+            t: self.t,
+        }
+    }
+    fn mrs(&mut self, v: u8) {
+        let at = (self.t + 40 * NS).div_ceil(NS) * NS;
+        self.send(
+            at,
+            Command::ModeRegisterSet {
+                address: 8,
+                value: v,
+            },
+        );
+        self.wait(at + 12 * NS);
+    }
+    fn reject(&mut self, at: u64, cmd: Command, status: DecisionStatus, rule: &str) {
+        let before = self.s.inspect();
+        let w = self.s.wosc().clone();
+        let disabled = self.s.channel_disabled();
+        let da = self.s.da_locked();
+        self.s.enqueue_batch(batch(at, cmd)).unwrap();
+        let err = self.s.run_until(SimTime(at + NS)).expect_err(rule);
+        assert!(
+            self.s
+                .diagnostics()
+                .iter()
+                .any(|d| d.decision.as_ref().is_some_and(|d| d
+                    .blockers
+                    .iter()
+                    .any(|b| b.status == status && b.rule.rule.contains(rule)))),
+            "{rule}: {err}"
+        );
+        assert_eq!(self.s.test_port(), &before.test_port);
+        assert_eq!(self.s.wosc(), &w);
+        assert_eq!(self.s.channel_disabled(), disabled);
+        assert_eq!(self.s.da_locked(), da);
+    }
+    fn prepare_wir(&mut self, code: u16) {
+        for e in wir(code).into_iter().take(14) {
+            self.port(e);
+        }
+    }
+}
+fn d(pin: impl Into<String>, value: Logic) -> PinDrive {
+    PinDrive {
+        pin: pin.into(),
+        driver: Driver::Controller,
+        value,
+    }
+}
+fn session(channel: u8) -> ActPinSession {
+    ActPinSession::with_data_strobes(
+        config(false).validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic aperture".into(),
+    )
+    .unwrap()
+    .on_channel(channel)
+}
+// Common physical WSP wave: Table134, 20ns WRCK, 2ns setup, .6ns hold.
+// Returned rise/fall are protocol edges, not confirmation timestamps.
+fn cycle(
+    r: u64,
+    wir: bool,
+    input: Option<Logic>,
+    capture: bool,
+    upd: bool,
+) -> Vec<(u64, Vec<PinDrive>)> {
+    let mut e = vec![
+        (
+            r - 2 * NS,
+            vec![
+                d("SelectWIR", bit(wir)),
+                d("WSI", input.unwrap_or(Logic::Zero)),
+                d("ShiftWR", bit(input.is_some())),
+                d("CaptureWR", bit(capture)),
+            ],
+        ),
+        (r, vec![d("WRCK", Logic::One)]),
+        (
+            r + 600_000,
+            vec![d("ShiftWR", Logic::Zero), d("CaptureWR", Logic::Zero)],
+        ),
+    ];
+    if upd {
+        e.push((r + 8 * NS, vec![d("UpdateWR", Logic::One)]));
+    }
+    e.push((r + 10 * NS, vec![d("WRCK", Logic::Zero)]));
+    e.push((
+        r + 10 * NS + 600_000,
+        if upd {
+            vec![d("UpdateWR", Logic::Zero)]
+        } else {
+            vec![]
+        },
+    ));
+    e
+}
+fn initial_shared() -> Vec<PinDrive> {
+    [
+        "WRCK",
+        "WRST_n",
+        "SelectWIR",
+        "CaptureWR",
+        "ShiftWR",
+        "UpdateWR",
+        "WSI",
+        "RESET_n",
+    ]
+    .into_iter()
+    .map(|p| d(p, Logic::Zero))
+    .collect()
+}
+struct Physical {
+    s: ActPinSession,
+    r: u64,
+    t: u64,
+}
+impl Physical {
+    fn new(channel: u8) -> Self {
+        Self::with_session(session(channel))
+    }
+    fn with_session(s: ActPinSession) -> Self {
+        let mut p = Self {
+            s,
+            r: OPEN + 110 * NS,
+            t: 0,
+        };
+        let mut ds = initial_shared();
+        ds.extend([d("CK_t", Logic::Zero), d("CK_c", Logic::One)]);
+        p.s.advance_with_power(SimTime(0), &ds, &[], &[], true)
+            .unwrap();
+        p.at(RELEASE, vec![d("RESET_n", Logic::One)]);
+        p.at(OPEN + 100 * NS, vec![d("WRST_n", Logic::One)]);
+        for _ in 0..3 {
+            p.cycle(false, None, false, false);
+        }
+        p
+    }
+    fn at(&mut self, at: u64, ds: Vec<PinDrive>) {
+        self.try_at(at, ds)
+            .unwrap_or_else(|e| panic!("at {at}: {e}"));
+    }
+    fn try_at(&mut self, at: u64, ds: Vec<PinDrive>) -> Result<(), String> {
+        while let Some(t) = self.s.next_completion().filter(|t| t.0 < at) {
+            self.s.advance(t, &[])?;
+        }
+        self.s.advance(SimTime(at), &ds)?;
+        self.t = at;
+        Ok(())
+    }
+    fn cycle(&mut self, wir: bool, input: Option<Logic>, capture: bool, upd: bool) -> u64 {
+        let r = self.r;
+        for (at, ds) in cycle(r, wir, input, capture, upd) {
+            self.at(at, ds);
+        }
+        self.r += 20 * NS;
+        r
+    }
+    fn load(&mut self, code: u16) -> u64 {
+        self.cycle(true, None, false, false);
+        for b in bits(u64::from(code), 13) {
+            self.cycle(true, Some(b), false, false);
+        }
+        let u = self.cycle(true, None, false, true) + 10 * NS;
+        self.cycle(false, None, false, false);
+        u
+    }
+    fn shift(&mut self, input: &[Logic]) -> (u64, Vec<Logic>) {
+        let mut out = vec![];
+        let mut last = 0;
+        for &b in input {
+            last = self.cycle(false, Some(b), false, false);
+            out.push(self.s.inspect_core().test_port.serial_out);
+        }
+        (last, out)
+    }
+}
+
+#[test]
+fn disable_bit_is_write_only_zero_never_reenables() {
+    // §13.5.16 L15580–15622 / Table125: bit0 W; Capture is inert,
+    // writing zero cannot enable. Update time is SPEC's tCHDIS realization.
+    let mut c = Core::fresh();
+    c.load(0x14);
+    c.shift(&[Logic::Zero]);
+    c.port(rise(false, true, None));
+    c.port(update(false));
+    assert!(!c.s.channel_disabled());
+    assert_eq!(c.shift(&[Logic::One]), [Logic::Zero]);
+    c.port(update(false));
+    assert!(c.s.channel_disabled());
+    c.shift(&[Logic::Zero]);
+    c.port(update(false));
+    assert!(c.s.channel_disabled());
+}
+
+#[test]
+fn disable_tinit3_and_clock_window() {
+    // §13.5.16 L15580 and Figure7: after tINIT3, before first CK.
+    // SPEC maps the undocumented pre-tINIT3 subset to BYPASS only.
+    // tINIT3 belongs to the physical initialization evidence contract;
+    // normalized TestPort intentionally does not claim pin-window checking.
+    let mut early = Physical {
+        s: session(0),
+        r: OPEN - 350 * NS - 1,
+        t: 0,
+    };
+    let mut drives = initial_shared();
+    drives.extend([d("CK_t", Logic::Zero), d("CK_c", Logic::One)]);
+    early
+        .s
+        .advance_with_power(SimTime(0), &drives, &[], &[], true)
+        .unwrap();
+    early.at(RELEASE, vec![d("RESET_n", Logic::One)]);
+    early.at(OPEN - 500 * NS, vec![d("WRST_n", Logic::One)]);
+    for _ in 0..3 {
+        early.cycle(false, None, false, false);
+    }
+    early.cycle(true, None, false, false);
+    for b in bits(0x14, 13) {
+        early.cycle(true, Some(b), false, false);
+    }
+    assert_eq!(early.r + 10 * NS, OPEN - 1);
+    let outcome: Result<(), String> = (|| {
+        for (at, drives) in cycle(early.r, true, None, false, true) {
+            early.try_at(at, drives)?;
+        }
+        Ok(())
+    })();
+    let error = outcome.unwrap_err();
+    assert!(
+        error.contains("documented") && error.contains("unsupported"),
+        "{error}"
+    );
+    assert!(!early.s.inspect_core().test_port.disabled);
+    for ready in [false, true] {
+        let mut c = Core::new(config(ready), 0);
+        if !ready {
+            c.send(
+                OPEN + NS,
+                Command::Initialize {
+                    action: InitAction::DrivePdeCnop,
+                },
+            );
+            c.send(
+                OPEN + 3 * NS,
+                Command::Initialize {
+                    action: InitAction::StartClock,
+                },
+            );
+        }
+        c.load(0x14);
+        c.shift(&[Logic::One]);
+        c.reject(
+            c.t + 1,
+            Command::TestPort {
+                event: update(false),
+            },
+            DecisionStatus::NeedsAction,
+            "CHANNEL_DISABLE window",
+        );
+    }
+}
+
+#[test]
+fn broadcast_disable_requires_capability_and_clean_history() {
+    // §13.5.16 L15582: ONLY BYPASS/DEVICE_ID before the all-channel form.
+    for prior in [0, 0x0e] {
+        let mut c = Core::fresh();
+        c.load(prior);
+        c.program(0x1f14, 1);
+        assert!(c.s.channel_disabled());
+    }
+    let mut cfg = config(false);
+    cfg.channel_disable.as_mut().unwrap().all_channels = None;
+    let mut c = Core::new(cfg, 0);
+    c.prepare_wir(0x1f14);
+    c.reject(
+        c.t + 1,
+        Command::TestPort {
+            event: update(true),
+        },
+        DecisionStatus::Unsupported,
+        "all-channel CHANNEL_DISABLE",
+    );
+    let mut c = Core::fresh();
+    c.load(0x16);
+    c.load(0);
+    c.prepare_wir(0x1f14);
+    c.reject(
+        c.t + 1,
+        Command::TestPort {
+            event: update(true),
+        },
+        DecisionStatus::NeedsAction,
+        "history",
+    );
+}
+
+#[test]
+fn disabled_channel_ignores_extest_channel_id_and_rejects_commands() {
+    // L15580: EXTEST_RX/TX and CHANNEL_ID must not react; Table133 still
+    // requires reset after loading CHANNEL_DISABLE (even before bit1).
+    let mut base = Core::fresh();
+    base.program(0x14, 1);
+    for code in [1, 2, 0x0b] {
+        let mut c = base.fork();
+        let wbr = c.s.test_port().boundary_bits().to_vec();
+        c.load(code);
+        c.shift(&[Logic::One; 3]);
+        c.port(rise(false, true, None));
+        c.port(update(false));
+        assert!(c.s.channel_disabled());
+        assert_eq!(c.s.test_port().boundary_bits(), wbr);
+        assert!(!c.s.test_port().channel_id_output.drive_high);
+    }
+}
+#[test]
+fn disabled_channel_rejects_commands_and_initialization() {
+    // §13.5.16 L15580: no mission commands; Table133 destructive state.
+    let mut base = Core::fresh();
+    base.program(0x14, 1);
+    let mut c = base.fork();
+    c.reject(
+        c.t + NS,
+        Command::Initialize {
+            action: InitAction::StartClock,
+        },
+        DecisionStatus::NeedsAction,
+        "channel disabled",
+    );
+    let mut c = base.fork();
+    c.reject(
+        (c.t + NS).div_ceil(NS) * NS,
+        Command::RowNop,
+        DecisionStatus::NeedsAction,
+        "",
+    );
+    assert!(base.s.test_port().reset_required.is_some());
+}
+
+#[test]
+fn disable_reset_sources_require_reset_n_and_wrst_together() {
+    // §13.5.16 L15584 / Figure7: both reset inputs LOW. HBM_RESET is
+    // explicitly not a substitute in SPEC; a standalone WRST preserves it.
+    let mut base = Core::fresh();
+    base.program(0x14, 1);
+    let mut wrst = base.fork();
+    wrst.port(PortEvent::Reset);
+    assert!(wrst.s.channel_disabled());
+    let mut hbm = base.fork();
+    hbm.program(5, 1);
+    assert!(hbm.s.channel_disabled());
+    for together in [false, true] {
+        let mut c = base.fork();
+        c.send(
+            c.t + NS,
+            Command::Initialize {
+                action: InitAction::FunctionalReset { wrst_low: together },
+            },
+        );
+        assert_eq!(c.s.channel_disabled(), !together);
+    }
+}
+
+#[test]
+fn physical_disable_floats_inputs_drives_hiz_and_wso_low() {
+    // §13.5.16 L15580 and Figure7 note1 L995: CK/WDQS may float;
+    // all DWORD/RDQS/DERR device buffers off, WSO remains LOW.
+    let mut p = Physical::new(0);
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.cycle(false, None, false, true);
+    assert!(p.s.inspect_core().test_port.disabled);
+    p.s.drain_read_pins();
+    p.at(
+        p.t + NS,
+        vec![
+            d("CK_t", Logic::Z),
+            d("CK_c", Logic::Z),
+            d("WDQS0_t", Logic::X),
+            d("WDQS0_c", Logic::Z),
+            d("R0", Logic::X),
+            d("DQ0", Logic::One),
+        ],
+    );
+    for code in [1, 2, 0x0b, 0] {
+        p.load(code);
+        p.shift(&[Logic::One]);
+        assert_eq!(p.s.wso(), Some(Logic::Zero));
+    }
+    let log = p.s.drain_read_pins();
+    assert!(!log.is_empty());
+    for (_, sample) in log {
+        for pin in ["DQ0", "DQ31", "RD0", "RD1", "RDQS_t", "RDQS_c", "DERR"] {
+            assert_eq!(
+                sample.pins[pin]
+                    .drivers
+                    .get(&Driver::Device)
+                    .copied()
+                    .unwrap_or(Logic::Z),
+                Logic::Z,
+                "{pin}"
+            );
+        }
+    }
+}
+
+// Table31 MRS handwritten rising/falling C[7:0], with RNOP R[9:0]=1.
+// MR8=1: rise00000000, fall BA1=0 BA2=0 BA3=1 OP0=1, rest0.
+fn pin_mrs(stack: &mut PinStack, channel: u8, base: u64, value: bool) {
+    for half in 0..4u64 {
+        let at = base + half * NS / 2;
+        let col = match half {
+            0 => [false; 8],
+            1 => [false, false, true, value, false, false, false, false],
+            _ => [true; 8],
+        };
+        let drives = (0..10)
+            .map(|i| d(format!("R{i}"), Logic::One))
+            .chain(
+                col.into_iter()
+                    .enumerate()
+                    .map(|(i, b)| d(format!("C{i}"), bit(b))),
+            )
+            .collect();
+        stack
+            .advance(PinStackStep {
+                at: SimTime(at - 20_000),
+                channels: BTreeMap::from([(channel, drives)]),
+                ..Default::default()
+            })
+            .unwrap();
+        stack
+            .advance(PinStackStep {
+                at: SimTime(at),
+                channels: BTreeMap::from([(
+                    channel,
+                    vec![d("CK_t", bit(half % 2 == 0)), d("CK_c", bit(half % 2 != 0))],
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    stack
+        .advance(PinStackStep {
+            at: SimTime(base + 3 * NS / 2 + 10_000),
+            ..Default::default()
+        })
+        .unwrap();
+}
+fn ready_session(channel: u8) -> ActPinSession {
+    ActPinSession::with_columns(
+        config(true).validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic pins".into(),
+    )
+    .unwrap()
+    .on_channel(channel)
+}
+#[test]
+fn pin_stack_disabled_channel_does_not_block_other_channels_mrs() {
+    // §3 independent channels + §13.5.16: disable is channel-local.
+    // Channel b continues initialization while channel a floats. Table7:
+    // PDE/CNOP before CK, 12 CK before PDX, then >200ns before MRS.
+    let mut p = Physical::new(0);
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.cycle(false, None, false, true);
+    let other = Physical::new(1);
+    let base = (p.t + 10 * NS).div_ceil(NS) * NS;
+    let mut stack = PinStack::new(BTreeMap::from([(0, p.s), (1, other.s)])).unwrap();
+    let mut setup: Vec<_> = (0..10)
+        .map(|i| d(format!("R{i}"), bit(i == 1 || i == 3)))
+        .chain((0..8).map(|i| d(format!("C{i}"), Logic::One)))
+        .collect();
+    for pc in [0, 1] {
+        setup.extend([
+            d(format!("WDQS{pc}_t"), Logic::Zero),
+            d(format!("WDQS{pc}_c"), Logic::One),
+        ]);
+    }
+    stack
+        .advance(PinStackStep {
+            at: SimTime(base - 3 * NS),
+            channels: BTreeMap::from([
+                (0, vec![d("CK_t", Logic::Z), d("CK_c", Logic::X)]),
+                (1, setup),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+    for half in 0..434u64 {
+        let at = base + half * NS / 2;
+        if half == 24 || half == 428 || half == 429 || half == 430 {
+            let col = match half {
+                428 => [false; 8],
+                429 => [false, false, true, false, false, false, false, false],
+                _ => [true; 8],
+            };
+            let drives = (0..10)
+                .map(|i| d(format!("R{i}"), Logic::One))
+                .chain(
+                    col.into_iter()
+                        .enumerate()
+                        .map(|(i, b)| d(format!("C{i}"), bit(b))),
+                )
+                .collect();
+            stack
+                .advance(PinStackStep {
+                    at: SimTime(at - 20_000),
+                    channels: BTreeMap::from([(1, drives)]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        stack
+            .advance(PinStackStep {
+                at: SimTime(at),
+                channels: BTreeMap::from([(
+                    1,
+                    vec![d("CK_t", bit(half % 2 == 0)), d("CK_c", bit(half % 2 != 0))],
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    stack
+        .advance(PinStackStep {
+            at: SimTime(base + 433 * NS / 2 + 10_000),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(stack.channel(1).unwrap().mode_register(8).unwrap(), Some(0));
+    assert!(stack.channel(0).unwrap().inspect_core().test_port.disabled);
+    assert_eq!(stack.wso(0), Logic::Zero);
+}
+
+#[test]
+fn wosc_count_layout_and_hand_calculated_elapsed_cycles() {
+    // §6.10.1 L6887–6901, Tables127/128 L15753–15796.
+    // 13.5 synthetic periods -> 13 whole propagations; WDR=(13<<1)|1=27.
+    let mut c = Core::new(config(true), 0);
+    c.program(0x16, 1);
+    let u = c.t;
+    assert_eq!(c.s.wosc().result, (Some(false), Some(0)));
+    let running = c.capture();
+    assert_eq!(running[0], Logic::Zero);
+    assert_eq!(&running[1..], &[Logic::X; 24]);
+    c.stop_at(u + 13 * PERIOD + PERIOD / 2);
+    assert_eq!(c.s.wosc().result, (Some(true), Some(13)));
+    assert_eq!(c.capture(), bits(27, 25));
+    c.port(update(false));
+    assert_eq!(c.capture(), bits(27, 25));
+    assert_eq!(c.shift(&[Logic::One; 25]), [Logic::X; 25]);
+}
+
+#[test]
+fn wosc_overflow_boundary_is_two_to_the_twenty_four() {
+    // §6.10.1 L6893–6901 / Table128: maximum valid count 2^24-1.
+    for count in [(1u64 << 24) - 1, 1 << 24, (1 << 24) + 1] {
+        let mut c = Core::new(config(true), 0);
+        c.program(0x16, 1);
+        let u = c.t;
+        c.stop_at(u + count * PERIOD);
+        let actual = c.capture();
+        if count == (1 << 24) - 1 {
+            assert_eq!(actual, [Logic::One; 25]);
+        } else {
+            assert_eq!(actual[0], Logic::Zero);
+            assert_eq!(&actual[1..], &[Logic::X; 24]);
+        }
+    }
+}
+
+#[test]
+fn wosc_undeclared_period_remains_unknown() {
+    // §6.10.1 vendor-specific WDQS delay: SPEC cannot invent a period.
+    let mut cfg = config(true);
+    cfg.wosc.as_mut().unwrap().period = None;
+    let mut c = Core::new(cfg, 0);
+    c.program(0x16, 1);
+    let u = c.t;
+    c.stop_at(u + NS);
+    assert_eq!(c.capture(), [Logic::X; 25]);
+}
+
+#[test]
+fn wosc_wrst_preserves_counting_but_reset_n_invalidates() {
+    // §6.10.1 L6899–6903 distinguishes the two reset sources.
+    let mut base = Core::new(config(true), 0);
+    base.program(0x16, 1);
+    let u = base.t;
+    let mut wrst = base.fork();
+    wrst.port(PortEvent::Reset);
+    wrst.wait(u + NS);
+    assert_eq!(wrst.s.wosc().running, Some(SimTime(u)));
+    wrst.port(PortEvent::ReleaseReset);
+    wrst.stop_at(u + 2 * NS);
+    assert_eq!(wrst.capture(), bits(401, 25)); // 2ns/10ps=200; VALID at bit0.
+    let mut reset = base.fork();
+    reset.send(
+        u + NS,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: false },
+        },
+    );
+    assert_eq!(reset.s.wosc().running, None);
+    assert_eq!(reset.s.wosc().result.0, Some(false));
+}
+
+#[test]
+fn wosc_operates_in_power_down_and_self_refresh_without_clocks() {
+    // §6.10.1 L6887 expressly names both low-power states and no clocks.
+    for sr in [false, true] {
+        let mut cfg = config(true);
+        let power: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-pin-power.json"))
+                .unwrap();
+        cfg.power_down = power.power_down;
+        cfg.self_refresh = power.self_refresh;
+        cfg.refresh = power.refresh;
+        cfg.features
+            .extend(["power_down".into(), "self_refresh".into(), "refresh".into()]);
+        let mut c = Core::new(cfg, 0);
+        c.send(
+            20 * NS,
+            if sr {
+                Command::SelfRefreshEnter
+            } else {
+                Command::PowerDownEnter
+            },
+        );
+        c.wait(60 * NS);
+        c.program(0x16, 1);
+        let u = c.t;
+        c.stop_at(u + 7 * NS);
+        assert_eq!(c.capture(), bits(1401, 25)); // 700 synthetic cycles.
+    }
+}
+
+#[test]
+fn da_lockout_mr8_only_channels_a_and_e() {
+    // §13.1.1 L12594, Table20 note3 L1549: OP0 RFU on other channels.
+    for channel in [0, 4, 1, 3, 5, 15] {
+        let mut c = Core::new(config(true), channel);
+        if matches!(channel, 0 | 4) {
+            c.mrs(1);
+            assert!(c.s.da_locked());
+        } else {
+            c.reject(
+                40 * NS,
+                Command::ModeRegisterSet {
+                    address: 8,
+                    value: 1,
+                },
+                DecisionStatus::NeedsAction,
+                "MR8 OP0 channel",
+            );
+        }
+    }
+}
+
+#[test]
+fn da_lockout_survives_mrs_zero_reset_n_and_hbm_reset() {
+    // §13.1.1 L12594: only removal of power clears the lock.
+    let mut c = Core::new(config(true), 0);
+    c.mrs(1);
+    c.mrs(0);
+    assert!(c.s.da_locked());
+    let mut reset = c.fork();
+    reset.send(
+        reset.t + NS,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: true },
+        },
+    );
+    assert!(reset.s.da_locked());
+    c.program(5, 1);
+    assert!(c.s.da_locked());
+    c.send(
+        c.t + NS,
+        Command::Initialize {
+            action: InitAction::ClockStatic,
+        },
+    );
+    c.wait(c.t + 2_000 * NS);
+    c.program(5, 0);
+    assert!(c.s.da_locked());
+}
+
+#[test]
+fn pin_stack_da_selection_is_unsupported_until_lockout() {
+    // §13.1 L12552 / §13.2.1 L12606: DA0 selects a vendor-defined port;
+    // SPEC implements only selection/lockout. MRS uses handwritten Table31.
+    for level in [Logic::One, Logic::X] {
+        let mut stack = PinStack::new(BTreeMap::from([(0, ready_session(0))])).unwrap();
+        let before = stack.channel(0).unwrap().inspect_core();
+        let err = stack
+            .advance(PinStackStep {
+                at: SimTime(0),
+                shared: vec![d("DA0", level)],
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(
+            err.contains(if level == Logic::One {
+                "unsupported"
+            } else {
+                "unknown"
+            }),
+            "{err}"
+        );
+        assert_eq!(stack.channel(0).unwrap().inspect_core(), before);
+    }
+    let mut stack = PinStack::new(BTreeMap::from([(0, ready_session(0))])).unwrap();
+    stack
+        .advance(PinStackStep {
+            at: SimTime(0),
+            shared: {
+                let mut ds = initial_shared();
+                ds.retain(|d| d.pin != "RESET_n");
+                ds.push(d("RESET_n", Logic::One));
+                ds.push(d("DA0", Logic::Zero));
+                ds
+            },
+            channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+            ..Default::default()
+        })
+        .unwrap();
+    pin_mrs(&mut stack, 0, NS, true);
+    // Same enabled clock run; both HIGH and X are irrelevant after lockout.
+    for (i, level) in [Logic::One, Logic::X].into_iter().enumerate() {
+        stack
+            .advance(PinStackStep {
+                at: SimTime(5 * NS / 2 + 20_000 + i as u64),
+                shared: vec![d("DA0", level)],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn snapshots_preserve_pending_wosc_disable_and_da_lock() {
+    // Stateful effects and pending elapsed-time counts must survive restore.
+    let mut c = Core::new(config(true), 0);
+    c.mrs(1);
+    c.program(0x16, 1);
+    let u = c.t;
+    c.wait(u + 3 * PERIOD);
+    let bytes = c.s.snapshot_bytes(SNAP).unwrap();
+    let mut restored = Core {
+        s: Simulator::from_snapshot_bytes(&bytes, SNAP).unwrap(),
+        t: c.t,
+    };
+    for branch in [&mut c, &mut restored] {
+        branch.stop_at(u + 9 * PERIOD);
+        assert_eq!(branch.capture(), bits(19, 25));
+        assert!(branch.s.da_locked());
+    }
+    assert_eq!(c.s.inspect(), restored.s.inspect());
+    assert_eq!(c.s.wosc(), restored.s.wosc());
+    let mut disabled = Core::fresh();
+    disabled.program(0x14, 1);
+    let bytes = disabled.s.snapshot_bytes(SNAP).unwrap();
+    let restored = Simulator::from_snapshot_bytes(&bytes, SNAP).unwrap();
+    assert!(restored.channel_disabled());
+    assert_eq!(disabled.s.inspect(), restored.inspect());
+}
+
+#[test]
+fn da_only_profile_accepts_lockout_without_unrelated_mr8_features() {
+    // L12594 / Table20 note3: DA lockout has no prerequisite DCM, ECS,
+    // ARFM or WDQS-alignment capability. Keep the successful assertion.
+    let mut cfg = config(true);
+    cfg.duty_cycle = None;
+    let mut c = Core::new(cfg, 0);
+    c.mrs(1);
+    assert!(c.s.da_locked());
+}
+
+#[test]
+fn disabled_channel_reenables_in_either_reset_falling_order() {
+    // §13.5.16 L15584 requires both LOW, not simultaneous falling edges.
+    // Keep CK static: the all-Hi-Z Figure7 initialization is outside scope.
+    for first in ["RESET_n", "WRST_n"] {
+        let mut p = Physical::new(0);
+        p.load(0x14);
+        p.shift(&[Logic::One]);
+        p.cycle(false, None, false, true);
+        p.at(p.t + NS, vec![d(first, Logic::Zero)]);
+        p.at(p.t + NS, vec![]);
+        assert!(p.s.inspect_core().test_port.disabled, "only {first} LOW");
+        let second = if first == "RESET_n" {
+            "WRST_n"
+        } else {
+            "RESET_n"
+        };
+        p.at(p.t + NS, vec![d(second, Logic::Zero)]);
+        p.at(p.t + NS, vec![]);
+        assert!(
+            !p.s.inspect_core().test_port.disabled,
+            "{first} then {second}"
+        );
+    }
+    // Clock evidence is not a mission command. §4.3/Table7 still needs it
+    // during reset; ignoring functional input must not block this evidence.
+    let mut c = Core::fresh();
+    c.program(0x14, 1);
+    c.send(
+        c.t + NS,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: false },
+        },
+    );
+    for action in [InitAction::ClockUnstable, InitAction::ClockStatic] {
+        c.send(c.t + NS, Command::Initialize { action });
+        assert!(c.s.channel_disabled());
+    }
+}
+
+#[test]
+fn disable_hiz_record_uses_update_edge_and_wrst_keeps_wso_low() {
+    // §13.5.16 L15580/L15596; Table134 note19 gives a maximum tCHDIS,
+    // without a value. SPEC chooses immediate UpdateWR protocol time U.
+    // Check the actual output record, not the later hold-confirmation time.
+    let mut p = Physical::new(0);
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.s.drain_read_pins();
+    let u = p.cycle(false, None, false, true) + 10 * NS;
+    let log = p.s.drain_read_pins();
+    for pc in [0, 1] {
+        let sample = log
+            .iter()
+            .find(|(n, s)| *n == pc && s.at == SimTime(u))
+            .unwrap_or_else(|| panic!("missing pc{pc} Hi-Z event at UpdateWR {u}"));
+        for pin in [
+            "DQ0", "DQ31", "DBI0", "ECC0", "RD0", "RD1", "RDQS_t", "RDQS_c", "DERR",
+        ] {
+            assert_eq!(
+                sample.1.pins[pin]
+                    .drivers
+                    .get(&Driver::Device)
+                    .copied()
+                    .unwrap_or(Logic::Z),
+                Logic::Z,
+                "pc{pc}/{pin}"
+            );
+        }
+    }
+    p.at(p.t + NS, vec![d("WRST_n", Logic::Zero)]);
+    for delta in [1, NS, 100 * NS] {
+        p.at(p.t + delta, vec![]);
+        assert!(p.s.inspect_core().test_port.disabled);
+        assert_eq!(p.s.wso(), Some(Logic::Zero));
+    }
+}
+
+#[test]
+fn disabled_decode_and_wdr_ignore_unconfigured_extest_and_channel_id() {
+    // §13.5.16 L15580: no response even to these instructions. A disabled
+    // channel therefore cannot require their optional timing capabilities.
+    let mut cfg = config(false);
+    cfg.extest = None;
+    cfg.channel_id = None;
+    let mut base = Core::new(cfg, 0);
+    base.program(0x14, 1);
+    for code in [1, 2, 0x0b, 0x1f01, 0x1f02, 0x1f0b] {
+        let mut c = base.fork();
+        let before = c.s.inspect();
+        c.load(code);
+        c.port(rise(false, true, None));
+        c.shift(&[Logic::One, Logic::X, Logic::Zero]);
+        c.port(update(false));
+        assert!(c.s.channel_disabled());
+        assert_eq!(
+            c.s.test_port().boundary_bits(),
+            before.test_port.boundary_bits()
+        );
+        assert_eq!(
+            c.s.test_port().channel_id_output,
+            before.test_port.channel_id_output
+        );
+        assert_eq!(
+            c.s.test_port().reset_required,
+            before.test_port.reset_required
+        );
+        assert_eq!(c.s.inspect().banks, before.banks);
+    }
+}
+
+#[test]
+fn da_lock_bit_readback_is_sticky_and_wrapper_cannot_modify_it() {
+    // §13.1.1 L12594 and Table20 note3 L1549: OP0 cannot be cleared
+    // without power removal; MODE_REGISTER_DUMP_SET cannot set or clear it.
+    // Table122: MR8 OP0 is WDR bit64. Literal host image follows Tables
+    // 11–27, with synthetic WL4/RL6/WR10/RAS20/RTP4 and MR6=12h.
+    let mut cfg: Config = serde_json::from_str(include_str!(
+        "../../../profiles/synthetic-mode-register-port.json"
+    ))
+    .unwrap();
+    cfg.direct_access = config(true).direct_access;
+    // This fixture's parameters are explicitly synthetic, including any
+    // source-tagged baseline fields inherited from the reusable profile.
+    let mut json = serde_json::to_value(cfg).unwrap();
+    fn synthetic(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let Some(e) = m.get_mut("evidence") {
+                    e["kind"] = serde_json::json!("Synthetic");
+                }
+                for x in m.values_mut() {
+                    synthetic(x);
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for x in a {
+                    synthetic(x);
+                }
+            }
+            _ => {}
+        }
+    }
+    synthetic(&mut json);
+    let cfg: Config = serde_json::from_value(json).unwrap();
+    for locked in [false, true] {
+        let mut c = Core::new(cfg.clone(), 0);
+        if locked {
+            c.mrs(1);
+            c.mrs(0);
+            assert_eq!(c.s.mode_register(8).unwrap().unwrap() & 1, 1);
+        }
+        c.load(0x10);
+        let mr8 = u8::from(!locked); // Try both prohibited directions.
+        let image = [4, 4, 6, 10, 20, 4, 0x12, 0, mr8, 0, 0, 0, 0, 0, 0x40, 0x40];
+        c.shift(
+            &image
+                .into_iter()
+                .flat_map(|v| bits(u64::from(v), 8))
+                .collect::<Vec<_>>(),
+        );
+        c.port(update(false));
+        c.wait(c.t + 20 * NS);
+        assert_eq!(c.s.da_locked(), locked);
+        assert_eq!(c.s.mode_register(8).unwrap().unwrap() & 1, u8::from(locked));
+        c.port(rise(false, true, None));
+        let dump = c.shift(&[Logic::Zero; 128]);
+        assert_eq!(dump[64], bit(locked));
+    }
+}
+
+#[test]
+fn reset_n_keeps_da_lockout_bit_readback_one() {
+    // §13.1.1 L12594 / Table20 note3 L1549: only power removal clears
+    // OP0. Minimal trace: channel a MRS MR8=1, then external RESET_n.
+    // Other MR8 bits can become unknown; assert only the public OP0 view.
+    for wrst_low in [true, false] {
+        let mut c = Core::new(config(true), 0);
+        c.mrs(1);
+        assert_eq!(c.s.known_mode_bit(8, 0), Some(true));
+        c.send(
+            c.t + NS,
+            Command::Initialize {
+                action: InitAction::FunctionalReset { wrst_low },
+            },
+        );
+        assert!(c.s.da_locked());
+        assert_eq!(c.s.known_mode_bit(8, 0), Some(true));
+    }
+}
+
+#[test]
+fn wosc_powerup_defaults_and_device_configuration_agreement() {
+    // §6.10.1 L6887/L6897 and Table128: VALID defaults0, no initial
+    // count is specified. The oscillator is device-global, not per channel.
+    // SPEC rejects inconsistent declarations in both stack constructors.
+    for period_known in [false, true] {
+        let mut cfg = config(false);
+        if !period_known {
+            cfg.wosc.as_mut().unwrap().period = None;
+        }
+        let mut c = Core::new(cfg, 0);
+        let actual = c.capture();
+        assert_eq!(actual[0], Logic::Zero);
+        assert_eq!(&actual[1..], &[Logic::X; 24]);
+    }
+    let a = config(true);
+    for difference in 0..4 {
+        let mut b = a.clone();
+        match difference {
+            0 => {}
+            1 => b.wosc.as_mut().unwrap().period.as_mut().unwrap().value += 1,
+            2 => b.wosc.as_mut().unwrap().period = None,
+            _ => b.wosc = None,
+        }
+        let normal = Stack::new(BTreeMap::from([(0, a.clone()), (1, b.clone())]));
+        let pins = |cfg: Config, channel| {
+            ActPinSession::with_columns(
+                cfg.validate().unwrap(),
+                SimDuration(10_000),
+                SimDuration(10_000),
+                "synthetic shared WOSC".into(),
+            )
+            .unwrap()
+            .on_channel(channel)
+        };
+        let physical = PinStack::new(BTreeMap::from([(0, pins(a.clone(), 0)), (1, pins(b, 1))]));
+        assert_eq!(normal.is_ok(), difference == 0, "Stack case {difference}");
+        assert_eq!(
+            physical.is_ok(),
+            difference == 0,
+            "PinStack case {difference}"
+        );
+    }
+}
+
+#[test]
+fn da0_settles_earlier_pending_lock_mrs_before_selection() {
+    // §13.1.1 L12594 + Table31: the earlier sampled MRS locks DA.
+    // SPEC's physical hold delays confirmation, not command chronology.
+    // Compare a single late DA0 submission with explicit empty advancement.
+    let hold = 100_000;
+    let s = ActPinSession::with_columns(
+        config(true).validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(hold),
+        "synthetic DA pending MRS".into(),
+    )
+    .unwrap();
+    let mut stack = PinStack::new(BTreeMap::from([(0, s)])).unwrap();
+    let mut shared = initial_shared();
+    shared.retain(|d| d.pin != "RESET_n");
+    shared.extend([d("RESET_n", Logic::One), d("DA0", Logic::Zero)]);
+    stack
+        .advance(PinStackStep {
+            at: SimTime(0),
+            shared,
+            channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+            ..Default::default()
+        })
+        .unwrap();
+    for half in 0..2 {
+        let at = NS + half * NS / 2;
+        // Table31 handwritten MR8 OP0=1, matching pin_mrs above.
+        let col = if half == 0 {
+            [false; 8]
+        } else {
+            [false, false, true, true, false, false, false, false]
+        };
+        let drives = (0..10)
+            .map(|i| d(format!("R{i}"), Logic::One))
+            .chain(
+                col.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| d(format!("C{i}"), bit(v))),
+            )
+            .collect();
+        stack
+            .advance(PinStackStep {
+                at: SimTime(at - 20_000),
+                channels: BTreeMap::from([(0, drives)]),
+                ..Default::default()
+            })
+            .unwrap();
+        stack
+            .advance(PinStackStep {
+                at: SimTime(at),
+                channels: BTreeMap::from([(
+                    0,
+                    vec![d("CK_t", bit(half == 0)), d("CK_c", bit(half != 0))],
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let sampled = 3 * NS / 2;
+    assert_eq!(
+        stack.channel(0).unwrap().mode_register(8).unwrap().unwrap() & 1,
+        0
+    );
+    let bytes = stack.snapshot_bytes(SNAP).unwrap();
+    let mut explicit = PinStack::from_snapshot_bytes(&bytes, SNAP).unwrap();
+    explicit
+        .advance(PinStackStep {
+            at: SimTime(sampled + hold),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        explicit
+            .channel(0)
+            .unwrap()
+            .mode_register(8)
+            .unwrap()
+            .unwrap()
+            & 1,
+        1
+    );
+    for branch in [&mut stack, &mut explicit] {
+        branch
+            .advance(PinStackStep {
+                at: SimTime(sampled + hold + 1),
+                shared: vec![d("DA0", Logic::One)],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            branch
+                .channel(0)
+                .unwrap()
+                .mode_register(8)
+                .unwrap()
+                .unwrap()
+                & 1,
+            1
+        );
+    }
+    assert_eq!(
+        stack.channel(0).unwrap().inspect_core(),
+        explicit.channel(0).unwrap().inspect_core()
+    );
+}
+
+// 补充用例（代表性变异 wso-not-low）：
+// §13.5.16 L15580 要求禁用通道的 WSO 静态 LOW；这里检查物理 WSO 输出
+// 事件流本身，而不只是会话的 wso() 查询值。
+#[test]
+fn disabled_channel_wso_output_stream_is_low() {
+    let mut p = Physical::new(0);
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.cycle(false, None, false, true);
+    p.s.drain_wso();
+    for code in [1, 0x0b, 0] {
+        p.load(code);
+        p.shift(&[Logic::One, Logic::Zero]);
+    }
+    p.cycle(false, None, false, false);
+    let outputs = p.s.drain_wso();
+    assert!(!outputs.is_empty());
+    assert!(
+        outputs.iter().all(|o| o.value == Logic::Zero),
+        "{outputs:?}"
+    );
+}

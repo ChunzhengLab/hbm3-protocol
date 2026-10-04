@@ -469,7 +469,7 @@ fn wrst_n_at_the_update_edge_discards_the_same_time_update() {
     }
 }
 
-/// Row "复位与同刻采样／输出", narrowed by review: only well-formed evidence at
+/// Row "复位与同刻采样／输出", narrowed: only well-formed evidence at
 /// a cancelled slot's own time is ignored. Misdirected, malformed or
 /// mistimed evidence stays an input error whatever was cancelled.
 #[test]

@@ -433,8 +433,8 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
         );
         // Section 6.3.2.4: NXX = 0.5 x RU(2 x tXX/tCK), the earliest rising or
         // falling edge that meets the analog bound; the edge grid picks it.
-        // Table 93 note 32's fragment (RU(tXX/tCK) + 0.5) is not used (user
-        // decision 2026-10-03, HANDOFF item 7).
+        // Table 93 note 32's fragment (RU(tXX/tCK) + 0.5) is not used (design
+        // decision #7).
         plan.add_fact(
             FactKey::RowCloseFallingReady,
             add(reference, delay)?,

@@ -24,7 +24,8 @@
 cargo +stable test --offline --workspace
 cargo +stable clippy --offline --workspace --all-targets -- -D warnings
 cargo +stable run --offline -p hbm3-cli -- run scenarios/basic-rw.jsonl --profile profiles/synthetic.json --until-fs 60000000 > /tmp/hbm3-basic.jsonl
-cargo +stable run --offline -p hbm3-check -- protocol /tmp/hbm3-basic.jsonl --profile profiles/synthetic.json
 ```
+
+独立 checker（crate `hbm3-check`）已停止开发并移出 main，代码保留在 `checker` 分支。
 
 当前仍使用 synthetic profile，完整 spec 与约束架构未验收。参考资料已人工校对，直接阅读 `ref/`，无需再次处理 PDF。

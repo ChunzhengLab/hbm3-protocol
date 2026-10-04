@@ -44,7 +44,7 @@ pub fn run(
         } else if pins {
             "hbm3-pin-trace-0.21"
         } else {
-            "hbm3-command-0.4"
+            "hbm3-command-0.5"
         };
         if header["type"] != "header" || header["schema"] != schema {
             return Err("incompatible reference trace schema/input mode".into());

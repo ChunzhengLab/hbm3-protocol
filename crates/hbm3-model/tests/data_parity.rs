@@ -175,7 +175,7 @@ fn all_pl_values_report_group_errors_without_blocking_write_or_read_ap() {
         assert_eq!(parity.len(), 8);
         for (i, o) in parity.iter().enumerate() {
             assert_eq!(o.at, SimTime((50 + pl) * CK + i as u64 * CK / 4));
-            let (index, value, received): (u8, Logic, Option<Logic>) =
+            let (index, value, received, _): (u8, Logic, Option<Logic>, Option<[Logic; 4]>) =
                 serde_json::from_str(&o.detail).unwrap();
             assert_eq!(index, i as u8);
             assert_eq!(
@@ -250,7 +250,8 @@ fn dbi_sidebands_count_and_read_uses_wire_encoding_history() {
             }
         }
         let expected = !(encoded.count_ones() + dbi.count_ones()).is_multiple_of(2);
-        let (_, value, _): (u8, Logic, Option<Logic>) = serde_json::from_str(&o.detail).unwrap();
+        let (_, value, _, _): (u8, Logic, Option<Logic>, Option<[Logic; 4]>) =
+            serde_json::from_str(&o.detail).unwrap();
         assert_eq!(value, if expected { Logic::One } else { Logic::Zero });
         prior = encoded;
         prior_dbi = dbi;

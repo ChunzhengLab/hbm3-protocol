@@ -2772,10 +2772,11 @@ impl ActPinSession {
                         if observation.kind == "ReadParityProduced"
                             && self.read_pc.contains_key(&observation.id)
                         {
-                            let (index, value, _): (
+                            let (index, value, _, _): (
                                 u8,
                                 crate::pins::Logic,
                                 Option<crate::pins::Logic>,
+                                Option<[crate::pins::Logic; 4]>,
                             ) = serde_json::from_str(&observation.detail)
                                 .map_err(|e| e.to_string())?;
                             self.output_queue

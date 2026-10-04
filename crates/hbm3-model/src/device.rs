@@ -5241,6 +5241,13 @@ impl Simulator {
             parity.expected.unwrap_or(crate::pins::Logic::X)
         };
         let received = parity.received.unwrap_or(crate::pins::Logic::X);
+        // The DBI bits received with this UI are input evidence an
+        // independent checker needs to recompute the WRITE parity.
+        let received_dbi = if write && plan.mode.mr0 & 2 != 0 {
+            Some(parity.dbi.unwrap_or([crate::pins::Logic::X; 4]))
+        } else {
+            None
+        };
         let sampling = parity.sampling.clone();
         self.contracts
             .fulfill(operation, index, SimTime(self.now))?;
@@ -5257,6 +5264,7 @@ impl Simulator {
                 index - 8,
                 expected,
                 if write { Some(received) } else { None },
+                received_dbi,
             ))
             .map_err(|e| e.to_string())?,
             None,

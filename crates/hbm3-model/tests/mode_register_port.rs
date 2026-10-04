@@ -301,6 +301,33 @@ fn set_keeps_inflight_read_snapshot_and_future_read_uses_new_latency() {
     }
 }
 #[test]
+fn update_between_a_command_first_edge_and_decode_is_indeterminate() {
+    // §13.5.13 / Table 134 note 14 define only commands after the update;
+    // a READ with first edge 42 CK decodes at 42.5 CK, across an UpdateWR at
+    // 42 CK + 145 fs. Its mode binding is undefined: nothing is committed.
+    let mut s = seed();
+    read(&mut s, 42 * CK, "straddle");
+    let mut at = 42 * CK + 1;
+    load(&mut s, &mut at, 0x10);
+    let mut bytes = image(&s);
+    bytes[2] = 12;
+    shift_image(&mut s, &mut at, bytes);
+    assert!(at < 42 * CK + CK / 2);
+    let error = issue(
+        &mut s,
+        at,
+        Command::TestPort {
+            event: PortEvent::Falling {
+                select_wir: false,
+                update: true,
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("first edge and decode"), "{error}");
+    assert_eq!(s.mode_register(2).unwrap(), Some(6));
+}
+#[test]
 fn update_is_atomic_and_indeterminate_defined_fields_do_not_commit() {
     for mode in 0..3 {
         let mut c = config();

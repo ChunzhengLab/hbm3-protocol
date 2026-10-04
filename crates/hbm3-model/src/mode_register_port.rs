@@ -86,6 +86,36 @@ impl Simulator {
             ..Default::default()
         };
         let mut decision = crate::decision::CommandDecision::new(at);
+        // §13.5.13 / Table 134 note 14 only order commands after the update
+        // (tUPDMRS). A CA command whose first edge is at or before the update
+        // but not yet decoded would decode across the mode change; JEDEC does
+        // not define which modes it binds, so the update is indeterminate.
+        for (_, event) in self.queue.iter() {
+            if let Event::Decode(issued) = event
+                && issued.start <= at
+                && !matches!(issued.command, Command::RowNop | Command::ColumnNop)
+            {
+                decision.blockers.push(crate::decision::Blocker {
+                    facts: vec![],
+                    status: crate::decision::DecisionStatus::Indeterminate,
+                    scope: crate::contracts::Scope::Channel,
+                    rule: crate::contracts::RuleRef::new(
+                        "WDR mode update across a CA command decode",
+                        "JESD238B.01 section 13.5.13; Table 134 note 14; SPEC MODE_REGISTER_DUMP_SET",
+                    ),
+                    at: SimTime(at),
+                    conditional_earliest_start: None,
+                    evidence: crate::decision::Evidence::References(vec![Cause::Command {
+                        operation: issued.id.clone(),
+                        start: SimTime(issued.start),
+                    }]),
+                    detail: format!(
+                        "MODE_REGISTER_DUMP_SET UpdateWR between the first edge and decode of {}; mode binding undefined",
+                        issued.id
+                    ),
+                });
+            }
+        }
         let bits = port.shifted_mode_registers();
         for address in 0..16 {
             // Whole RFU MR13 is Don't Care; MR10/12 require vendor semantics.

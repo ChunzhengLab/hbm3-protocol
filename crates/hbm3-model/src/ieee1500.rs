@@ -394,7 +394,7 @@ impl PortState {
         match self.instruction {
             Instruction::Bypass => self.bypass,
             Instruction::HbmReset => self.reset_shift,
-            Instruction::ChannelId { .. } => Logic::X,
+            Instruction::ChannelId { .. } => self.channel_id_shift,
             Instruction::Mbist { .. } => Logic::X,
             Instruction::DeviceId { .. } => self.device_id_shift[0],
             Instruction::ModeRegisterDumpSet { .. } => self.mode_register_shift[0],
@@ -705,7 +705,9 @@ impl PortState {
                         Instruction::ChannelId { channel_select }
                             if shift && chosen(channel_select) && !next.disabled =>
                         {
-                            next.serial_out = Logic::X; // Table 118 is write-only.
+                            // Section 13.3.2: a write-only WDR shifts out
+                            // its content (Table 118 has no capture).
+                            next.serial_out = next.channel_id_shift;
                             next.channel_id_shift = if input.known().is_some() {
                                 input
                             } else {

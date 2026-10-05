@@ -250,7 +250,11 @@ type Drives = BTreeMap<u64, Vec<PinDrive>>;
 /// edges 4..11, section 6.3.3.3) with the DQ released after the last beat's
 /// hold, and the controller WDQS train for READ (20 edges from
 /// T + (RL-2) tCK, section 6.3.3.2).
-fn encode(trace: &[Step], wl: u64, rl: u64, end: u64, v_seed: u64) -> Drives {
+/// The profile's tDQSS (Table 93), or the figures' nominal zero.
+fn dqss(config: &Config) -> i64 {
+    config.pin_timing.as_ref().map_or(0, |p| p.dqss_fs)
+}
+fn encode(trace: &[Step], wl: u64, rl: u64, dqss: i64, end: u64, v_seed: u64) -> Drives {
     let mut rng = Rng::new(v_seed);
     let mut e: BTreeMap<u64, BTreeMap<String, Logic>> = BTreeMap::new();
     let mut put = |at: u64, pin: String, v: Logic| {
@@ -272,6 +276,8 @@ fn encode(trace: &[Step], wl: u64, rl: u64, end: u64, v_seed: u64) -> Drives {
         for (i, levels) in column_edges(&step.command).into_iter().enumerate() {
             columns.insert(step.at + i as u64 * CK / 2, levels);
         }
+        // The controller drives WDQS tDQSS after the nominal edge; write
+        // data stays centred on those WDQS edges.
         let (pc, first, edges, data) = match step.command {
             Command::Write { bank, .. } | Command::WriteAuto { bank, .. } => {
                 (bank.pc, step.at + (wl - 1) * CK, 16, step.data)
@@ -281,6 +287,7 @@ fn encode(trace: &[Step], wl: u64, rl: u64, end: u64, v_seed: u64) -> Drives {
             }
             _ => continue,
         };
+        let first = first.checked_add_signed(dqss).unwrap();
         for i in 0..edges {
             let at = first + i * UI;
             put(at, format!("WDQS{pc}_t"), level(i % 2 == 0));
@@ -495,7 +502,13 @@ fn command_path(config: &Config, trace: &[Step], end: u64) -> Result<Projection,
         });
         if let Some(beats) = step.data {
             for (i, value) in beats.iter().enumerate() {
-                batch(&mut batches, step.at + wl * CK + i as u64 * UI)
+                // Samples are referenced to T + WL x tCK + tDQSS (Figure 40).
+                batch(
+                    &mut batches,
+                    (step.at + wl * CK + i as u64 * UI)
+                        .checked_add_signed(dqss(config))
+                        .unwrap(),
+                )
                     .writes
                     .push(WriteInput {
                         transfer: id.clone(),
@@ -540,6 +553,7 @@ fn pin_path(
         trace,
         config.write_latency.value,
         config.read_latency.value,
+        dqss(config),
         end + 4 * CK,
         v_seed,
     );
@@ -570,7 +584,7 @@ fn pin_path(
 
 /// Strobe edges the trace owes (sections 6.3.3.2/6.3.3.3, PL = 0): WRITE
 /// 16, READ 20, per PC; overlapping trains on one PC share edges.
-fn owed_edges(trace: &[Step], wl: u64, rl: u64) -> BTreeSet<(u8, u64)> {
+fn owed_edges(trace: &[Step], wl: u64, rl: u64, dqss: i64) -> BTreeSet<(u8, u64)> {
     let mut out = BTreeSet::new();
     for step in trace {
         let (pc, first, n) = match step.command {
@@ -582,6 +596,7 @@ fn owed_edges(trace: &[Step], wl: u64, rl: u64) -> BTreeSet<(u8, u64)> {
             }
             _ => continue,
         };
+        let first = first.checked_add_signed(dqss).unwrap();
         out.extend((0..n).map(|i| (pc, first + i * UI)));
     }
     out
@@ -615,7 +630,12 @@ fn assert_same(config: &Config, trace: &[Step], end: u64, label: &str) {
     // Physical-only obligations: every owed strobe edge was registered and
     // confirmed.
     let state = session.inspect_core();
-    let owed = owed_edges(trace, config.write_latency.value, config.read_latency.value);
+    let owed = owed_edges(
+        trace,
+        config.write_latency.value,
+        config.read_latency.value,
+        dqss(config),
+    );
     let registered: BTreeSet<(u8, u64)> = state
         .physical_edges
         .iter()
@@ -881,7 +901,91 @@ fn key(pc: u8, bank: u8) -> BankKey {
 #[test]
 fn dense_legal_combinations_agree() {
     let config = profile(include_str!("../../../profiles/synthetic.json"));
-    let trace = vec![
+    assert_same(&config, &dense_trace(), 80 * CK, "dense");
+}
+
+/// Nonzero Table 93 offsets: the controller's tDQSS at both signed limits
+/// MAX(-200 ps, -0.2 tCK) / MIN(200 ps, 0.2 tCK) (and inside), and a device
+/// tWDQS2DQ_O of 2.3 ns, more than two tCK. The logical result equals the
+/// command path, every owed WDQS edge is confirmed, the READ-to-WRITE
+/// turnaround at tRTW has no DQ contention, and RDQS/DQ leave the device
+/// WDQS + tWDQS2DQ_O after the WDQS edges that the controller drove.
+#[test]
+fn nonzero_strobe_offsets_keep_logical_results_and_move_read_outputs() {
+    for dqss in [200_000i64, 150_000, -200_000] {
+        let mut config = profile(include_str!("../../../profiles/synthetic.json"));
+        let evidence = |locator: &str| hbm3_model::config::Evidence {
+            kind: hbm3_model::config::EvidenceKind::Synthetic,
+            document: "mechanism-test".into(),
+            locator: locator.into(),
+        };
+        let fs = |value, locator: &str| hbm3_model::config::Parameter {
+            value,
+            unit: hbm3_model::config::Unit::Fs,
+            evidence: evidence(locator),
+        };
+        let od = 2_300_000;
+        config.pin_timing = Some(hbm3_model::config::PinTimingConfig {
+            dqss_fs: dqss,
+            dqss_evidence: evidence("controller tDQSS placement"),
+            read_output: fs(od, "tWDQS2DQ_O actual"),
+            read_output_min: fs(1_000_000, "tWDQS2DQ_O min"),
+            read_output_max: fs(2_400_000, "tWDQS2DQ_O max"),
+        });
+        let trace = dense_trace();
+        let label = format!("tDQSS {dqss} fs");
+        assert_same(&config, &trace, 80 * CK, &label);
+        let (_, mut session, contention) = pin_path(&config, &trace, 80 * CK, 7).unwrap();
+        assert_eq!(contention, 0, "{label}");
+        let outputs = session.drain_read_pins();
+        // READ on PC0 at 30 ns (RL 6): WDQS starts at 30 + 4 tCK + tDQSS;
+        // RDQS toggles from its fifth edge, data from its ninth (Figure 31).
+        let wdqs = (34 * CK).checked_add_signed(dqss).unwrap();
+        let rdqs_first = wdqs + 4 * UI + od;
+        let rising: Vec<u64> = outputs
+            .iter()
+            .filter(|(pc, v)| {
+                *pc == 0
+                    && v.at.0 > 30 * CK
+                    && v.pins["RDQS_t"].value == Logic::One
+                    && v.pins["RDQS_t"].changed_at == Some(v.at)
+            })
+            .map(|(_, v)| v.at.0)
+            .collect();
+        assert_eq!(rising.first(), Some(&rdqs_first), "{label}");
+        let data_first = wdqs + 8 * UI + od;
+        let first_beat = outputs
+            .iter()
+            .find(|(pc, v)| *pc == 0 && v.at.0 == data_first)
+            .unwrap_or_else(|| panic!("{label}: no output at {data_first}"));
+        // Column 1 of bank (0,0) holds write(16, .., seed 1); its beat 0.
+        let expected = trace
+            .iter()
+            .find(|s| s.at == 16 * CK && s.data.is_some())
+            .unwrap()
+            .data
+            .unwrap()[0];
+        for bit in 0..32 {
+            let pin = &first_beat.1.pins[&format!("DQ{bit}")];
+            assert!(pin.drivers.contains_key(&Driver::Device), "{label}");
+            assert_eq!(
+                pin.value,
+                if expected >> bit & 1 != 0 { Logic::One } else { Logic::Zero },
+                "{label} DQ{bit}"
+            );
+        }
+        // Before the offset nothing of this READ is on DQ yet.
+        assert!(
+            !outputs.iter().any(|(pc, v)| *pc == 0
+                && v.at.0 > 30 * CK + 6 * CK - CK
+                && v.at.0 < rdqs_first
+                && v.pins["RDQS_t"].changed_at == Some(v.at)),
+            "{label}"
+        );
+    }
+}
+fn dense_trace() -> Vec<Step> {
+    vec![
         step(
             2,
             Command::Activate {
@@ -942,9 +1046,9 @@ fn dense_legal_combinations_agree() {
             command: Command::Precharge { bank: key(1, 4) },
             data: None,
         },
-    ];
-    assert_same(&config, &trace, 80 * CK, "dense");
+    ]
 }
+
 
 /// REFab, REFpb, RFMab and RFMpb (Table 30) between data traffic, with
 /// activations first so RFM has activity counts to service (6.3.2.7).

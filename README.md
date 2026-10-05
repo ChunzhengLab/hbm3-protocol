@@ -95,7 +95,7 @@ cargo run -p hbm3-cli -- replay scenarios/basic-rw.jsonl --profile profiles/synt
 
 - **参数是 synthetic 的**。随附的 profile 只用于验证机制，不代表任何真实器件；模型输出不能作为器件合规的证明。
 - **真实器件 profile 尚未开放**：`kind: Device` 的 profile 目前会被拒绝，需要先补上速度档/MR 适用性与 strobe 偏移的校验。适配步骤见 [06](docs/guide/06-device-adaptation.md)。
-- **引脚层是数字模型**：采用名义的零 strobe 偏移与数字 setup/hold 窗口，不模拟电平、抖动、信号完整性或功耗。
+- **引脚层是数字模型**：strobe 偏移（tDQSS、tWDQS2DQ_O）由 profile 声明，未声明时为零；采用数字 setup/hold 窗口，不模拟电平、抖动、信号完整性或功耗。
 - **厂商内部内容保持未知**：ECC 算法、MBIST 引擎、自修复结果等由厂商定义的内容不会被虚构；需要时以外部输入提供（例如每次 READ 的 ECC 引擎结果）。
 - **命令行只覆盖单通道**；多通道通过 Rust API 使用。
 - 尚未完成的部分与待定的设计决策见 [07](docs/guide/07-open-items.md)。

@@ -233,6 +233,127 @@ pub struct ClockEpochConfig {
     pub periods_fs: Vec<u64>,
     pub evidence: Evidence,
 }
+/// Physical strobe offsets of the pin path (Table 93 WDQS-to-CK and read
+/// output timings; Figures 31/40). Absent, the pin path uses the nominal
+/// zero offsets of the figures (their notes call these illustrations).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinTimingConfig {
+    /// tDQSS the controller applies to WRITE and READ WDQS trains, signed:
+    /// MAX(-200 ps, -0.2 tCK) ..= MIN(200 ps, 0.2 tCK) in every declared epoch.
+    pub dqss_fs: i64,
+    pub dqss_evidence: Evidence,
+    /// tWDQS2DQ_O this device shows (RDQS and read data after WDQS), within
+    /// its declared range: 0.5..=2.5 ns, at most 1.5 ns wide (notes 33/35).
+    pub read_output: Parameter,
+    pub read_output_min: Parameter,
+    pub read_output_max: Parameter,
+}
+/// Table 93 tDQSS(max) = MIN(200 ps, 0.2 tCK); tDQSS(min) is its negative.
+pub fn dqss_limit_fs(ck_fs: u64) -> u64 {
+    (ck_fs / 5).min(200_000)
+}
+/// RU((tDQSS(max) + tWDQS2DQ_O(max)) / tCK): the output tail of tRDPDE and
+/// tRDMRS beyond RL + PL + 2 (Table 93).
+pub fn read_output_tail_cycles(ck_fs: u64, read_output_max_fs: u64) -> Result<u64> {
+    dqss_limit_fs(ck_fs)
+        .checked_add(read_output_max_fs)
+        .map(|v| v.div_ceil(ck_fs))
+        .ok_or_else(|| "read output tail overflow".into())
+}
+impl PinTimingConfig {
+    fn validate(&self, c: &Config) -> Result<()> {
+        if self.dqss_evidence.document.trim().is_empty()
+            || self.dqss_evidence.locator.trim().is_empty()
+            || (c.kind == ProfileKind::Device && self.dqss_evidence.kind == EvidenceKind::Synthetic)
+        {
+            return Err("pin_timing.dqss_fs requires concrete source evidence".into());
+        }
+        let (output, min, max) = (
+            &self.read_output,
+            &self.read_output_min,
+            &self.read_output_max,
+        );
+        for p in [output, min, max] {
+            validate_parameter(p, c.kind)?;
+            if p.unit != Unit::Fs {
+                return Err("pin_timing read output offsets require fs".into());
+            }
+        }
+        if min.value < 500_000
+            || max.value > 2_500_000
+            || min.value > output.value
+            || output.value > max.value
+            || max.value - min.value > 1_500_000
+        {
+            return Err(
+                "tWDQS2DQ_O must lie in min..=max within 0.5..=2.5 ns, at most 1.5 ns wide (Table 93 notes 33/35)"
+                    .into(),
+            );
+        }
+        let periods: Vec<u64> = c
+            .clock_epochs
+            .as_ref()
+            .map_or_else(|| vec![c.ck_period_fs], |e| e.periods_fs.clone());
+        for &ck in &periods {
+            if self.dqss_fs.unsigned_abs() > dqss_limit_fs(ck) {
+                return Err(format!(
+                    "tDQSS {} fs outside MAX(-200 ps, -0.2 tCK)..MIN(200 ps, 0.2 tCK) at tCK {ck} fs (Table 93)",
+                    self.dqss_fs
+                ));
+            }
+        }
+        // tRDPDE and tRDMRS end RU((tDQSS(max) + tWDQS2DQ_O(max)) / tCK)
+        // after RL + PL + 2: the configured tails must be that value at the
+        // profile's tCK and cover it at every other declared period.
+        let ck = c.ck_period_fs;
+        for (name, tail) in [
+            (
+                "power_down.read_tail_cycles",
+                c.power_down.as_ref().map(|p| p.read_tail_cycles.value),
+            ),
+            (
+                "data_parity.read_tail_cycles",
+                c.data_parity.as_ref().map(|p| p.read_tail_cycles.value),
+            ),
+        ] {
+            let Some(tail) = tail else { continue };
+            for &period in &periods {
+                let required = read_output_tail_cycles(period, max.value)?;
+                if tail < required || (period == ck && tail != required) {
+                    return Err(format!(
+                        "{name} = {tail} differs from RU((tDQSS(max) + tWDQS2DQ_O(max)) / tCK) = {required} at tCK {period} fs (Table 93 tRDPDE/tRDMRS)"
+                    ));
+                }
+            }
+        }
+        let rl = c.read_latency.value;
+        let wl = c.write_latency.value;
+        let tail = read_output_tail_cycles(ck, max.value)?;
+        if let Some(mrs) = &c.mrs {
+            let required = (rl + 2 + tail).checked_mul(ck).ok_or("tRDMRS overflow")?;
+            if mrs.read_to_mrs.value < required {
+                return Err(format!(
+                    "mrs.read_to_mrs below (RL + 2 + RU((tDQSS(max) + tWDQS2DQ_O(max)) / tCK)) tCK = {required} fs (Table 93 tRDMRS, PL 0)"
+                ));
+            }
+        }
+        // Table 93 note 18: tRTW(min) = RU((RL + BL/4 - WL + 0.5) tCK +
+        // tWDQS2DQ_O(max) - tWDQS2DQ_I(min)). The pin path samples write data
+        // on the WDQS edges themselves (trained tWDQS2DQ_I = 0).
+        let span = (2 * (rl + 2) * ck + max.value * 2).saturating_sub(2 * wl * ck) + ck;
+        let required = span.div_ceil(2 * ck) * ck;
+        if let Some(rtw) = c.timings.get(&Timing::Rtw)
+            && rtw.value < required
+        {
+            return Err(format!(
+                "Rtw {} fs below Table 93 note 18 turnaround {required} fs with tWDQS2DQ_O(max) and tWDQS2DQ_I = 0",
+                rtw.value
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PowerDownConfig {
@@ -377,6 +498,8 @@ pub struct Config {
     pub device_identity: Option<crate::device_id::DeviceIdentity>,
     #[serde(default)]
     pub clock_epochs: Option<ClockEpochConfig>,
+    #[serde(default)]
+    pub pin_timing: Option<PinTimingConfig>,
     pub schema: String,
     pub standard: String,
     pub source_sha256: String,
@@ -1090,6 +1213,9 @@ impl Config {
             {
                 return Err("power-down timings below Table 93 minima".into());
             }
+        }
+        if let Some(pin) = &self.pin_timing {
+            pin.validate(&self)?;
         }
         if let Some(wsp) = &self.wsp {
             if !self.features.iter().any(|f| f == "mbist") {

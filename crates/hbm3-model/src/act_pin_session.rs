@@ -202,10 +202,13 @@ impl ActPinSession {
         hold: SimDuration,
         source: String,
     ) -> Result<Self> {
+        // Table 93 tDQSS: the profile's declared controller offset, or the
+        // figures' nominal zero.
+        let dqss_fs = config.raw().pin_timing.as_ref().map_or(0, |p| p.dqss_fs);
         let contract = crate::write_strobe::WriteStrobeConfig {
             ck: SimDuration(config.raw().ck_period_fs),
             wl: config.raw().write_latency.value,
-            dqss_fs: 0,
+            dqss_fs,
             setup,
             hold,
             source: source.clone(),
@@ -228,11 +231,14 @@ impl ActPinSession {
         hold: SimDuration,
         source: String,
     ) -> Result<Self> {
+        // Table 93 tDQSS and tWDQS2DQ_O; without pin_timing the figures'
+        // nominal zero offsets.
+        let pin = config.raw().pin_timing.as_ref();
         let read = crate::read_strobe::ReadStrobeConfig {
             ck: SimDuration(config.raw().ck_period_fs),
             rl: config.raw().read_latency.value,
-            dqss_fs: 0,
-            output_delay: SimDuration(0),
+            dqss_fs: pin.map_or(0, |p| p.dqss_fs),
+            output_delay: SimDuration(pin.map_or(0, |p| p.read_output.value)),
             data_skew: SimDuration(0),
             release_delay: SimDuration(0),
         };
@@ -919,6 +925,21 @@ impl ActPinSession {
     }
     pub fn bank(&self, bank: BankKey) -> BankState {
         self.core.bank(bank)
+    }
+    /// Maps a core READ output time to its pin time: tDQSS + tWDQS2DQ_O +
+    /// data skew of the read strobe contract (zero without one).
+    fn read_output_shift(&self) -> Result<impl Fn(SimTime) -> Result<SimTime> + use<>> {
+        let shift = self.read_config.as_ref().map_or(Ok(0i64), |c| {
+            i64::try_from(c.output_delay.0 + c.data_skew.0)
+                .ok()
+                .and_then(|v| v.checked_add(c.dqss_fs))
+                .ok_or("READ output offset overflow")
+        })?;
+        Ok(move |at: SimTime| {
+            at.0.checked_add_signed(shift)
+                .map(SimTime)
+                .ok_or_else(|| "READ output time overflow".to_string())
+        })
     }
     pub fn drain_read_pins(&mut self) -> Vec<(u8, crate::read_pins::ReadPinSnapshot)> {
         std::mem::take(&mut self.output_snapshots)
@@ -2339,7 +2360,22 @@ impl ActPinSession {
                                     .actions[pc]
                                     .push(crate::read_pins::ReadPinAction::ResetHistory);
                             }
-                            if self.core.physical_read_pending(pc as u8, at) {
+                            // The WRITE's own WDQS train starts at T + (WL - 1)
+                            // x tCK + tDQSS; a READ whose WDQS edges or device
+                            // outputs (tWDQS2DQ_O later) still run then would
+                            // share the strobe receiver. DQ direction itself is
+                            // judged by bus contention.
+                            let first_wdqs = command
+                                .start_rise
+                                .0
+                                .checked_add(
+                                    (config.wl - 1)
+                                        .checked_mul(config.ck.0)
+                                        .ok_or("WL overflow")?,
+                                )
+                                .and_then(|t| t.checked_add_signed(config.dqss_fs))
+                                .ok_or("WRITE strobe time overflow")?;
+                            if self.core.physical_read_pending(pc as u8, SimTime(first_wdqs)) {
                                 return Err("WRITE overlaps READ strobe train".into());
                             }
                             if let Some(receiver) = &mut self.write_receivers[pc] {
@@ -2760,12 +2796,16 @@ impl ActPinSession {
                     || self.core.config().raw().power_down.is_some()
                     || self.core.config().raw().self_refresh.is_some()
                 {
+                    // Core READ beats are logical (nominal times); on the pins
+                    // they follow the actual WDQS (tDQSS) and the device's
+                    // tWDQS2DQ_O, so the strobe output events sit that much later.
+                    let shift = self.read_output_shift()?;
                     for observation in observations {
                         if observation.kind == "ReadBeatProduced"
                             && self.read_pc.contains_key(&observation.id)
                         {
                             self.output_queue
-                                .entry(observation.at)
+                                .entry(shift(observation.at)?)
                                 .or_default()
                                 .supplied_data
                                 .insert(
@@ -2787,7 +2827,7 @@ impl ActPinSession {
                             ) = serde_json::from_str(&observation.detail)
                                 .map_err(|e| e.to_string())?;
                             self.output_queue
-                                .entry(observation.at)
+                                .entry(shift(observation.at)?)
                                 .or_default()
                                 .supplied_parity
                                 .insert((observation.id.clone(), index), value);
@@ -2801,7 +2841,10 @@ impl ActPinSession {
                             if output.pc > 1 {
                                 return Err("invalid SEV PC".into());
                             }
-                            self.output_queue.entry(observation.at).or_default().actions
+                            self.output_queue
+                                .entry(shift(observation.at)?)
+                                .or_default()
+                                .actions
                                 [usize::from(output.pc)]
                             .push(crate::read_pins::ReadPinAction::Severity(output.value));
                         }

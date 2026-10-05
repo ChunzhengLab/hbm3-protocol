@@ -93,3 +93,108 @@ fn vcd_cannot_overwrite_scenario() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("overwrite an input"));
     assert_eq!(before, fs::read(scenario).unwrap());
 }
+/// Nonzero Table 93 offsets from the profile: the controller drives WDQS
+/// tDQSS = 150 ps late, the device answers tWDQS2DQ_O = 2.3 ns after it, so
+/// the first READ beat (100) leaves the pins at 36 + 0.15 + 2.3 ns. The
+/// logical beats are those of the nominal fixture; the raw input replays to
+/// the same trace bytes.
+#[test]
+fn offsets_profile_moves_read_outputs_in_vcd_and_replays_exactly() {
+    let scenario = model().join("scenarios/pin-offsets-rw.jsonl");
+    let profile = model().join("profiles/synthetic-pin-offsets.json");
+    let dir = std::env::temp_dir().join(format!("hbm3-offsets-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let vcd = dir.join("offsets.vcd");
+    let trace = dir.join("trace.jsonl");
+    let a = Command::new(env!("CARGO_BIN_EXE_hbm3"))
+        .arg("run-pins")
+        .arg(&scenario)
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--vcd")
+        .arg(&vcd)
+        .output()
+        .unwrap();
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    let rows: Vec<serde_json::Value> = String::from_utf8(a.stdout.clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.last().unwrap()["success"], true);
+    let beats: Vec<_> = rows
+        .iter()
+        .filter(|r| r["event"]["kind"] == "ReadBeatProduced")
+        .collect();
+    assert_eq!(beats.len(), 16);
+    for base in [100u64, 200] {
+        for i in 0..8 {
+            assert!(
+                beats
+                    .iter()
+                    .any(|r| r["event"]["beat"]["value"] == base + i)
+            );
+        }
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r["event"]["kind"] == "DataBusContention")
+    );
+    let wave = fs::read_to_string(&vcd).unwrap();
+    assert!(wave.contains("#38450000\nb00000000000000000000000001100100 d0"));
+    assert!(!wave.contains("#36000000\nb00000000000000000000000001100100 d0"));
+    fs::write(&trace, &a.stdout).unwrap();
+    let replay = Command::new(env!("CARGO_BIN_EXE_hbm3"))
+        .arg("replay")
+        .arg(&scenario)
+        .arg("--profile")
+        .arg(&profile)
+        .arg("--expect")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(result["verified"], true);
+    fs::remove_dir_all(dir).unwrap();
+}
+/// With nonzero offsets a missing WDQS edge still fails its obligation: drop
+/// one READ WDQS edge of PC0 (the controller drives it tDQSS late) and the
+/// run fails at that edge instead of producing read data.
+#[test]
+fn offsets_profile_still_fails_a_missing_wdqs_edge() {
+    let scenario = model().join("scenarios/pin-offsets-rw.jsonl");
+    let profile = model().join("profiles/synthetic-pin-offsets.json");
+    let text = fs::read_to_string(scenario).unwrap();
+    // The PC0 READ train's fifth edge: 34 ns + 150 ps + 4 x 250 ps.
+    let dropped = 34_000_000u64 + 150_000 + 4 * 250_000;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["at"].as_u64() == Some(dropped) {
+            v["drives"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|d| !d["pin"].as_str().unwrap().starts_with("WDQS0_"));
+        }
+        lines.push(serde_json::to_string(&v).unwrap());
+    }
+    let temporary =
+        std::env::temp_dir().join(format!("hbm3-offsets-missing-{}.jsonl", std::process::id()));
+    fs::write(&temporary, lines.join("\n")).unwrap();
+    let r = Command::new(env!("CARGO_BIN_EXE_hbm3"))
+        .arg("run-pins")
+        .arg(&temporary)
+        .arg("--profile")
+        .arg(&profile)
+        .output()
+        .unwrap();
+    fs::remove_file(temporary).unwrap();
+    assert!(!r.status.success());
+    let stderr = String::from_utf8_lossy(&r.stderr);
+    assert!(stderr.contains("missing READ WDQS edge"), "{stderr}");
+    let text = String::from_utf8(r.stdout).unwrap();
+    let end: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(end["success"], false);
+}

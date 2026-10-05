@@ -335,7 +335,41 @@
       "kind": "Synthetic",
       "document": "mechanism-test",
       "locator": "clock epoch fixture; declared controller CK periods, not a speed bin"
-    }
+    },
+    "latency_ranges": [
+      {
+        "period_fs": 2000000,
+        "read_latency": [
+          4,
+          20
+        ],
+        "write_latency": [
+          4,
+          10
+        ],
+        "evidence": {
+          "kind": "Synthetic",
+          "document": "mechanism-test",
+          "locator": "synthetic speed-bin placeholder for the 2 ns epoch; not device data"
+        }
+      },
+      {
+        "period_fs": 8000000,
+        "read_latency": [
+          4,
+          10
+        ],
+        "write_latency": [
+          4,
+          8
+        ],
+        "evidence": {
+          "kind": "Synthetic",
+          "document": "mechanism-test",
+          "locator": "synthetic speed-bin placeholder for the 8 ns epoch; not device data"
+        }
+      }
+    ]
   },
   "mrs": {
     "mrd": {

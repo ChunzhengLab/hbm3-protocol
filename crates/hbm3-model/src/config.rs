@@ -232,6 +232,20 @@ impl PowerDownConfig {
 pub struct ClockEpochConfig {
     pub periods_fs: Vec<u64>,
     pub evidence: Evidence,
+    /// Speed-bin data (vendor): the RL/WL codes valid at each declared
+    /// period. After a frequency change the current MR configuration is
+    /// applicable only where declared (section 6.5); see SPEC section 6.
+    #[serde(default)]
+    pub latency_ranges: Vec<LatencyRange>,
+}
+/// Inclusive MR2 RL and MR1 WL ranges a device supports at one CK period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatencyRange {
+    pub period_fs: u64,
+    pub read_latency: [u64; 2],
+    pub write_latency: [u64; 2],
+    pub evidence: Evidence,
 }
 /// Physical strobe offsets of the pin path (Table 93 WDQS-to-CK and read
 /// output timings; Figures 31/40). Absent, the pin path uses the nominal
@@ -510,6 +524,12 @@ pub struct Config {
     /// for the profile's initial epoch; set by a clock epoch change.
     #[serde(default)]
     pub ck_origin_fs: u64,
+    /// The profile's own tCK once a clock epoch moved to another period;
+    /// its initial AP cycle fields are checked there, and their fit at the
+    /// current tCK is judged per command (SPEC section 6). Kept in
+    /// snapshots (bincode needs every field); a profile file leaves it out.
+    #[serde(default)]
+    pub profile_ck_fs: Option<u64>,
     pub read_latency: Parameter,
     pub write_latency: Parameter,
     pub timings: BTreeMap<Timing, Parameter>,
@@ -617,6 +637,40 @@ impl Config {
             return Err(
                 "clock_epochs requires sourced quarter-fs periods including ck_period_fs".into(),
             );
+        }
+        // A phase-only restart keeps the profile's own period, which needs
+        // no clock_epochs declaration.
+        if self.profile_ck_fs.is_some_and(|p| {
+            p != self.ck_period_fs
+                && self
+                    .clock_epochs
+                    .as_ref()
+                    .is_none_or(|e| !e.periods_fs.contains(&p))
+        }) {
+            return Err("profile_ck_fs must be a declared clock_epochs period".into());
+        }
+        if let Some(epochs) = &self.clock_epochs {
+            let mut seen = std::collections::BTreeSet::new();
+            for range in &epochs.latency_ranges {
+                let [rl_min, rl_max] = range.read_latency;
+                let [wl_min, wl_max] = range.write_latency;
+                if !epochs.periods_fs.contains(&range.period_fs)
+                    || !seen.insert(range.period_fs)
+                    || !(4..=90).contains(&rl_min)
+                    || !(rl_min..=90).contains(&rl_max)
+                    || !(4..=19).contains(&wl_min)
+                    || !(wl_min..=19).contains(&wl_max)
+                    || range.evidence.document.trim().is_empty()
+                    || range.evidence.locator.trim().is_empty()
+                    || (self.kind == ProfileKind::Device
+                        && range.evidence.kind != EvidenceKind::Vendor)
+                {
+                    return Err(
+                        "clock_epochs.latency_ranges: one sourced entry per declared period with RL within 4..=90 and WL within 4..=19 (Tables 12/13)"
+                            .into(),
+                    );
+                }
+            }
         }
         if self.input_mode != InputMode::Command
             || self.features.iter().any(|f| {
@@ -884,17 +938,24 @@ impl Config {
             );
         }
         if let Some(ap) = &self.auto_precharge {
+            let profile_ck = self.profile_ck_fs.unwrap_or(ck);
             for (cycles, timing) in [
                 (ap.ras_cycles, Timing::Ras),
                 (ap.rtp_cycles, Timing::Rtp),
                 (ap.wr_cycles, Timing::Wr),
             ] {
+                // tRTP is itself in cycles; tWR/tRAS are times.
+                let bound = if timing == Timing::Rtp {
+                    timings[&timing].0 / ck * profile_ck
+                } else {
+                    timings[&timing].0
+                };
                 if cycles == 0
                     || cycles > 63
                     || cycles
-                        .checked_mul(ck)
+                        .checked_mul(profile_ck)
                         .ok_or("AP cycle conversion overflow")?
-                        < timings[&timing].0
+                        < bound
                 {
                     return Err("AP MR cycles below AC minimum or outside supported range".into());
                 }
@@ -1265,6 +1326,7 @@ impl ValidatedConfig {
             ));
         }
         let mut raw = self.raw.clone();
+        raw.profile_ck_fs = Some(raw.profile_ck_fs.unwrap_or(raw.ck_period_fs));
         raw.ck_period_fs = period_fs;
         raw.ck_origin_fs = origin_fs;
         raw.validate()

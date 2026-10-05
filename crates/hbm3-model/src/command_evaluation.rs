@@ -470,6 +470,7 @@ impl Simulator {
         self.assess_lifecycle(issued, &mut out);
         self.assess_bus(issued, !forecast, &mut out)?;
         self.assess_power(issued, &mut out)?;
+        self.assess_latency_applicability(issued, automatic, &mut out)?;
         out.timing = self.assess_intervals(
             issued,
             &self.history,
@@ -1181,6 +1182,96 @@ impl Simulator {
         Ok(())
     }
 
+    /// Section 6.5: after a frequency change the MR configuration must suit
+    /// the new tCK. RL/WL are applicable only where the profile declares the
+    /// speed-bin range for this period; the profile's own period keeps its
+    /// configured latencies unless a range is declared for it. AP cycle
+    /// fields must still cover tWR/tRAS at this tCK (Tables 14/15, 93).
+    /// Undeclared applicability is Indeterminate; a known misfit needs MRS.
+    /// `automatic`: the column command carries AP (queries normalize
+    /// RDA/WRA to READ/WRITE and pass AP separately).
+    pub(super) fn assess_latency_applicability(
+        &self,
+        issued: &Issued,
+        automatic: bool,
+        out: &mut CommandDecision,
+    ) -> Result<()> {
+        let (read, auto) = match issued.command {
+            Command::Read { .. } => (true, automatic),
+            Command::ReadAuto { .. } => (true, true),
+            Command::Write { .. } => (false, automatic),
+            Command::WriteAuto { .. } => (false, true),
+            _ => return Ok(()),
+        };
+        let ck = self.ck();
+        let source = "JESD238B.01 sections 6.3.4.2, 6.5; Tables 12-16, 93; profile clock_epochs.latency_ranges";
+        let (latency, name, register) = if read {
+            (issued.read_latency, "RL", 2)
+        } else {
+            (issued.write_latency, "WL", 1)
+        };
+        let declared = self
+            .config
+            .raw()
+            .clock_epochs
+            .as_ref()
+            .and_then(|e| e.latency_ranges.iter().find(|r| r.period_fs == ck));
+        match declared {
+            Some(range) => {
+                let [min, max] = if read {
+                    range.read_latency
+                } else {
+                    range.write_latency
+                };
+                if !(min..=max).contains(&latency) {
+                    gate(
+                        out,
+                        S::NeedsAction,
+                        "MR latency applicability",
+                        source,
+                        None,
+                        format!(
+                            "{name} {latency} outside the declared {min}..={max} at tCK {ck} fs; reprogram with MRS"
+                        ),
+                        vec![self.source_cause(StateSubject::Mode(register))],
+                    );
+                }
+            }
+            None if self.config.raw().profile_ck_fs.is_some_and(|p| p != ck) => gate(
+                out,
+                S::Indeterminate,
+                "MR latency applicability",
+                source,
+                None,
+                format!(
+                    "{name} {latency} at tCK {ck} fs: the profile declares no speed-bin range for this period"
+                ),
+                vec![self.source_cause(StateSubject::Mode(register))],
+            ),
+            None => {}
+        }
+        if auto {
+            let mut fields = vec![(4u8, issued.ap_ras, Timing::Ras, "MR4 RAS")];
+            if !read {
+                fields.push((3, issued.ap_wr, Timing::Wr, "MR3 WR"));
+            }
+            for (register, cycles, timing, name) in fields {
+                let bound = self.config.timing(timing)?.0;
+                if cycles.checked_mul(ck).ok_or("MR duration overflow")? < bound {
+                    gate(
+                        out,
+                        S::NeedsAction,
+                        "MR latency applicability",
+                        source,
+                        None,
+                        format!("{name} {cycles} x tCK {ck} fs below {timing:?} {bound} fs; reprogram with MRS"),
+                        vec![self.source_cause(StateSubject::Mode(register))],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn assess_power(&self, issued: &Issued, out: &mut CommandDecision) -> Result<()> {
         out.coverage.evaluated_domains.push(Domain::Power);
         let command = &issued.command;

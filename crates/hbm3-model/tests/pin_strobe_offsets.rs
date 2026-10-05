@@ -61,6 +61,7 @@ fn tdqss_limits_follow_tck_at_every_declared_period() {
         c.clock_epochs = Some(ClockEpochConfig {
             periods_fs: vec![NS, 800 * PS],
             evidence: evidence("declared periods"),
+            latency_ranges: vec![],
         });
         c.pin_timing = Some(pin(dqss, 2 * NS, NS, 2 * NS));
         assert_eq!(c.validate().is_ok(), ok, "{dqss}");

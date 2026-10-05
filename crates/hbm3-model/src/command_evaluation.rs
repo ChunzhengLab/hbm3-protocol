@@ -1029,6 +1029,19 @@ impl Simulator {
         // Perceived RNOP changes effects, not the received opcode's edge rule.
         let received = issued.received_command.as_ref().unwrap_or(&issued.command);
         let grid = self.command_grid(received);
+        // A stopped CK carries no edge to register any command (SPEC section 6).
+        if !self.clock_edges.running_at(issued.start) {
+            gate(
+                out,
+                S::NeedsAction,
+                "CK running",
+                "JESD238B.01 sections 6.3.4.1/6.3.4.2; SPEC section 6 clock epochs",
+                None,
+                "CK stopped: restart it before issuing commands",
+                vec![Cause::Fact(self.lifecycle.configuration_origin())],
+            );
+            return Ok(());
+        }
         if !self.grid().on(issued.start, grid) {
             gate(
                 out,

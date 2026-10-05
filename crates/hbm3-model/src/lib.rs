@@ -5,6 +5,7 @@ pub mod types;
 pub type Result<T> = std::result::Result<T, String>;
 pub mod ca_parity;
 pub mod clock;
+pub mod clock_edges;
 mod column_plan;
 pub mod config;
 pub mod contracts;

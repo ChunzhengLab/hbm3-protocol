@@ -19,7 +19,7 @@ pub(crate) fn events(
     id: &str,
     start: u64,
     command: &Command,
-    ck: u64,
+    activation: u64,
     targets: &[BankKey],
 ) -> Result<Vec<TimingEvent>> {
     let kind = match command {
@@ -44,11 +44,8 @@ pub(crate) fn events(
             );
         }
     };
-    let at = SimTime(if kind == K::Activate {
-        start.checked_add(ck).ok_or("time overflow")?
-    } else {
-        start
-    });
+    // An ACT activates at the rising edge after its first one.
+    let at = SimTime(if kind == K::Activate { activation } else { start });
     let fallback = [BankKey {
         pc: 0,
         sid: 0,

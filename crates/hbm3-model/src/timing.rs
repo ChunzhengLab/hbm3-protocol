@@ -153,6 +153,31 @@ pub fn evaluate(
     history: &[TimingEvent],
     event: &TimingEvent,
 ) -> Result<Assessment> {
+    evaluate_with_clock(rules, history, event, None)
+}
+impl Rule {
+    /// A minimum interval whose profile parameter is given in CK cycles
+    /// requires that many valid CK cycles (Table 93 nCK), not elapsed time.
+    pub fn cycle_count(&self) -> Option<u64> {
+        let Operator::MinimumInterval { .. } = self.operator else {
+            return None;
+        };
+        self.parameters
+            .first()
+            .filter(|p| p.unit == crate::config::Unit::CkCycles)
+            .map(|p| p.value)
+    }
+}
+/// As `evaluate`, with the device's valid CK runs: a cycle-counted interval
+/// ends at its reference's `n`-th same-phase tick that CK actually carries
+/// (SPEC section 6; design decision #3); a time interval keeps physical
+/// elapsed time. Without `clock`, CK is taken as one continuous epoch.
+pub fn evaluate_with_clock(
+    rules: &[Rule],
+    history: &[TimingEvent],
+    event: &TimingEvent,
+    clock: Option<&crate::clock_edges::ClockEdges>,
+) -> Result<Assessment> {
     let mut out = Assessment::default();
     for rule in rules {
         let (references, required, violation) = match &rule.operator {
@@ -168,7 +193,17 @@ pub fn evaluate(
                     .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
                 let references: Vec<_> = previous.into_iter().cloned().collect();
                 let violation = if let Some(previous) = previous {
-                    let earliest = previous.at.checked_add(*minimum)?;
+                    let earliest = match (rule.cycle_count(), clock) {
+                        // A stopped CK supplies no more ticks: the stop
+                        // itself is the only known lower bound.
+                        (Some(n), Some(clock)) => SimTime(
+                            match clock.after_ticks(previous.at.0, n)? {
+                                Some(t) => t,
+                                None => clock.stopped().unwrap_or(previous.at.0).max(event.at.0 + 1),
+                            },
+                        ),
+                        _ => previous.at.checked_add(*minimum)?,
+                    };
                     (event.at < earliest).then(|| Violation {
                         parameters: rule.parameters.clone(),
                         facts: vec![],
@@ -177,7 +212,7 @@ pub fn evaluate(
                         event_id: event.id.clone(),
                         reference_ids: vec![previous.id.clone()],
                         actual_fs: event.at.0.saturating_sub(previous.at.0),
-                        required_fs: minimum.0,
+                        required_fs: earliest.0 - previous.at.0,
                         earliest,
                         scope: event.scope,
                         candidate_at: event.at,

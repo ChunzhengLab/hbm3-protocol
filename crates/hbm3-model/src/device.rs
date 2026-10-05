@@ -194,6 +194,8 @@ pub struct Inspection {
     pub mode_registers: Vec<Option<u8>>,
     pub self_refresh: bool,
     pub power_down: bool,
+    /// Valid CK runs still within retention (SPEC section 6 clock epochs).
+    pub clock_runs: Vec<crate::clock_edges::Segment>,
     pub last_violation: Option<Observation>,
     pub operations: Vec<OperationPlan>,
     pub control_facts: Vec<crate::contracts::ControlFact>,
@@ -281,6 +283,14 @@ enum Event {
     ClockEpoch {
         origin: u64,
         period_fs: u64,
+    },
+    /// CK carries no edge from `end` on until a new epoch starts.
+    ClockStop {
+        end: u64,
+        /// Reported by the pin monitor, which already judged the level and
+        /// the stop permission edge by edge.
+        #[serde(default)]
+        observed: bool,
     },
     DerrBoundary,
     RefreshAudit,
@@ -495,6 +505,8 @@ pub struct Simulator {
     power_down_exit_ck: Option<u64>,
     #[serde(default)]
     self_refresh_exit_ck: Option<u64>,
+    /// Valid CK runs: cycle-counted intervals count their actual edges.
+    clock_edges: crate::clock_edges::ClockEdges,
 }
 impl Simulator {
     fn rfm_level(&self) -> u8 {
@@ -575,6 +587,11 @@ impl Simulator {
         if config.raw().ecs.is_some() {
             test_port.set_ecs_log(crate::ecs::EcsState::new().bits(supported_sids));
         }
+        let clock_edges = crate::clock_edges::ClockEdges::new(
+            config.raw().ck_origin_fs,
+            config.raw().ck_period_fs,
+        )
+        .expect("validated CK period");
         let mut simulator = Self {
             raa: Default::default(),
             read_dbi: Default::default(),
@@ -636,6 +653,7 @@ impl Simulator {
             low_power_restart: None,
             power_down_exit_ck: None,
             self_refresh_exit_ck: None,
+            clock_edges,
         };
         // Resources each bank reports before any hard repair (Table 130);
         // a vendor value, so only a declared profile makes it known.
@@ -807,10 +825,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-23\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-24\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-23\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-24\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -904,6 +922,7 @@ impl Simulator {
                 .collect(),
             self_refresh: self.self_refresh_entered.is_some(),
             power_down: self.power_down_entered.is_some(),
+            clock_runs: self.clock_edges.segments().to_vec(),
             last_violation: self.last_violation.clone(),
             operations: self.contracts.plans().cloned().collect(),
             control_facts: self.contracts.control_facts().cloned().collect(),
@@ -956,6 +975,21 @@ impl Simulator {
     }
     fn grid(&self) -> crate::config::CkGrid {
         self.config.raw().ck_grid()
+    }
+    /// The rising edge after a command's first edge (an ACT's actual
+    /// activation), in the run that carried the command: an accepted ACT
+    /// keeps its own epoch's tCK.
+    fn next_rising(&self, start: u64) -> Result<u64> {
+        let grid = self.grid();
+        let start_rising = if self.clock_edges.running_at(start) {
+            self.clock_edges.after_ticks(start, 1)?
+        } else {
+            None
+        };
+        match start_rising {
+            Some(t) => Ok(t),
+            None => Self::add(start, grid.ck),
+        }
     }
     fn delay(&self, t: Timing) -> Result<u64> {
         Ok(self.config.timing(t)?.0)
@@ -1262,9 +1296,10 @@ impl Simulator {
     /// (MinimumInterval/RollingCount, CA-parity disable window); a command's own
     /// events trail its start by at most its latency, AP and recovery cycles
     /// (RL ≤ 90 nCK, WL ≤ 19, PL ≤ 4, BL/4, RAS ≤ 63), bounded here by 256 nCK.
-    fn retention_horizon(&self) -> Result<u64> {
+    fn retention_horizon(&self) -> Result<(u64, u64)> {
         use crate::timing::Operator;
         let mut span = 0u64;
+        let mut cycles = 0u64;
         for family in [
             crate::timing_bindings::Family::Core,
             crate::timing_bindings::Family::Mrs,
@@ -1281,12 +1316,15 @@ impl Simulator {
                     Operator::MinimumInterval { minimum, .. } => minimum.0,
                     Operator::RollingCount { window, .. } => window.0,
                 });
+                cycles = cycles.max(rule.cycle_count().unwrap_or(0));
             }
         }
-        self.ck()
+        let time = self
+            .ck()
             .checked_mul(256)
             .and_then(|margin| span.checked_add(margin))
-            .ok_or_else(|| "retention horizon overflow".into())
+            .ok_or("retention horizon overflow")?;
+        Ok((time, cycles.checked_add(256).ok_or("retention horizon overflow")?))
     }
     /// Keep only state that a later decision can consult: commands inside the
     /// horizon plus the latest ACT of each bank (it anchors the open row for
@@ -1294,10 +1332,16 @@ impl Simulator {
     /// active, dominant, current state sources, recent, or their dependencies.
     /// Retired entries leave bounded causal summaries in the ledger.
     fn retain_bounded(&mut self) -> Result<()> {
-        let horizon = self.retention_horizon()?;
-        let Some(cut) = self.now.checked_sub(horizon) else {
+        let (horizon, cycles) = self.retention_horizon()?;
+        let Some(time_cut) = self.now.checked_sub(horizon) else {
             return Ok(());
         };
+        // Cycle-counted intervals span valid edges, not time: a stopped CK
+        // stretches them, so keep what the last `cycles` edges can reach.
+        let Some(edge_cut) = self.clock_edges.before_rising(self.now, cycles) else {
+            return Ok(());
+        };
+        let cut = time_cut.min(edge_cut);
         let mut latest_act = BTreeMap::<BankKey, usize>::new();
         for (index, issued) in self.history.iter().enumerate() {
             if let Command::Activate { bank, .. } = issued.command {
@@ -1318,6 +1362,7 @@ impl Simulator {
         self.batches.retain(|at| *at >= cut);
         self.slots.retain(|(_, at), _| *at >= cut);
         self.mrs_windows.retain(|at| *at >= cut);
+        self.clock_edges.compact(cut);
         Ok(())
     }
     /// Measurable retained state live sizes and retired summaries.
@@ -1388,6 +1433,40 @@ impl Simulator {
     /// input; whether the new epoch is legal is decided when it executes.
     pub fn start_clock_epoch(&mut self, at: SimTime, period_fs: u64) -> Result<()> {
         self.enqueue_clock_epoch(at, at, period_fs)
+    }
+    /// The controller stops CK: no edge occurs at or after `end`, the first
+    /// edge it omits (command-level ideal clock; without this declaration CK
+    /// keeps running until a new epoch starts). Legal once CK may stop after
+    /// a low-power entry; power-down must rest at CK_t LOW, so its `end` is a
+    /// rising edge (Table 40); in self refresh CK is Don't Care (Table 41).
+    pub fn stop_clock(&mut self, end: SimTime) -> Result<()> {
+        if !self.grid().on(end.0, self.ck() / 2) {
+            return Err("CK stop must name an edge of the current epoch".into());
+        }
+        self.enqueue_clock_stop(end, end, false)
+    }
+    /// A valid CK run that carries no edge from `end` on, known at `at` (the
+    /// pin monitor learns it once the edge is overdue or a new run began).
+    pub(crate) fn enqueue_clock_stop(
+        &mut self,
+        at: SimTime,
+        end: SimTime,
+        observed: bool,
+    ) -> Result<()> {
+        if self.stopped || self.closed.is_some_and(|t| at.0 <= t) || end > at {
+            return Err(
+                "clock stop at closed frontier, after its detection or in a stopped session"
+                    .into(),
+            );
+        }
+        self.schedule(
+            at.0,
+            Region::Sample,
+            Event::ClockStop {
+                end: end.0,
+                observed,
+            },
+        )
     }
     /// A clock epoch with rising-edge reference `origin`, known at `at` (the
     /// pin path learns a restart's period at its first falling edge).
@@ -1530,7 +1609,8 @@ impl Simulator {
     fn execute_clock_epoch(&mut self, origin: u64, period_fs: u64) -> Result<()> {
         let from = self.ck();
         let grid = self.grid();
-        if period_fs == from && grid.rising(origin) {
+        // The same grid continues a running CK; after a stop it is a restart.
+        if period_fs == from && grid.rising(origin) && self.clock_edges.stopped().is_none() {
             return Ok(());
         }
         let permitted = self.clock_stop_permitted_after()?;
@@ -1550,6 +1630,7 @@ impl Simulator {
             });
         }
         self.config = self.config.with_clock_epoch(origin, period_fs)?;
+        self.clock_edges.restart(origin, period_fs)?;
         self.clock_epoch = self
             .clock_epoch
             .checked_add(1)
@@ -1564,6 +1645,41 @@ impl Simulator {
             format!(
                 "epoch {} from {origin} fs: CK period {from} fs -> {period_fs} fs; later commands use the new epoch; JESD238B.01 sections 6.3.4.1/6.3.4.2/6.5",
                 self.clock_epoch
+            ),
+            None,
+            None,
+        );
+        Ok(())
+    }
+    /// CK stops with its first missing edge at `end`: legal once CK may stop
+    /// after the low-power entry (tCKPDE/tCKSRE); power-down rests at CK_t
+    /// LOW, so the missing edge is a rising one (Table 40).
+    fn execute_clock_stop(&mut self, end: u64, observed: bool) -> Result<()> {
+        if observed {
+            self.clock_edges.stop(end)?;
+            return Ok(());
+        }
+        let permitted = self.clock_stop_permitted_after()?;
+        let power_down_level =
+            self.self_refresh_entered.is_none() && !self.grid().rising(end);
+        if permitted.is_none_or(|t| end < t.0) || power_down_level {
+            return self.fail_clock(crate::clock_monitor::ClockFault {
+                kind: crate::clock_monitor::ClockFaultKind::MissingEdge,
+                expected_at: Some(SimTime(end)),
+                expected_edge: None,
+                actual_edge: None,
+                detected_at: SimTime(self.now),
+                half_period_fs: self.ck() / 2,
+                source: "JESD238B.01 sections 6.3.4.1/6.3.4.2; Tables 40/41/93 (tCKPDE/tCKSRE)"
+                    .into(),
+            });
+        }
+        self.clock_edges.stop(end)?;
+        self.observe(
+            "ClockStopped",
+            "CK",
+            format!(
+                "no CK edge from {end} fs until a new epoch; cycle-counted intervals pause; SPEC section 6"
             ),
             None,
             None,
@@ -3010,6 +3126,7 @@ impl Simulator {
             Event::ClockEpoch { origin, period_fs } => {
                 Ok(self.execute_clock_epoch(origin, period_fs)?)
             }
+            Event::ClockStop { end, observed } => Ok(self.execute_clock_stop(end, observed)?),
             Event::Decode(issued) => self.commit_decodes(vec![issued]),
             Event::PrechargeDone { bank, until } => {
                 if self.bank(bank) == (BankState::Precharging { until }) {
@@ -4843,7 +4960,7 @@ impl Simulator {
             &current.id,
             current.start,
             &current.command,
-            self.ck(),
+            self.next_rising(current.start)?,
             &self.affected_banks(&current.command)?,
         )?;
         if events.is_empty() {
@@ -4856,7 +4973,7 @@ impl Simulator {
                     &i.id,
                     i.start,
                     &i.command,
-                    self.ck(),
+                    self.next_rising(i.start)?,
                     &self.affected_banks(&i.command)?,
                 )
             })
@@ -4868,7 +4985,12 @@ impl Simulator {
         for &family in families {
             let rules = crate::timing_bindings::rules(&self.config, family)?;
             for event in &events {
-                let result = crate::timing::evaluate(&rules, &references, event)?;
+                let result = crate::timing::evaluate_with_clock(
+                    &rules,
+                    &references,
+                    event,
+                    Some(&self.clock_edges),
+                )?;
                 assessment.checks.extend(result.checks);
                 assessment.violations.extend(result.violations);
             }

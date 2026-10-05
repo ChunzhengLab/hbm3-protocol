@@ -105,6 +105,16 @@ pub struct ClockMonitor {
     stopped: bool,
     learned: Option<(SimTime, SimTime, SimDuration)>,
     fault: Option<ClockFault>,
+    /// The core's current valid CK run is still open (not yet reported
+    /// ended): cycle-counted intervals count its edges.
+    #[serde(default = "open")]
+    segment_open: bool,
+    /// `(detected_at, end)`: the valid run carries no edge from `end` on.
+    #[serde(default)]
+    ended: Option<(SimTime, SimTime)>,
+}
+fn open() -> bool {
+    true
 }
 impl ClockMonitor {
     /// The typed evidence behind the last monitor error, if it was a CK fault.
@@ -170,6 +180,8 @@ impl ClockMonitor {
             stopped: false,
             learned: None,
             fault: None,
+            segment_open: true,
+            ended: None,
         })
     }
     pub fn next_deadline(&self) -> Option<SimTime> {
@@ -218,6 +230,20 @@ impl ClockMonitor {
     pub(crate) fn take_learned_epoch(&mut self) -> Option<(SimTime, SimTime, SimDuration)> {
         self.learned.take()
     }
+    /// `(detected_at, end)` once the valid run stopped carrying edges; taken
+    /// once by the session, which reports it to the core.
+    pub(crate) fn take_ended(&mut self) -> Option<(SimTime, SimTime)> {
+        self.ended.take()
+    }
+    /// The valid run deviates at `at`: its edges end at the next expected
+    /// one (or at `at` if a new run began earlier). Reported once per run.
+    fn end_run(&mut self, at: SimTime) {
+        if self.segment_open && self.run.as_ref().is_some_and(|r| r.half.is_some()) {
+            let end = self.next.map_or(at, |(due, _)| due.min(at));
+            self.ended = Some((at, end));
+            self.segment_open = false;
+        }
+    }
     /// CK may stop once the entry's tCKPDE/tCKSRE-th valid rising edge
     /// completed that many cycles (Table 93); power-down must still come to
     /// rest at CK_t LOW (Table 40).
@@ -244,6 +270,7 @@ impl ClockMonitor {
         if self.frontier.is_some_and(|last| at <= last) {
             return Err("clock monitor timestamp already closed".into());
         }
+        self.end_run(at);
         self.run = None;
         self.next = None;
         self.stopped = true;
@@ -308,6 +335,7 @@ impl ClockMonitor {
                 {
                     // The falling edge may still come at another declared
                     // period: re-learn the run from its rising edge.
+                    self.end_run(at);
                     self.run = Some(Run {
                         origin: rise,
                         half: None,
@@ -324,6 +352,7 @@ impl ClockMonitor {
                             at,
                         ));
                     }
+                    self.end_run(at);
                     self.next = None;
                     self.run = None;
                     self.stopped = true;
@@ -333,6 +362,9 @@ impl ClockMonitor {
                 let on_time = self
                     .next
                     .is_some_and(|(due, polarity)| due == at && polarity == edge);
+                if !(on_time && self.run.as_ref().is_some_and(|r| r.half.is_some())) {
+                    self.end_run(at);
+                }
                 let mut run = self.run.take();
                 match edge {
                     Edge::Rising if on_time && run.as_ref().is_some_and(|r| r.half.is_some()) => {
@@ -360,9 +392,12 @@ impl ClockMonitor {
                             let same_grid = half == reported
                                 && origin >= reported_origin
                                 && (origin.0 - reported_origin.0).is_multiple_of(2 * half.0);
-                            if !same_grid {
+                            // After a reported end, even the same grid is a
+                            // restart: the edges in between did not occur.
+                            if !same_grid || !self.segment_open {
                                 self.reported = (origin, half);
                                 self.learned = Some((at, origin, half));
+                                self.segment_open = true;
                             }
                         } else {
                             // A pulse of no declared width does not count.

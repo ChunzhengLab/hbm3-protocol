@@ -168,10 +168,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE24\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE25\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE24\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE25\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -1727,6 +1727,13 @@ impl ActPinSession {
             if clock_required && !dont_care {
                 self.clock
                     .advance_with_static_low(at, batch.edge, static_low)?;
+            }
+            // A valid CK run that stopped carrying edges ends the core's run:
+            // cycle-counted intervals pause until a new run is learned.
+            if let Some((detected, end)) = self.clock.take_ended() {
+                self.core.enqueue_clock_stop(detected, end, true)?;
+            }
+            if clock_required && !dont_care {
                 // A restarted CK on a new grid starts a core clock epoch; the
                 // core decides whether it is legal.
                 if let Some((learned, origin, half)) = self.clock.take_learned_epoch() {

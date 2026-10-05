@@ -546,3 +546,59 @@ fn port_parameters_are_sourced_and_independent_of_mission_ck() {
     run(&mut s, waveform(6, 0), 511 * NS).unwrap();
     assert_eq!(s.inspect_core().test_port.mbist, MbistState::VendorSpecific);
 }
+/// Table 134 tOVWSO (note 5): WSO changes from a WIR/WBY/WDR shift become
+/// valid that long after the falling WRCK edge. The profile declares the
+/// vendor's maximum and the model drives the new value exactly then: with
+/// 0.2 ns and 3 ns the same TEMPERATURE bits appear at falling + tOVWSO,
+/// and before that WSO still shows the previous bit.
+#[test]
+fn wso_changes_exactly_tovwso_after_the_falling_wrck_edge() {
+    let mut seen = vec![];
+    for tov in [200_000u64, 3 * NS] {
+        let mut c = config();
+        c.wsp.as_mut().unwrap().output_valid_max.value = tov;
+        let mut s = WspPinSession::new(c.validate().unwrap()).unwrap();
+        issue(
+            &mut s,
+            160 * NS,
+            "sensors",
+            Command::TestPort {
+                event: PortEvent::Sensors {
+                    readings: hbm3_model::ieee1500::SensorReadings {
+                        global: Some(hbm3_model::ieee1500::TemperatureReading {
+                            celsius: 58,
+                            valid: true,
+                        }),
+                        by_sid: [None; 4],
+                    },
+                },
+            },
+        );
+        let e = waveform(0x0f, 10);
+        // Second shift's falling edge at 500 ns; stop one fs before the new
+        // value is due and check that WSO still holds the first bit.
+        let falling = 500 * NS;
+        run(&mut s, e.clone(), falling + tov - 1).unwrap();
+        let before = s.wso();
+        let tail: Events = e
+            .into_iter()
+            .filter(|(at, _)| *at > falling + tov - 1)
+            .collect();
+        run(&mut s, tail, 711 * NS).unwrap();
+        let outputs = s.drain_outputs();
+        let bits: Vec<_> = (0..9)
+            .map(|i| {
+                outputs
+                    .iter()
+                    .find(|o| o.at == SimTime((480 + 20 * i) * NS + tov))
+                    .unwrap_or_else(|| panic!("tOVWSO {tov}: no WSO change for bit {i}"))
+                    .value
+            })
+            .collect();
+        // 58 C reads as 197 (as in the capture test above): bit 0 = 1.
+        assert_eq!(before, bits[0], "tOVWSO {tov}");
+        assert_ne!(bits[0], bits[1]);
+        seen.push(bits);
+    }
+    assert_eq!(seen[0], seen[1]);
+}

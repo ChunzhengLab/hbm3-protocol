@@ -155,7 +155,7 @@ impl ReadStrobeReceiver {
                 .iter()
                 .chain(&config.parity_window)
                 .any(|&(valid, invalid)| valid >= invalid || invalid >= config.ck.0 as i64 / 4 + valid)
-            || config.parity_window.is_some() != !config.classes.is_empty()
+            || config.parity_window.is_some() == config.classes.is_empty()
         {
             return Err("invalid READ strobe contract".into());
         }

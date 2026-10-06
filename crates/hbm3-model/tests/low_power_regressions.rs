@@ -225,14 +225,9 @@ fn level(bit: bool) -> Logic {
     if bit { Logic::One } else { Logic::Zero }
 }
 
-#[test]
-fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
-    // The integration API cannot inject forged reset_at receipts:
-    // Ledger and Simulator::enqueue_sampled_{writes,parities} are crate-private.
-    // Use the authorized fallback: actual RESET_n, strictly after beat3's
-    // sample and before its hold endpoint, through ActPinSession.
-    // §4.3 permits asynchronous reset; SPEC §§6/10 retain the confirmed
-    // prefix and cancel unfinished work. No command-path oracle is used.
+/// RESET_n at `reset` during a four-beat PC0 WRITE (beats from 18 ns); the
+/// session runs to 21 ns, optionally through a snapshot taken at the reset.
+fn reset_inside_write(reset: u64, restore_after_reset: bool) -> (Vec<Observation>, ActPinSession) {
     let mut config: Config =
         serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap();
     config.startup = Startup::Preinitialized;
@@ -245,11 +240,6 @@ fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
         "synthetic reset-truncated WRITE hold".into(),
     )
     .unwrap();
-    // Beat 3 latches tWDQS2DQ_I (synthetic 150 ps) after its WDQS edge and
-    // is confirmed 100 ps later (Table 92 tDIPW - tDIVW/2).
-    let sampled = 18 * NS + 3 * UI + 150_000;
-    let reset = sampled + 1;
-    assert!(sampled < reset && reset < sampled + 100_000);
     let mut events = Drives::new();
     for (pin, bit) in [
         ("RESET_n", true),
@@ -322,9 +312,30 @@ fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
     for (at, drives) in events {
         session.advance(SimTime(at), &drives).unwrap();
         log.extend(session.drain_observations());
+        if restore_after_reset && at == reset {
+            let bytes = session.snapshot_bytes("reset-write").unwrap();
+            session = ActPinSession::from_snapshot_bytes(&bytes, "reset-write").unwrap();
+        }
     }
     session.advance(SimTime(21 * NS), &[]).unwrap();
     log.extend(session.drain_observations());
+    (log, session)
+}
+
+#[test]
+fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
+    // The integration API cannot inject forged reset_at receipts:
+    // Ledger and Simulator::enqueue_sampled_{writes,parities} are crate-private.
+    // Use the authorized fallback: actual RESET_n, strictly after beat3's
+    // sample and before its hold endpoint, through ActPinSession.
+    // §4.3 permits asynchronous reset; SPEC §§6/10 retain the confirmed
+    // prefix and cancel unfinished work. No command-path oracle is used.
+    // Beat 3 latches tWDQS2DQ_I (synthetic 150 ps) after its WDQS edge and
+    // is confirmed 100 ps later (Table 92 tDIPW - tDIVW/2).
+    let sampled = 18 * NS + 3 * UI + 150_000;
+    let reset = sampled + 1;
+    assert!(sampled < reset && reset < sampled + 100_000);
+    let (log, session) = reset_inside_write(reset, false);
     assert_eq!(session.inspect_core().initialization, InitState::ResetHeld);
     assert!(!session.stopped());
     assert!(session.inspect_core().diagnostics.is_empty());
@@ -354,4 +365,47 @@ fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
         !log.iter()
             .any(|o| o.kind == "WriteBeatCommitted" && o.at.0 >= reset)
     );
+}
+
+#[test]
+fn reset_between_a_wdqs_edge_and_its_latch_leaves_that_beat_unknown_without_revival() {
+    // Section 6.3.3.3: beat 3 is latched tWDQS2DQ_I (synthetic 150 ps)
+    // after its WDQS edge. RESET_n 1 fs after the edge, before the latch:
+    // the edge arrived but no lane was latched, and the standard does not
+    // say what an interrupted burst leaves in the array. Declared
+    // conservative choice (JEDEC-REVIEW): the three latched beats are
+    // retained, beat 3 is written all-unknown with a DataUncertainty report
+    // (not an obligation failure or a host error), the beats whose edges
+    // never came are cancelled. Running past the old latch and
+    // confirmation, or through a snapshot taken at the reset, adds nothing.
+    use hbm3_model::response::DiagnosticKind as Kind;
+    let edge = 18 * NS + 3 * UI;
+    let reset = edge + 1;
+    for restore in [false, true] {
+        let (log, session) = reset_inside_write(reset, restore);
+        let core = session.inspect_core();
+        assert_eq!(core.initialization, InitState::ResetHeld);
+        assert!(!session.stopped());
+        let kinds: Vec<_> = core.diagnostics.iter().map(|d| (d.kind, d.at)).collect();
+        // Attributed to the beat (its WDQS edge); the lane reports carry the
+        // reset instant.
+        assert_eq!(kinds, vec![(Kind::DataUncertainty, SimTime(edge))], "restore {restore}");
+        let writes: Vec<_> = log
+            .iter()
+            .filter(|o| o.kind == "WriteBeatCommitted")
+            .collect();
+        assert_eq!(writes.len(), 4, "restore {restore}: {log:#?}");
+        for (index, observation) in writes.iter().enumerate() {
+            assert_eq!(observation.index, Some(index as u8));
+            assert_eq!(observation.at, SimTime(edge - (3 - index as u64) * UI));
+            let beat = observation.beat.unwrap();
+            if index < 3 {
+                assert_eq!((beat.value, beat.known_mask), (0x1234 + index as u32, u32::MAX));
+            } else {
+                assert_eq!(beat.known_mask, 0);
+            }
+        }
+        let resets = log.iter().filter(|o| o.kind == "FunctionalResetStarted").count();
+        assert_eq!(resets, 1);
+    }
 }

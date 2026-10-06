@@ -1620,4 +1620,110 @@ mod write_input {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(s.read_memory(a)[0].known_mask, u32::MAX);
     }
+    #[test]
+    fn a_width_failure_on_the_last_wra_beat_blocks_data_end_and_auto_precharge() {
+        // PC0 WRITE with AP (Table 31 C3). DQ2 is 0 in beats 6 and 7; a high
+        // level that meets tDIVW around beat 7's latch but is 1 fs short of
+        // tDIPW fails beat 7 alone. Its evidence is required by DataEnd,
+        // which the AP close depends on: neither may complete, nor may AP
+        // start, while the earlier beats and PC1's write stay confirmed.
+        use hbm3_model::{
+            contracts::{FactKey, Status},
+            sampling::SampleFault,
+        };
+        let c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
+        let mut s = ActPinSession::with_write_data(
+            c.validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic WRA tDIPW fault".into(),
+        )
+        .unwrap();
+        let mut e = events(false, false);
+        for d in e.get_mut(&(13 * CK - 20_000)).unwrap() {
+            if d.pin == "C3" {
+                d.value = Logic::One;
+            }
+        }
+        let latch = 17 * CK + 7 * UI + 150_000;
+        let rise = latch - HALF_DIVW;
+        e.entry(rise).or_default().push(drive("DQ2".into(), true));
+        e.entry(rise + DIPW - 1).or_default().push(drive("DQ2".into(), false));
+        assert!(run(&mut s, e).is_err());
+        let state = s.inspect_core();
+        let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+        assert!(plan.scheduled_close.is_some());
+        for (i, beat) in plan.obligations.iter().enumerate() {
+            assert_eq!(matches!(beat.status, Status::Failed { .. }), i == 7, "beat {i}");
+        }
+        let fault = plan.obligations[7].failure.as_ref().unwrap();
+        assert!(fault.sampling.iter().all(|r| r.pin == "DQ2"
+            && r.faults.iter().all(|f| matches!(f, SampleFault::PulseWidth { .. }))));
+        for key in [FactKey::DataEnd, FactKey::AutoPrechargeStart, FactKey::AutoPrechargeDone] {
+            assert!(matches!(plan.fact(key).status, Status::Failed { .. }), "{key:?}");
+        }
+        let beats = s.read_memory(address(0));
+        assert!(beats[..7].iter().all(|b| b.known_mask == u32::MAX));
+        assert_eq!(beats[7].known_mask, !4);
+        assert!(!s.drain_observations().iter().any(|o| o.kind == "AutoPrechargeStarted"));
+        let other = state.operations.iter().find(|p| p.address.pc == 1).unwrap();
+        assert!(other.obligations.iter().all(|b| !matches!(b.status, Status::Failed { .. })));
+    }
+    #[test]
+    fn snapshots_between_edge_latch_and_confirmation_resume_like_the_continuous_run() {
+        // PC0 beat 7: WDQS edge 18.75 ns, latch 150 ps later, confirmation
+        // 100 ps after that; PC1's burst overlaps. Before the confirmation
+        // the core holds the beat (and DataEnd) open, however far the host
+        // has advanced; a snapshot at either intermediate instant resumes to
+        // the same state as the uninterrupted run.
+        use hbm3_model::contracts::{FactKey, Status};
+        let edge = 17 * CK + 7 * UI;
+        let e = events(false, false);
+        // Events in (from, to] (from None: from the start), then `to`.
+        let step = |s: &mut ActPinSession, from: Option<u64>, to: u64| {
+            let first = from.map_or(0, |f| f + 1);
+            for (at, d) in e.range(first..=to) {
+                while let Some(t) = s.next_completion().filter(|t| t.0 < *at) {
+                    s.advance(t, &[]).unwrap();
+                }
+                s.advance(SimTime(*at), d).unwrap();
+            }
+            if !e.contains_key(&to) {
+                while let Some(t) = s.next_completion().filter(|t| t.0 < to) {
+                    s.advance(t, &[]).unwrap();
+                }
+                s.advance(SimTime(to), &[]).unwrap();
+            }
+        };
+        let end = *e.keys().last().unwrap();
+        for cut in [edge + 1, edge + LATCH + 1] {
+            let mut continuous = session_with(150_000);
+            let mut split = session_with(150_000);
+            step(&mut continuous, None, cut);
+            step(&mut split, None, cut);
+            let state = split.inspect_core();
+            let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+            assert_eq!(plan.obligations[7].status, Status::Planned, "cut {cut}");
+            assert_eq!(plan.fact(FactKey::DataEnd).status, Status::Planned);
+            assert_eq!(split.read_memory(address(0))[7].known_mask, 0);
+            let bytes = split.snapshot_bytes("latch").unwrap();
+            let mut restored = ActPinSession::from_snapshot_bytes(&bytes, "latch").unwrap();
+            step(&mut continuous, Some(cut), end);
+            step(&mut restored, Some(cut), end);
+            assert_eq!(
+                restored.snapshot_bytes("end").unwrap(),
+                continuous.snapshot_bytes("end").unwrap(),
+                "cut {cut}"
+            );
+            for pc in 0..2 {
+                for (i, beat) in restored.read_memory(address(pc)).into_iter().enumerate() {
+                    assert_eq!(
+                        (beat.value, beat.known_mask),
+                        (100 * (pc as u32 + 1) + i as u32, u32::MAX)
+                    );
+                }
+            }
+        }
+    }
 }

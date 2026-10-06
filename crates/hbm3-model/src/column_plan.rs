@@ -316,6 +316,35 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
         start: FactKey::DataStart,
         end: FactKey::DataEnd,
         evidence: burst_rule.clone(),
+        span: None,
+    });
+    // Table 93 note 18: tRTW only avoids bus contention, so the turnaround
+    // follows from who drives the pins when, with the RL/WL/PL in force:
+    // a READ's device drive from tLZ(min) (odd bytes, 4 UI into the WDQS
+    // train) to tHZ(max) (16 UI), Table 92 tWDQS2DQ_O(min/max), tQH(min) and
+    // tDQSQtra; a WRITE's controller drive over its receive windows, from
+    // the first lane latch - setup to the last latch + hold.
+    let drive = drive_windows(config, input.write, &input.mode, input.start, ck)?;
+    let drive_rule = rule(
+        "DriveOccupancy",
+        if input.write {
+            "JESD238B.01 Table 93 note 18; Table 92 tWDQS2DQ_I, tDIVW; Figure 86"
+        } else {
+            "JESD238B.01 Table 93 note 18; Table 92 tLZ, tHZ; Figure 31"
+        },
+    )
+    .with_parameters(vec![ck_binding.clone(), latency_binding.clone()]);
+    plan.resources.push(ResourceClaim {
+        kind: if input.write {
+            crate::contracts::ResourceKind::DqHost
+        } else {
+            crate::contracts::ResourceKind::DqDevice
+        },
+        pc: bank.pc,
+        start: FactKey::DataStart,
+        end: FactKey::DataEnd,
+        evidence: drive_rule.clone(),
+        span: Some(drive.0),
     });
     for index in 0..8 {
         plan.obligations.push(Obligation {
@@ -380,6 +409,19 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             start: FactKey::ParityStart,
             end: FactKey::ParityEnd,
             evidence: parity_rule.clone(),
+            span: None,
+        });
+        plan.resources.push(ResourceClaim {
+            kind: if input.write {
+                ResourceKind::DparHost
+            } else {
+                ResourceKind::DparDevice
+            },
+            pc: bank.pc,
+            start: FactKey::ParityStart,
+            end: FactKey::ParityEnd,
+            evidence: drive_rule.clone(),
+            span: Some(drive.1),
         });
         for index in 0..8 {
             plan.obligations.push(Obligation {
@@ -707,4 +749,51 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
         }
     }
     Ok(plan)
+}
+
+/// Drive occupancy (start, end) of the data pins and of DPAR for a burst
+/// accepted at `start` (see the claim in `build`). DPAR is PL x tCK later.
+#[allow(clippy::type_complexity)]
+fn drive_windows(
+    config: &ValidatedConfig,
+    write: bool,
+    mode: &crate::contracts::ModeSnapshot,
+    start: u64,
+    ck: u64,
+) -> Result<((SimTime, SimTime), (SimTime, SimTime))> {
+    let raw = config.raw();
+    let ui = (ck / 4) as i64;
+    let ck = ck as i64;
+    let dqss = raw.pin_timing.as_ref().map_or(0, |p| p.dqss_fs);
+    let pl = mode.pl_cycles as i64 * ck;
+    let at = |offset: i64| -> Result<SimTime> {
+        start
+            .checked_add_signed(offset)
+            .map(SimTime)
+            .ok_or_else(|| "drive occupancy time overflow".into())
+    };
+    let window = |parity: bool| -> Result<(SimTime, SimTime)> {
+        let shift = if parity { pl } else { 0 };
+        if write {
+            let (setup, hold, _) = crate::config::write_data_window(ck as u64);
+            let (first, last) = raw.write_input.as_ref().map_or((0, 0), |w| w.latch_range(parity));
+            let edge0 = mode.wl_cycles as i64 * ck + dqss + shift;
+            Ok((at(edge0 + first - setup as i64)?, at(edge0 + 7 * ui + last + hold as i64)?))
+        } else {
+            let (low, high) = raw
+                .pin_timing
+                .as_ref()
+                .map_or((0, 0), |p| (p.read_output_min.value as i64, p.read_output_max.value as i64));
+            let (qh, _) = crate::config::read_data_window(ck as u64);
+            // tDQSQtra(max), Table 92.
+            const DQSQ_TRA: i64 = 20_000;
+            let train = (mode.rl_cycles as i64 - 2) * ck + dqss + shift;
+            let enable = if parity { 6 } else { 4 };
+            Ok((
+                at(train + enable * ui + low - qh as i64)?,
+                at(train + 16 * ui + high + DQSQ_TRA)?,
+            ))
+        }
+    };
+    Ok((window(false)?, window(true)?))
 }

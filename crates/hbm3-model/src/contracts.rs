@@ -209,6 +209,26 @@ pub struct Requirement {
 pub enum ResourceKind {
     Dq,
     Dpar,
+    /// Drive occupancy by the device (READ) or the controller (WRITE): only
+    /// different drivers on the same pins contend (Table 93 note 18).
+    DqDevice,
+    DqHost,
+    DparDevice,
+    DparHost,
+}
+impl ResourceKind {
+    fn conflicts(&self, other: &Self) -> bool {
+        use ResourceKind::*;
+        matches!(
+            (self, other),
+            (Dq, Dq)
+                | (Dpar, Dpar)
+                | (DqDevice, DqHost)
+                | (DqHost, DqDevice)
+                | (DparDevice, DparHost)
+                | (DparHost, DparDevice)
+        )
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceClaim {
@@ -218,6 +238,16 @@ pub struct ResourceClaim {
     pub start: FactKey,
     pub end: FactKey,
     pub evidence: RuleRef,
+    /// A fixed interval computed at acceptance (drive occupancy), used in
+    /// place of the facts; `end` then names the fact it ends with.
+    #[serde(default)]
+    pub span: Option<(SimTime, SimTime)>,
+}
+impl ResourceClaim {
+    fn interval(&self, plan: &OperationPlan) -> (SimTime, SimTime) {
+        self.span
+            .unwrap_or_else(|| (plan.fact(self.start).at, plan.fact(self.end).at))
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModeSnapshot {
@@ -743,6 +773,10 @@ impl Ledger {
                     .facts
                     .values()
                     .any(|f| f.status != Status::Confirmed || f.at > frontier)
+                // A READ's device drive may outlast its facts (tHZ). Not
+                // reachable while the profile's System tRTW covers note 18
+                // at its own RL/WL, kept for profiles that do not.
+                || plan.resources.iter().any(|r| r.interval(plan).1 > frontier)
             {
                 continue;
             }
@@ -1251,7 +1285,7 @@ impl Ledger {
             && candidate.is_none_or(|p| {
                 resources
                     .iter()
-                    .all(|r| p.fact(r.start).at.0 >= self.retirement_frontier_fs)
+                    .all(|r| r.interval(p).0 .0 >= self.retirement_frontier_fs)
             });
         let plans: Box<dyn Iterator<Item = &OperationPlan> + '_> = if forward {
             result.archived_plan_count = self.operations.len() - self.active.len();
@@ -1332,9 +1366,9 @@ impl Ledger {
             if let Some(candidate) = candidate {
                 for new in resources {
                     for claim in &old.resources {
-                        let (a, b) = (candidate.fact(new.start).at, candidate.fact(new.end).at);
-                        let (c, d) = (old.fact(claim.start).at, old.fact(claim.end).at);
-                        if new.pc == claim.pc && new.kind == claim.kind && a < d && c < b {
+                        let (a, b) = new.interval(candidate);
+                        let (c, d) = claim.interval(old);
+                        if new.pc == claim.pc && new.kind.conflicts(&claim.kind) && a < d && c < b {
                             result.push(Blocker {
                                 status: EvaluationStatus::BlockedUntil,
                                 candidate: id.into(),
@@ -1351,11 +1385,14 @@ impl Ledger {
                                     start.0.checked_add(d.0 - a.0).ok_or("time overflow")?,
                                 )),
                                 detail: format!(
-                                    "DWORD {} window conflict on PC{}; half-open intervals",
-                                    if new.kind == ResourceKind::Dq {
-                                        "data"
-                                    } else {
-                                        "parity"
+                                    "DWORD {} on PC{}; half-open intervals",
+                                    match new.kind {
+                                        ResourceKind::Dq => "data window conflict",
+                                        ResourceKind::Dpar => "parity window conflict",
+                                        ResourceKind::DqDevice | ResourceKind::DqHost =>
+                                            "data bus drive contention",
+                                        ResourceKind::DparDevice | ResourceKind::DparHost =>
+                                            "parity bus drive contention",
                                     },
                                     new.pc
                                 ),

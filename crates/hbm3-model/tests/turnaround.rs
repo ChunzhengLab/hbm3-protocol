@@ -1,0 +1,105 @@
+//! READ-to-WRITE turnaround from drive occupancy (Table 93 note 18: tRTW
+//! is not a device limit; it only avoids bus contention). A READ's device
+//! drive runs from tLZ(min) to tHZ(max) (Table 92 with tWDQS2DQ_O(min/max),
+//! tQH(min), tDQSQtra); a WRITE's controller drive covers its receive
+//! windows, first latch - setup to last latch + hold (tWDQS2DQ_I, tDIVW).
+//! The RL/WL bound into each accepted operation decide, so a later MRS moves
+//! the turnaround; the declared System tRTW stays the controller's own floor.
+//! Synthetic: tCK 1 ns, WL 4, tWDQS2DQ_O 1 ns (min = max), tDQSS 0,
+//! tWDQS2DQ_I 150 ps, tDIVW/2 = 37.5 ps, System tRTW 6 tCK.
+use hbm3_model::{
+    config::{Config, Evidence, EvidenceKind, MrsConfig, Parameter, PinTimingConfig, Timing, Unit},
+    device::{BankKey, Command, CommandInput, InputBatch, Simulator},
+    types::SimTime,
+};
+const CK: u64 = 1_000_000;
+fn evidence() -> Evidence {
+    Evidence {
+        kind: EvidenceKind::Synthetic,
+        document: "mechanism-test".into(),
+        locator: "turnaround fixture".into(),
+    }
+}
+fn fs(value: u64) -> Parameter {
+    Parameter {
+        value,
+        unit: Unit::Fs,
+        evidence: evidence(),
+    }
+}
+fn config() -> Config {
+    let mut c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+    c.features.push("mrs".into());
+    c.mrs = Some(MrsConfig {
+        mrd: fs(4 * CK),
+        mode_delay: fs(10 * CK),
+        read_to_mrs: fs(12 * CK),
+        write_to_mrs: fs(20 * CK),
+    });
+    c.pin_timing = Some(PinTimingConfig {
+        dqss_fs: 0,
+        dqss_evidence: evidence(),
+        read_output: fs(CK),
+        read_output_min: fs(CK),
+        read_output_max: fs(CK),
+        read_lane_offsets: Default::default(),
+        read_offsets_evidence: None,
+    });
+    if let Some(pd) = c.power_down.as_mut() {
+        pd.read_tail_cycles.value = 2;
+    }
+    // Note 18 at RL 6 / WL 4: RU(4.5 + 1) = 6 tCK.
+    c.timings.get_mut(&Timing::Rtw).unwrap().value = 6 * CK;
+    c
+}
+fn bank(b: u8) -> BankKey {
+    BankKey { pc: 0, sid: 0, bank: b }
+}
+fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
+    s.enqueue_batch(InputBatch {
+        ecc_reads: vec![],
+        ecs_cycles: vec![],
+        parities: vec![],
+        at: SimTime(at),
+        commands: vec![CommandInput {
+            id: id.into(),
+            command,
+        }],
+        writes: vec![],
+    })
+    .unwrap();
+}
+/// READ bank 0 at 70 ns, WRITE bank 4 `gap` tCK later (after an MRS to RL
+/// `rl` at 10 ns when given); the WRITE's acceptance result.
+fn read_then_write(rl: Option<u8>, gap: u64) -> Result<(), String> {
+    let mut s = Simulator::new(config().validate().unwrap());
+    if let Some(rl) = rl {
+        issue(&mut s, 10 * CK, "mrs", Command::ModeRegisterSet { address: 2, value: rl });
+    }
+    issue(&mut s, 30 * CK, "act0", Command::Activate { bank: bank(0), row: 1 });
+    issue(&mut s, 34 * CK, "act4", Command::Activate { bank: bank(4), row: 1 });
+    issue(&mut s, 70 * CK, "read", Command::Read { bank: bank(0), column: 0 });
+    let at = (70 + gap) * CK;
+    issue(&mut s, at, "write", Command::Write { bank: bank(4), column: 0 });
+    s.run_until(SimTime(at + CK)).map(|_| ())
+}
+#[test]
+fn at_the_profile_rl_the_system_trtw_is_the_binding_floor() {
+    // RL 6: the READ drives until 70 + 8 + 1 ns + 20 ps; a WRITE 5 tCK later
+    // would start driving at 79 ns + 112.5 ps, clear of it, but the
+    // controller's declared tRTW (6 tCK) still applies.
+    let err = read_then_write(None, 5).unwrap_err();
+    assert!(err.contains("Rtw") && !err.contains("contention"), "{err}");
+    read_then_write(None, 6).unwrap();
+}
+#[test]
+fn a_higher_rl_moves_the_turnaround_beyond_the_declared_trtw() {
+    // RL 8 (MRS): the device drives until 70 + 10 + 1 ns + 20 ps = 81.02 ns.
+    // A WRITE 6 tCK later (System tRTW met, data windows adjacent) would
+    // drive from 80.1125 ns: bus contention. 7 tCK later it starts at
+    // 81.1125 ns.
+    let err = read_then_write(Some(8), 6).unwrap_err();
+    assert!(err.contains("drive contention"), "{err}");
+    read_then_write(Some(8), 7).unwrap();
+}

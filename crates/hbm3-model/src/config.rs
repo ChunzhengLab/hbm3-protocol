@@ -385,6 +385,17 @@ impl WriteInputConfig {
     pub fn offset(&self, lane: &str) -> i64 {
         self.lane_offsets.get(lane).copied().unwrap_or(0)
     }
+    /// Earliest and latest latch delay (tWDQS2DQ_I + offset) of the DQ, DBI
+    /// and ECC lanes (`parity` false) or of DPAR.
+    pub fn latch_range(&self, parity: bool) -> (i64, i64) {
+        let delays: Vec<i64> = WRITE_DESKEW_GROUPS
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|l| (**l == "DPAR") == parity && !l.starts_with("RD"))
+            .map(|l| self.wdqs2dq_i.value as i64 + self.offset(l))
+            .collect();
+        (*delays.iter().min().unwrap(), *delays.iter().max().unwrap())
+    }
     fn validate(&self, kind: ProfileKind) -> Result<()> {
         validate_parameter(&self.wdqs2dq_i, kind)?;
         if self.wdqs2dq_i.unit != Unit::Fs || !(150_000..=900_000).contains(&self.wdqs2dq_i.value) {

@@ -208,13 +208,28 @@ impl ActPinSession {
         // Table 93 tDQSS: the profile's declared controller offset, or the
         // figures' nominal zero.
         let dqss_fs = config.raw().pin_timing.as_ref().map_or(0, |p| p.dqss_fs);
+        // Table 92 WRITE data input timing: the profile's tWDQS2DQ_I and lane
+        // offsets with the standard's tDIVW/tDIPW, not the CA window.
+        let input = config
+            .raw()
+            .write_input
+            .as_ref()
+            .ok_or("WRITE data pins require the profile's write_input (Table 92 tWDQS2DQ_I)")?;
+        let ck = config.raw().ck_period_fs;
+        let (data_setup, data_hold, pulse) = crate::config::write_data_window(ck);
         let contract = crate::write_strobe::WriteStrobeConfig {
-            ck: SimDuration(config.raw().ck_period_fs),
+            ck: SimDuration(ck),
             wl: config.raw().write_latency.value,
             dqss_fs,
-            setup,
-            hold,
-            source: source.clone(),
+            setup: SimDuration(data_setup),
+            hold: SimDuration(data_hold),
+            source: format!(
+                "{source}; write_input: {} ({})",
+                input.wdqs2dq_i.evidence.document, input.wdqs2dq_i.evidence.locator
+            ),
+            pulse_width: SimDuration(pulse),
+            latch: SimDuration(input.wdqs2dq_i.value),
+            lane_offsets: input.lane_offsets.clone(),
         };
         // Validate the complete window contract before creating a session.
         crate::write_strobe::WriteStrobeReceiver::new(
@@ -355,6 +370,7 @@ impl ActPinSession {
                 setup,
                 hold,
                 pulse_width: SimDuration(ca.pulse_width),
+                latch: vec![],
                 rule: "CA input window (Table 92 tIS/tIH/tCIPW)".into(),
                 source: format!(
                     "profile ca_input: {} ({})",
@@ -690,6 +706,9 @@ impl ActPinSession {
         }
         if let Some(c) = &mut self.write_config {
             c.ck = SimDuration(period);
+            let (setup, hold, pulse) = crate::config::write_data_window(period);
+            (c.setup, c.hold, c.pulse_width) =
+                (SimDuration(setup), SimDuration(hold), SimDuration(pulse));
             crate::write_strobe::WriteStrobeReceiver::new(
                 "validate".into(),
                 SimTime(0),
@@ -2577,9 +2596,18 @@ impl ActPinSession {
                 // Revisit after preceding input windows close, before deciding
                 // whether a wrapper effect has cancelled this physical tail.
             }
+            // A WRITE frame whose delayed latch evidence is still open bounds
+            // the frontier: its beat must reach the core at its edge time.
+            let open_write = self
+                .write_receivers
+                .iter()
+                .flatten()
+                .filter_map(|r| r.earliest_open_frame())
+                .min();
             if let Some(mut confirmed) = at
                 .0
                 .checked_sub(self.hold.0)
+                .map(|c| open_write.map_or(c, |e| c.min(e.0.saturating_sub(1))))
                 .map(|c| c.max(self.confirmed_until.map_or(0, |t| t.0)))
             {
                 for (fault, _, _) in &physical_faults {

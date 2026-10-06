@@ -15,6 +15,9 @@ fn config() -> WriteStrobeConfig {
         setup: SimDuration(10_000),
         hold: SimDuration(10_000),
         source: "JESD238B.01 Figure 40; synthetic window".into(),
+        pulse_width: Default::default(),
+        latch: Default::default(),
+        lane_offsets: Default::default(),
     }
 }
 fn dq(value: u32) -> Vec<PinDrive> {

@@ -245,9 +245,11 @@ fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
         "synthetic reset-truncated WRITE hold".into(),
     )
     .unwrap();
-    let sampled = 18 * NS + 3 * UI;
+    // Beat 3 latches tWDQS2DQ_I (synthetic 150 ps) after its WDQS edge and
+    // is confirmed 100 ps later (Table 92 tDIPW - tDIVW/2).
+    let sampled = 18 * NS + 3 * UI + 150_000;
     let reset = sampled + 1;
-    assert!(sampled < reset && reset < sampled + 10_000);
+    assert!(sampled < reset && reset < sampled + 100_000);
     let mut events = Drives::new();
     for (pin, bit) in [
         ("RESET_n", true),

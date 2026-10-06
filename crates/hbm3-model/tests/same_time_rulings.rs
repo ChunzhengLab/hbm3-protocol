@@ -546,12 +546,18 @@ fn wdqs_at_data_deadline_waits_for_hold_then_commits_the_beat() {
         0,
         "data cannot commit before hold closes"
     );
-    s.advance(SimTime(due + HOLD - 1), &[]).unwrap();
+    // The beat latches tWDQS2DQ_I (synthetic 150 ps) after its edge and is
+    // confirmed 100 ps later (Table 92 tDIPW - tDIVW/2).
+    let confirm = due + 150_000 + 100_000;
+    for (at, ds) in e.range((due + 1)..confirm) {
+        s.advance(SimTime(*at), ds).unwrap();
+    }
+    s.advance(SimTime(confirm - 1), &[]).unwrap();
     assert_eq!(s.read_memory(address())[0].known_mask, 0);
-    s.advance(SimTime(due + HOLD), &[]).unwrap();
+    s.advance(SimTime(confirm), e.get(&confirm).map_or(&[][..], |d| d.as_slice())).unwrap();
     let beat = s.read_memory(address())[0];
     assert_eq!((beat.value, beat.known_mask), (100, u32::MAX));
-    for (at, ds) in e.range((due + HOLD + 1)..) {
+    for (at, ds) in e.range((confirm + 1)..) {
         s.advance(SimTime(*at), ds).unwrap();
     }
     for (i, beat) in s.read_memory(address()).iter().enumerate() {

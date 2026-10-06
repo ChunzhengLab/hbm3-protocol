@@ -1613,11 +1613,13 @@ impl Ledger {
                     "internal: sampled WRITE does not fulfill its declared physical window",
                 ));
             }
+            // Lanes latch at or after the WDQS edge (unmatched path, Table 92
+            // tWDQS2DQ_I) and confirm by the beat's declared confirmation.
             if beat.at != at
                 || beat
                     .lane_reports
                     .iter()
-                    .any(|r| r.sampled_at != at || r.finalized_at != beat.confirmed_at)
+                    .any(|r| r.sampled_at < at || r.finalized_at > beat.confirmed_at)
             {
                 return Err(Failure::internal(
                     "internal: sampled WRITE evidence has inconsistent frontiers",
@@ -1643,8 +1645,8 @@ impl Ledger {
                 if beat.metadata_reports.len() != 2
                     || beat.metadata_reports.iter().enumerate().any(|(i, r)| {
                         r.pin != format!("ECC{i}")
-                            || r.sampled_at != beat.at
-                            || r.finalized_at != beat.confirmed_at
+                            || r.sampled_at < beat.at
+                            || r.finalized_at > beat.confirmed_at
                             || r.value.filter(|_| r.faults.is_empty())
                                 != if md.known_mask & (1 << i) != 0 {
                                     Some(md.value & (1 << i) != 0)
@@ -1702,6 +1704,8 @@ impl Ledger {
                             f,
                             crate::sampling::SampleFault::Setup { .. }
                                 | crate::sampling::SampleFault::Hold { .. }
+                                | crate::sampling::SampleFault::PulseWidth { .. }
+                                | crate::sampling::SampleFault::UndeclaredTiming
                         )
                     })
                 })
@@ -1789,8 +1793,8 @@ impl Ledger {
             if p.at != at
                 || (p.confirmed_at != window.hold_until
                     && !(p.reset_at == Some(p.confirmed_at) && p.confirmed_at < window.hold_until))
-                || p.report.sampled_at != p.at
-                || p.report.finalized_at != p.confirmed_at
+                || p.report.sampled_at < p.at
+                || p.report.finalized_at > p.confirmed_at
                 || p.report.pin != "DPAR"
                 || window.at != p.at
                 || self.physical_edges[&(window.pc, window.at)].status != Status::Confirmed
@@ -2269,6 +2273,9 @@ mod physical_tests {
                 setup: crate::types::SimDuration(10_000),
                 hold: crate::types::SimDuration(10_000),
                 source: "synthetic train contract".into(),
+                pulse_width: Default::default(),
+                latch: Default::default(),
+                lane_offsets: Default::default(),
             },
         )
         .unwrap();

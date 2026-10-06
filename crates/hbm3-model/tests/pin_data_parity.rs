@@ -14,6 +14,12 @@ use hbm3_model::{
 use std::collections::BTreeMap;
 const CK: u64 = 1_000_000;
 const HOLD: u64 = 10_000;
+/// Synthetic tWDQS2DQ_I (Table 92): DQ/ECC/DPAR latch 150 ps after their
+/// WDQS edge; a latched sample is confirmed 100 ps later (tDIPW - setup).
+const LATCH: u64 = 150_000;
+/// One data UI after the PRE's edge: by then the WRITE frame of that edge
+/// has latched and confirmed, so the frontier passes the PRE.
+const CUT: u64 = 34 * CK + CK / 4 + HOLD;
 #[derive(Clone, Copy)]
 struct Burst {
     pc: u8,
@@ -518,7 +524,7 @@ fn missing_extended_write_edge_preserves_received_data_and_does_not_index_parity
 #[test]
 fn dpar_hold_fault_is_unknown_with_native_sampling_cause_and_known_array_data() {
     let mut e = events(4, false, &[burst()], false);
-    e.entry(32 * CK + HOLD / 2)
+    e.entry(32 * CK + LATCH + HOLD / 2)
         .or_default()
         .push(drive("DPAR0", Logic::Zero));
     let mut s = session(config(4, false));
@@ -557,7 +563,7 @@ fn legal_pre_does_not_wait_for_parity_postamble_and_snapshot_keeps_pending_tail(
             ][i]);
         }
     }
-    for (at, drives) in e.iter().filter(|(at, _)| **at <= 34 * CK + HOLD) {
+    for (at, drives) in e.iter().filter(|(at, _)| **at <= CUT) {
         let at = *at;
         while let Some(t) = s.next_completion().filter(|t| t.0 < at) {
             s.advance(t, &[]).unwrap();
@@ -591,7 +597,7 @@ fn legal_pre_does_not_wait_for_parity_postamble_and_snapshot_keeps_pending_tail(
     let mut restored = ActPinSession::from_snapshot_bytes(&bytes, "physical-parity-tail").unwrap();
     let tail: BTreeMap<_, _> = e
         .into_iter()
-        .filter(|(at, _)| 34 * CK + HOLD < *at && *at <= 35 * CK + HOLD)
+        .filter(|(at, _)| CUT < *at && *at <= 35 * CK + HOLD)
         .collect();
     run(&mut s, tail.clone()).unwrap();
     run(&mut restored, tail).unwrap();
@@ -703,7 +709,7 @@ fn physical_ecc_hold_fault_retains_known_dq_and_native_metadata_cause() {
     let mut c = config(4, true);
     c.features.push("metadata".into());
     let mut e = events_mode(4, true, &[b], false, true, 0x37);
-    e.entry(32 * CK + HOLD / 2)
+    e.entry(32 * CK + LATCH + HOLD / 2)
         .or_default()
         .push(drive("ECC0", Logic::One));
     let mut s = session(c);

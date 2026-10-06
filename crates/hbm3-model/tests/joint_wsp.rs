@@ -401,7 +401,16 @@ fn simultaneous_wrapper_modes_bind_physical_latencies_and_disable_capar_at_tupdm
                 } else {
                     0
                 };
-                let t = at * 20 + offset + delta;
+                // At this 20x scale the Table 92 window around the
+                // tWDQS2DQ_I latch (tDIVW = 0.30 UI = 1.5 ns, latch 150 ps
+                // after WDQS) needs DQ/DBI set up 600 ps before the edge;
+                // drive them 1 ns earlier than the scaled 400 ps lead.
+                let lead = if d.pin.starts_with("DQ") || d.pin.starts_with("DBI") {
+                    NS
+                } else {
+                    0
+                };
+                let t = at * 20 + offset + delta - lead;
                 let all = e.entry(t).or_default();
                 all.retain(|old| old.pin != d.pin);
                 all.push(d.clone());

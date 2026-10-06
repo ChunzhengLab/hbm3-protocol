@@ -90,6 +90,22 @@
       }
     ]
   },
+  "write_input": {
+    "wdqs2dq_i": {
+      "value": 150000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic tWDQS2DQ_I at the Table 92 minimum (150 ps, REF:10332); uniform lanes (no skew); not a device value"
+      }
+    },
+    "offsets_evidence": {
+      "kind": "Synthetic",
+      "document": "mechanism-test",
+      "locator": "synthetic tWDQS2DQ_I at the Table 92 minimum (150 ps, REF:10332); uniform lanes (no skew); not a device value"
+    }
+  },
   "schema": "hbm3-profile-0.1",
   "standard": "JESD238B.01",
   "source_sha256": "0466bf0da37abff8c82e25cbdfff4ff9e1b5e61a4a1fd16fac010a3ff3aae4c7",

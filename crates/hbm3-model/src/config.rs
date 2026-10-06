@@ -342,6 +342,78 @@ impl CaInputConfig {
         Ok(())
     }
 }
+/// WRITE data input timing of the unmatched WDQS-DQ path (section 6.3.3.3,
+/// REF:3848–3862; Table 92 REF:10300–10445; Figure 86). `wdqs2dq_i` is the
+/// device's internal WDQS-to-latch delay (tWDQS2DQ_I, 150–900 ps);
+/// `lane_offsets` are fixed per-lane latch offsets (signed fs, by DWORD-local
+/// pin name, applied to both PCs), limited by Table 92 tDQ2DQtra_I within a
+/// Table 39 de-skew group and tDQ2DQter_I across the DWORD. tDIVW (0.30 UI)
+/// and tDIPW (0.55 UI) are the standard's own values, the data UI being
+/// tCK/4.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteInputConfig {
+    pub wdqs2dq_i: Parameter,
+    #[serde(default)]
+    pub lane_offsets: std::collections::BTreeMap<String, i64>,
+    pub offsets_evidence: Evidence,
+}
+/// Table 39 write de-skew groups of one DWORD (DWORD-local names; REF:4028–4064).
+pub const WRITE_DESKEW_GROUPS: [&[&str]; 6] = [
+    &["DQ0", "DQ1", "DQ2", "DQ8", "DQ9", "DQ10", "ECC0", "ECC1"],
+    &["DQ3", "DQ4", "DQ11", "DQ12", "RD0", "DPAR"],
+    &["DQ5", "DQ6", "DQ7", "DQ13", "DQ14", "DQ15", "DBI0", "DBI1"],
+    &["DQ16", "DQ17", "DQ18", "DQ24", "DQ25", "DQ26"],
+    &["DQ19", "DQ20", "DQ27", "DQ28", "RD1"],
+    &["DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3"],
+];
+/// Table 92: tDQ2DQtra_I and tDQ2DQter_I (max, fs).
+pub const WRITE_SKEW_INTRA_FS: i64 = 10_000;
+pub const WRITE_SKEW_INTER_FS: i64 = 40_000;
+/// Table 92 write data window at `ck`: (setup, hold) split of tDIVW = 0.30
+/// UI around the latch (rounded up, setup + hold = tDIVW), and tDIPW =
+/// 0.55 UI; the data UI is tCK/4.
+pub fn write_data_window(ck: u64) -> (u64, u64, u64) {
+    let ui = ck / 4;
+    let divw = (ui * 30).div_ceil(100);
+    let setup = divw.div_ceil(2);
+    let pulse = (ui * 55).div_ceil(100);
+    (setup, divw - setup, pulse)
+}
+impl WriteInputConfig {
+    pub fn offset(&self, lane: &str) -> i64 {
+        self.lane_offsets.get(lane).copied().unwrap_or(0)
+    }
+    fn validate(&self, kind: ProfileKind) -> Result<()> {
+        validate_parameter(&self.wdqs2dq_i, kind)?;
+        if self.wdqs2dq_i.unit != Unit::Fs || !(150_000..=900_000).contains(&self.wdqs2dq_i.value) {
+            return Err("write_input.wdqs2dq_i is tWDQS2DQ_I in fs, 150..=900 ps (Table 92)".into());
+        }
+        if self.offsets_evidence.document.trim().is_empty()
+            || self.offsets_evidence.locator.trim().is_empty()
+            || (kind == ProfileKind::Device && self.offsets_evidence.kind != EvidenceKind::Vendor)
+        {
+            return Err("write_input.lane_offsets requires concrete source evidence".into());
+        }
+        let all: Vec<&str> = WRITE_DESKEW_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+        if self.lane_offsets.keys().any(|k| !all.contains(&k.as_str())) {
+            return Err("write_input.lane_offsets names a pin outside the Table 39 groups".into());
+        }
+        let spread = |lanes: &[&str]| {
+            let values: Vec<i64> = lanes.iter().map(|l| self.offset(l)).collect();
+            values.iter().max().unwrap() - values.iter().min().unwrap()
+        };
+        if WRITE_DESKEW_GROUPS.iter().any(|g| spread(g) > WRITE_SKEW_INTRA_FS)
+            || spread(&all) > WRITE_SKEW_INTER_FS
+            || self.lane_offsets.values().any(|o| self.wdqs2dq_i.value as i64 + o <= 0)
+        {
+            return Err(
+                "write_input.lane_offsets exceed Table 92 tDQ2DQtra_I (10 ps within a Table 39 group) or tDQ2DQter_I (40 ps across the DWORD)".into(),
+            );
+        }
+        Ok(())
+    }
+}
 /// Physical strobe offsets of the pin path (Table 93 tDQSS; Table 92
 /// tWDQS2DQ_O; Figures 31/40). Absent, the pin path uses the nominal
 /// zero offsets of the figures (their notes call these illustrations).
@@ -611,6 +683,8 @@ pub struct Config {
     pub pin_timing: Option<PinTimingConfig>,
     #[serde(default)]
     pub ca_input: Option<CaInputConfig>,
+    #[serde(default)]
+    pub write_input: Option<WriteInputConfig>,
     pub schema: String,
     pub standard: String,
     pub source_sha256: String,
@@ -1377,6 +1451,9 @@ impl Config {
         }
         if let Some(ca) = &self.ca_input {
             ca.validate(&self)?;
+        }
+        if let Some(write) = &self.write_input {
+            write.validate(self.kind)?;
         }
         if let Some(wsp) = &self.wsp {
             if !self.features.iter().any(|f| f == "mbist") {

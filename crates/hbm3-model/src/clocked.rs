@@ -18,6 +18,11 @@ pub struct ClockedConfig {
     /// for none.
     #[serde(default)]
     pub pulse_width: SimDuration,
+    /// Per-lane delay from the clock edge to the internal latch (an
+    /// unmatched strobe path, Table 92 tWDQS2DQ_I); empty: latched on the
+    /// edge. The frame keeps the edge as its protocol time.
+    #[serde(default)]
+    pub latch: Vec<SimDuration>,
     pub rule: String,
     pub source: String,
 }
@@ -64,11 +69,18 @@ pub struct ClockedSampler {
     /// The latest CK edge (every lane is sampled on it).
     #[serde(default)]
     last_edge: Option<SimTime>,
+    /// Delayed latch instants still to sample: (frame, lane).
+    #[serde(default)]
+    scheduled: BTreeMap<SimTime, Vec<(u64, usize)>>,
+    /// Lane reports of frames not yet complete.
+    #[serde(default)]
+    partial: BTreeMap<u64, BTreeMap<usize, SampleReport>>,
 }
 impl ClockedSampler {
     pub fn new(bus: PinBus, config: ClockedConfig) -> Result<Self> {
         if config.positive == config.negative
             || config.lanes.is_empty()
+            || !(config.latch.is_empty() || config.latch.len() == config.lanes.len())
             || config.setup.0 == 0
             || config.hold.0 == 0
             || config.rule.trim().is_empty()
@@ -95,10 +107,21 @@ impl ClockedSampler {
             uncertified: BTreeSet::new(),
             levels: BTreeMap::new(),
             last_edge: None,
+            scheduled: BTreeMap::new(),
+            partial: BTreeMap::new(),
         })
     }
     pub fn next_completion(&self) -> Option<SimTime> {
-        self.sampler.next_completion()
+        self.sampler
+            .next_completion()
+            .into_iter()
+            .chain(self.scheduled.keys().next().copied())
+            .min()
+    }
+    /// The protocol time of the earliest frame whose evidence is not yet
+    /// complete (sampled or still to be latched).
+    pub(crate) fn earliest_open_frame(&self) -> Option<SimTime> {
+        self.pending.values().map(|(_, at)| *at).min()
     }
     /// Rebind the setup/hold windows for a new CK period; None when that
     /// period has no declared timing (later samples are not certified).
@@ -113,8 +136,26 @@ impl ClockedSampler {
     pub(crate) fn pulse_width(&self) -> SimDuration {
         self.config.pulse_width
     }
+    /// An asynchronous reset at `at`: samples taken end their windows now;
+    /// latches not yet reached are never taken (those lanes stay unknown).
     pub(crate) fn truncate_holds(&mut self, at: SimTime) {
         self.sampler.truncate_holds(at);
+        let later = self.scheduled.split_off(&at);
+        for (seq, lane) in later.into_values().flatten() {
+            self.partial.entry(seq).or_default().insert(
+                lane,
+                SampleReport {
+                    id: format!("{seq}/{lane}"),
+                    pin: self.config.lanes[lane].clone(),
+                    sampled_at: at,
+                    finalized_at: at,
+                    value: None,
+                    rule: self.config.rule.clone(),
+                    source: self.config.source.clone(),
+                    faults: vec![crate::sampling::SampleFault::UnknownOrContended],
+                },
+            );
+        }
     }
     pub(crate) fn inspect(&self, pin: &str) -> Result<&crate::pins::ResolvedPin> {
         self.sampler.bus().inspect(pin)
@@ -162,7 +203,19 @@ impl ClockedSampler {
                 }
             }
         }
+        if self.scheduled.keys().next().is_some_and(|t| *t < at) {
+            return Err("internal: a delayed latch instant was skipped".into());
+        }
         let mut requests = Vec::new();
+        let request = |config: &ClockedConfig, sequence: u64, lane: usize| SampleRequest {
+            id: format!("{sequence}/{lane}"),
+            pin: config.lanes[lane].clone(),
+            setup: config.setup,
+            hold: config.hold,
+            pulse_width: config.pulse_width,
+            rule: config.rule.clone(),
+            source: config.source.clone(),
+        };
         if let Some(edge) = clock.edge {
             self.last_edge = Some(at);
             let sequence = self.sequence;
@@ -171,20 +224,21 @@ impl ClockedSampler {
             if self.timing_unknown {
                 self.uncertified.insert(sequence);
             }
-            for (lane, pin) in self.config.lanes.iter().enumerate() {
-                requests.push(SampleRequest {
-                    id: format!("{sequence}/{lane}"),
-                    pin: pin.clone(),
-                    setup: self.config.setup,
-                    hold: self.config.hold,
-                    pulse_width: self.config.pulse_width,
-                    rule: self.config.rule.clone(),
-                    source: self.config.source.clone(),
-                });
+            for lane in 0..self.config.lanes.len() {
+                match self.config.latch.get(lane).filter(|d| d.0 > 0) {
+                    Some(delay) => self
+                        .scheduled
+                        .entry(at.checked_add(*delay)?)
+                        .or_default()
+                        .push((sequence, lane)),
+                    None => requests.push(request(&self.config, sequence, lane)),
+                }
             }
         }
+        for (sequence, lane) in self.scheduled.remove(&at).unwrap_or_default() {
+            requests.push(request(&self.config, sequence, lane));
+        }
         let reports = self.sampler.advance(at, drives, &requests)?;
-        let mut groups: BTreeMap<u64, BTreeMap<usize, SampleReport>> = BTreeMap::new();
         for report in reports {
             let (seq, lane) = report
                 .id
@@ -192,13 +246,17 @@ impl ClockedSampler {
                 .ok_or("invalid internal sample ID")?;
             let seq = seq.parse().map_err(|_| "invalid sample sequence")?;
             let lane = lane.parse().map_err(|_| "invalid sample lane")?;
-            groups.entry(seq).or_default().insert(lane, report);
+            self.partial.entry(seq).or_default().insert(lane, report);
         }
+        let complete: Vec<u64> = self
+            .partial
+            .iter()
+            .filter(|(_, lanes)| lanes.len() == self.config.lanes.len())
+            .map(|(seq, _)| *seq)
+            .collect();
         let mut frames = Vec::new();
-        for (seq, lanes) in groups {
-            if lanes.len() != self.config.lanes.len() {
-                return Err("incomplete sample frame".into());
-            }
+        for seq in complete {
+            let lanes = self.partial.remove(&seq).expect("complete frame");
             let (edge, sampled_at) = self.pending.remove(&seq).ok_or("missing sample frame")?;
             let mut lanes = lanes;
             if self.uncertified.remove(&seq) {

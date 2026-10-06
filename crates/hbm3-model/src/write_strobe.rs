@@ -78,6 +78,29 @@ pub struct WriteStrobeConfig {
     pub setup: SimDuration,
     pub hold: SimDuration,
     pub source: String,
+    /// Minimum data level width (Table 92 tDIPW); zero for none.
+    #[serde(default)]
+    pub pulse_width: SimDuration,
+    /// Internal WDQS-to-latch delay (Table 92 tWDQS2DQ_I); zero samples on
+    /// the WDQS edge (component fixtures only; profiles declare 150–900 ps).
+    #[serde(default)]
+    pub latch: SimDuration,
+    /// Fixed per-lane latch offsets (DWORD-local names), signed fs.
+    #[serde(default)]
+    pub lane_offsets: std::collections::BTreeMap<String, i64>,
+}
+impl WriteStrobeConfig {
+    /// The latch delay of `lane`: tWDQS2DQ_I plus its offset.
+    fn lane_latch(&self, lane: &str) -> Result<SimDuration> {
+        let d = self.latch.0 as i64 + self.lane_offsets.get(lane).copied().unwrap_or(0);
+        u64::try_from(d)
+            .map(SimDuration)
+            .map_err(|_| "negative WRITE latch delay".into())
+    }
+    /// How long after its latch a sample stays provisional.
+    fn confirmation(&self) -> u64 {
+        self.hold.0.max(self.pulse_width.0.saturating_sub(self.setup.0))
+    }
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReceivedWriteBeat {
@@ -216,7 +239,9 @@ impl WriteStrobeReceiver {
                     .ok_or("burst overflow")?,
             )
             .ok_or("burst overflow")?;
-        end.checked_add(config.hold.0).ok_or("hold overflow")?;
+        end.checked_add(config.hold.0)
+            .and_then(|e| e.checked_add(config.latch.0))
+            .ok_or("hold overflow")?;
         let mut definitions = vec![
             ("WDQS_t".into(), Direction::Input),
             ("WDQS_c".into(), Direction::Input),
@@ -235,6 +260,18 @@ impl WriteStrobeReceiver {
         if parity_latency.is_some() {
             lanes.push("DPAR".into());
         }
+        // Section 6.3.3.3: unmatched path, each lane latched tWDQS2DQ_I
+        // (plus its fixed offset) after its WDQS edge.
+        let latch: Vec<SimDuration> = if config.latch.0 == 0 && config.lane_offsets.is_empty() {
+            vec![]
+        } else {
+            lanes
+                .iter()
+                .map(|lane| config.lane_latch(lane))
+                .collect::<Result<Vec<_>>>()?
+        };
+        // A frame is confirmed once its latest lane is.
+        let frame_confirmation = latch.iter().map(|d| d.0).max().unwrap_or(0) + config.confirmation();
         let sampler = ClockedSampler::new(
             PinBus::new(definitions)?,
             ClockedConfig {
@@ -243,8 +280,9 @@ impl WriteStrobeReceiver {
                 lanes,
                 setup: config.setup,
                 hold: config.hold,
-                pulse_width: SimDuration(0),
-                rule: "WRITE-tDIVW".into(),
+                pulse_width: config.pulse_width,
+                latch,
+                rule: "WRITE tDIVW/tDIPW around the tWDQS2DQ_I latch (Table 92)".into(),
                 source: config.source.clone(),
             },
         )?;
@@ -301,7 +339,7 @@ impl WriteStrobeReceiver {
                     index,
                     at,
                     setup_fs: config.setup.0,
-                    hold_until: SimTime(at.0 + config.hold.0),
+                    hold_until: SimTime(at.0 + frame_confirmation),
                 })
                 .collect(),
             source: format!("JESD238B.01 §6.4.2/Figures 62–63; {}", config.source),
@@ -441,6 +479,11 @@ impl WriteStrobeReceiver {
             .min()
     }
 
+    /// The WDQS edge of the earliest frame whose latched evidence is not yet
+    /// complete: the protocol frontier must stay before it.
+    pub(crate) fn earliest_open_frame(&self) -> Option<SimTime> {
+        self.sampler.earliest_open_frame()
+    }
     pub(crate) fn next_sample_completion(&self) -> Option<SimTime> {
         self.sampler.next_completion()
     }

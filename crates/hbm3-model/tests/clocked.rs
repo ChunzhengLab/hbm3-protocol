@@ -33,6 +33,7 @@ fn sampler() -> ClockedSampler {
             setup: SimDuration(2),
             hold: SimDuration(2),
             pulse_width: SimDuration(0),
+            latch: vec![],
             rule: "synthetic-input-window".into(),
             source: "SPEC section 6, synthetic fixture".into(),
         },

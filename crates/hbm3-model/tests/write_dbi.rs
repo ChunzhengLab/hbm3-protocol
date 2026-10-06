@@ -290,7 +290,10 @@ fn dbi_setup_and_hold_faults_preserve_the_other_three_bytes() {
             .unwrap()
             .at
             .0
-            + 20_000;
+            + 20_000
+            // The beat latches tWDQS2DQ_I (synthetic 150 ps) after its WDQS
+            // edge; tDIVW is centred on the latch (Table 92).
+            + 150_000;
         let mut events: BTreeMap<u64, Vec<PinDrive>> =
             batches.into_iter().map(|b| (b.at.0, b.drives)).collect();
         events

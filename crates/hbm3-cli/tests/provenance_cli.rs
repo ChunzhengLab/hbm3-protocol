@@ -38,7 +38,7 @@ fn exact_file_hashes_match_independently_computed_fixtures() {
     // Golden digests computed with Python hashlib, independently of the CLI.
     assert_eq!(
         p["profile_sha256"],
-        "7f5712f4c154f78b292c4cfb04613a2a4de4aeecdf65ead4c79a38f1b7c9621d"
+        "3ef59baeb0dadd01074137d740768b5bb72fc8e9b5071607429ed896bb1026d4"
     );
     assert_eq!(
         p["input_sha256"],

@@ -20,6 +20,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const CK: u64 = 1_000_000;
 const UI: u64 = CK / 4;
+/// Synthetic tWDQS2DQ_I (Table 92): the pin path latches a WRITE beat this
+/// long after its WDQS edge, where the command path receives it at the edge.
+/// Resets are placed outside (edge, latch), where only the pin path has
+/// not yet seen the beat.
+const LATCH: u64 = 150_000;
 /// CA and DQ are driven this long before their sampling edge (setup 10 ps).
 const LEAD: u64 = 20_000;
 /// Density code 0000 (Table 4): 16 banks, 13 row bits, no SID; 5 column bits.
@@ -969,10 +974,11 @@ fn cold_start_full_mrs_postpones_ready_and_generated_dual_pc_write_read() {
 }
 #[test]
 fn functional_reset_cancels_read_write_ap_then_reinitializes_and_reads_new_data() {
-    // The after case is after the physical hold, so it supplies a confirmed
-    // fourth beat. The reset only 1 fs after the sample has its own retained
-    // failing assertion below; it is not silently treated as equivalent.
-    for offset in [-1i64, 0, 10_001] {
+    // Offsets from beat 3's WDQS edge: before it (neither path has the
+    // beat), 1 fs after its latch (within the hold; both retain it), and
+    // 1 fs after beat 4's latch (beat 3 confirmed; its confirmation, 250 ps
+    // after its edge, coincides with beat 4's edge).
+    for offset in [-1i64, LATCH as i64 + 1, (UI + LATCH) as i64 + 1] {
         let c = config(false);
         let (mut before, mut addresses) = rw(2 * CK, 31);
         // PC1 READ with AP is in flight, PC0 WRITE with AP starts two CK
@@ -1062,7 +1068,10 @@ fn functional_reset_cancels_read_write_ap_then_reinitializes_and_reads_new_data(
                 .iter()
                 .filter(|o| o.kind == "ReadBeatProduced" && o.at.0 < f.ready)
                 .collect();
-            assert_eq!(old_read.len(), if offset > 0 { 4 } else { 3 });
+            // PC1's READ beats come every UI from 46 ns; those before the
+            // reset are delivered.
+            let delivered = (0..8u64).filter(|k| 46 * CK + k * UI < reset).count();
+            assert_eq!(old_read.len(), delivered);
             assert!(old_read.iter().all(|o| o.at.0 < reset));
             assert_eq!(assert_reads(&after, log), 16);
         }
@@ -1789,7 +1798,8 @@ fn reset_during_write_hold_minimal_divergence() {
         sid: 0,
         bank: 0,
     };
-    let reset = 18 * CK + 3 * UI + 1;
+    // 1 fs after beat 3's latch, inside its hold window.
+    let reset = 18 * CK + 3 * UI + LATCH + 1;
     let mut trace = vec![
         step(2 * CK, Command::Activate { bank, row: 0 }),
         Step {

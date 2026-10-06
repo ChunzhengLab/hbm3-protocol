@@ -8,6 +8,14 @@ use hbm3_model::{
 };
 use std::collections::BTreeMap;
 const CK: u64 = 1_000_000;
+// Table 92 WRITE input timing of the synthetic profiles, computed here from
+// the standard: data UI = tCK/4 = 250 ps; tDIVW = 0.30 UI = 75 ps split
+// 37.5/37.5 ps around the latch; tDIPW = 0.55 UI = 137.5 ps; tWDQS2DQ_I
+// (declared) = 150 ps. A beat latches 150 ps after its WDQS edge and is
+// confirmed max(hold, tDIPW - setup) = 100 ps after that.
+const LATCH: u64 = 150_000;
+const DATA_SETUP: u64 = 37_500;
+const CONFIRM: u64 = LATCH + 100_000;
 #[test]
 fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
     use hbm3_model::device::{BankKey, Command, CommandInput, InputBatch, Simulator, WriteInput};
@@ -723,10 +731,11 @@ fn dq_setup_and_hold_fail_the_obligation_at_discovery_and_preserve_unaffected_la
     };
     for hold in [false, true] {
         let mut input = events(false, false);
+        // Inside tDIVW around beat 0's latch (17 ns + 150 ps).
         let change_at = if hold {
-            17 * CK + 5_000
+            17 * CK + LATCH + 5_000
         } else {
-            17 * CK - 5_000
+            17 * CK + LATCH - 5_000
         };
         input
             .entry(change_at)
@@ -735,7 +744,7 @@ fn dq_setup_and_hold_fail_the_obligation_at_discovery_and_preserve_unaffected_la
         let mut s = session();
         for (at, drives) in input {
             let result = s.advance(SimTime(at), &drives);
-            if at < 17 * CK + 10_000 {
+            if at < 17 * CK + CONFIRM {
                 result.unwrap();
                 assert!(!s.stopped());
             } else {
@@ -750,7 +759,7 @@ fn dq_setup_and_hold_fail_the_obligation_at_discovery_and_preserve_unaffected_la
         let fault = plan.obligations[0].failure.as_ref().unwrap();
         assert_eq!(fault.kind, WriteFaultKind::Sampling);
         assert_eq!(fault.expected_at, SimTime(17 * CK));
-        assert_eq!(fault.detected_at, SimTime(17 * CK + 10_000));
+        assert_eq!(fault.detected_at, SimTime(17 * CK + CONFIRM));
         assert_eq!(fault.sampling.len(), 1);
         assert!(fault.sampling[0].faults.iter().any(|f| if hold {
             matches!(f, SampleFault::Hold { .. })
@@ -768,7 +777,7 @@ fn dq_setup_and_hold_fail_the_obligation_at_discovery_and_preserve_unaffected_la
             .iter()
             .find(|d| d.kind == DiagnosticKind::ExternalObligationFailed)
             .unwrap();
-        assert_eq!(diagnostic.at, SimTime(17 * CK + 10_000));
+        assert_eq!(diagnostic.at, SimTime(17 * CK + CONFIRM));
         let DeviceConsequence::ObligationFailed {
             invalidated_data: Some(region),
             ..
@@ -1062,16 +1071,17 @@ fn physical_write_samples_bind_hold_confirmation_to_the_same_beat_obligation() {
                 .unwrap();
             let beat = &plan.obligations[sample.window.index as usize];
             assert_eq!(sample.window.at, beat.at);
-            assert_eq!(sample.window.setup_fs, 10_000);
-            assert_eq!(sample.window.hold_until.0, sample.window.at.0 + 10_000);
+            assert_eq!(sample.window.setup_fs, DATA_SETUP);
+            assert_eq!(sample.window.hold_until.0, sample.window.at.0 + CONFIRM);
             match &sample.state {
                 PhysicalSampleState::Holding => {
                     saw_holding = true;
                     assert_eq!(beat.status, Status::Planned);
                     assert!(sample.window.at.0 <= at);
                     assert!(at < sample.window.hold_until.0);
-                    // Host wakeup comes from the declared common hold deadline.
-                    assert_eq!(s.next_completion(), Some(sample.window.hold_until));
+                    // Host wakeup comes by the declared common hold deadline
+                    // (a delayed latch may come first).
+                    assert!(s.next_completion().is_some_and(|t| t <= sample.window.hold_until));
                 }
                 PhysicalSampleState::WaitingForEdge => {
                     assert!(at < sample.window.at.0);
@@ -1106,8 +1116,12 @@ fn common_physical_deadline_wakes_without_further_controller_input() {
         s.advance(SimTime(at), &drives).unwrap();
     }
     // After preamble edge 0 and its sampler hold close, edge 1 is due
-    // before the next CK edge. No controller drive is scheduled for it.
+    // before the next CK edge. No controller drive is scheduled for it;
+    // edge 0's delayed latch wakes first.
     let deadline = SimTime(16_250_000);
+    while let Some(t) = s.next_completion().filter(|t| *t < deadline) {
+        s.advance(t, &[]).unwrap();
+    }
     assert_eq!(s.next_completion(), Some(deadline));
     assert!(s.advance(deadline, &[]).is_err());
     let state = s.inspect_core();
@@ -1217,7 +1231,14 @@ fn deleting_any_write_wdqs_edge_fails_at_its_own_deadline() {
                 .retain(|d| !d.pin.starts_with(&format!("WDQS{pc}_")));
             let mut s = session();
             for (at, drives) in input.range(..due) {
+                while let Some(t) = s.next_completion().filter(|t| t.0 < *at) {
+                    s.advance(t, &[]).unwrap();
+                }
                 s.advance(SimTime(*at), drives).unwrap();
+            }
+            // Delayed latches of earlier edges wake on their own first.
+            while let Some(t) = s.next_completion().filter(|t| t.0 < due) {
+                s.advance(t, &[]).unwrap();
             }
             let state = s.inspect_core();
             let pending = state
@@ -1364,6 +1385,144 @@ fn reset_before_a_deleted_wdqs_edge_leaves_no_ghost_fault() {
                 d.consequence,
                 hbm3_model::response::DeviceConsequence::PhysicalWriteFailed { .. }
             )));
+        }
+    }
+}
+
+mod write_input {
+    //! Table 92 WRITE input timing on the unmatched path (section 6.3.3.3,
+    //! REF:3848–3862; Table 92 REF:10300–10344): each beat is latched
+    //! tWDQS2DQ_I after its WDQS edge, tDIVW (0.30 UI) centred on the latch,
+    //! tDIPW (0.55 UI) the narrowest data level. UI = tCK/4 = 250 ps.
+    use super::*;
+    const UI: u64 = CK / 4;
+    const HALF_DIVW: u64 = 37_500; // ceil(0.30 x 250 ps) / 2
+    const DIPW: u64 = 137_500; // 0.55 x 250 ps
+    fn session_with(latch: u64) -> ActPinSession {
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        c.write_input.as_mut().unwrap().wdqs2dq_i.value = latch;
+        ActPinSession::with_write_data(
+            c.validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic".into(),
+        )
+        .unwrap()
+    }
+    /// Move every DQ drive by `shift` (the controller trains DQ to the latch).
+    fn shifted(shift: u64) -> BTreeMap<u64, Vec<PinDrive>> {
+        let mut out = BTreeMap::<u64, Vec<PinDrive>>::new();
+        for (at, drives) in events(false, false) {
+            for d in drives {
+                let t = if d.pin.starts_with("DQ") { at + shift } else { at };
+                out.entry(t).or_default().push(d);
+            }
+        }
+        out
+    }
+    fn run(s: &mut ActPinSession, events: BTreeMap<u64, Vec<PinDrive>>) -> Result<(), String> {
+        let end = *events.keys().last().unwrap();
+        for (at, drives) in events {
+            s.advance(SimTime(at), &drives)?;
+        }
+        while let Some(t) = s.next_completion().filter(|t| t.0 <= end) {
+            s.advance(t, &[])?;
+        }
+        Ok(())
+    }
+    #[test]
+    fn twdqs2dq_i_is_checked_against_table_92() {
+        for (value, ok) in [(149_999, false), (150_000, true), (900_000, true), (900_001, false)] {
+            let mut c: Config =
+                serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+            c.write_input.as_mut().unwrap().wdqs2dq_i.value = value;
+            assert_eq!(c.validate().is_ok(), ok, "{value}");
+        }
+        // WRITE data pins need it.
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        c.write_input = None;
+        let err = ActPinSession::with_write_data(
+            c.validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic".into(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("write_input"), "{err}");
+    }
+    #[test]
+    fn the_latch_delay_binds_each_beat_even_beyond_a_ui() {
+        // tWDQS2DQ_I = 900 ps (Table 92 maximum) spans 3.6 UI. DQ trained to
+        // the latch (each level from 125 ps before it, i.e. the edge-aligned
+        // drive 20 ps before the edge moved by 900 - 105 ps) writes the
+        // intended beats on both PCs.
+        let mut s = session_with(900_000);
+        run(&mut s, shifted(900_000 - 105_000)).unwrap();
+        for pc in 0..2 {
+            for (i, beat) in s.read_memory(address(pc)).into_iter().enumerate() {
+                assert_eq!((beat.value, beat.known_mask), (100 * (pc as u32 + 1) + i as u32, u32::MAX));
+            }
+        }
+        // The edge-aligned waveform instead latches the level driven
+        // floor((900 + 20) / 250) = 3 beats later, within its window.
+        let mut s = session_with(900_000);
+        run(&mut s, events(false, false)).unwrap();
+        let beats = s.read_memory(address(0));
+        assert_eq!((beats[0].value, beats[0].known_mask), (103, u32::MAX));
+        assert_eq!(beats[4].value, 107);
+    }
+    /// Beat 0 of PC0: WDQS edge 17 ns, latch 150 ps later. DQ2 is 1 in beats
+    /// 0–3 (values 100–103), so it is changed here alone.
+    fn dq2(changes: &[(u64, bool)]) -> BTreeMap<u64, Vec<PinDrive>> {
+        let mut e = events(false, false);
+        for &(at, high) in changes {
+            e.entry(at).or_default().push(drive("DQ2".into(), high));
+        }
+        e
+    }
+    fn beat0(changes: &[(u64, bool)]) -> (Result<(), String>, BurstAddress, ActPinSession) {
+        let mut s = session_with(150_000);
+        let result = run(&mut s, dq2(changes));
+        (result, address(0), s)
+    }
+    #[test]
+    fn tdivw_is_centred_on_the_latch_inclusive_at_both_ends() {
+        let latch = 17 * CK + 150_000;
+        let lead = 17 * CK - 20_000 + 1; // after beat 0's own drive
+        for (rise, ok) in [(latch - HALF_DIVW, true), (latch - HALF_DIVW + 1, false)] {
+            let (result, a, s) = beat0(&[(lead, false), (rise, true)]);
+            assert_eq!(result.is_ok(), ok, "setup {rise}: {result:?}");
+            let beat = s.read_memory(a)[0];
+            assert_eq!(beat.known_mask & 4 != 0, ok);
+        }
+        for (fall, ok) in [(latch + HALF_DIVW, true), (latch + HALF_DIVW - 1, false)] {
+            let (result, a, s) = beat0(&[(fall, false)]);
+            assert_eq!(result.is_ok(), ok, "hold {fall}: {result:?}");
+            let beat = s.read_memory(a)[0];
+            assert_eq!((beat.known_mask & 4 != 0, beat.value & 4 != 0), (ok, ok));
+        }
+        let _ = UI;
+    }
+    #[test]
+    fn a_level_meeting_tdivw_must_still_last_tdipw() {
+        use hbm3_model::sampling::SampleFault;
+        let latch = 17 * CK + 150_000;
+        let lead = 17 * CK - 20_000 + 1;
+        let rise = latch - HALF_DIVW;
+        for (fall, ok) in [(rise + DIPW, true), (rise + DIPW - 1, false), (latch + HALF_DIVW, false)] {
+            let (result, a, s) = beat0(&[(lead, false), (rise, true), (fall, false)]);
+            assert_eq!(result.is_ok(), ok, "width {}: {result:?}", fall - rise);
+            if !ok {
+                let state = s.inspect_core();
+                let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+                let fault = plan.obligations[0].failure.as_ref().unwrap();
+                assert!(fault.sampling.iter().any(|r| r.pin == "DQ2"
+                    && r.faults.iter().any(|f| matches!(f, SampleFault::PulseWidth { .. }))));
+                assert_eq!(s.read_memory(a)[0].known_mask, !4);
+            }
         }
     }
 }

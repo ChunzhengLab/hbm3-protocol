@@ -59,11 +59,7 @@ fn names(channel: u8) -> Vec<Option<String>> {
     out
 }
 fn bit(v: bool) -> Logic {
-    if v {
-        Logic::One
-    } else {
-        Logic::Zero
-    }
+    if v { Logic::One } else { Logic::Zero }
 }
 fn bits(value: u64, width: usize) -> Vec<Logic> {
     (0..width).map(|i| bit(value & (1 << i) != 0)).collect()
@@ -310,13 +306,25 @@ impl Physical {
         p
     }
     fn at(&mut self, at: u64, ds: Vec<PinDrive>) {
-        while let Some(t) = self.s.next_completion().filter(|t| t.0 < at) {
-            self.s.advance(t, &[]).unwrap();
-        }
-        self.s
-            .advance(SimTime(at), &ds)
+        self.try_at(at, ds)
             .unwrap_or_else(|e| panic!("at {at}: {e}"));
+    }
+    fn try_at(&mut self, at: u64, ds: Vec<PinDrive>) -> Result<(), String> {
+        while let Some(t) = self.s.next_completion().filter(|t| t.0 < at) {
+            self.s.advance(t, &[])?;
+        }
+        self.s.advance(SimTime(at), &ds)?;
         self.t = at;
+        Ok(())
+    }
+    /// Loads `code` but stops before the WIR update edge, returning that
+    /// cycle's rise.
+    fn load_to_update(&mut self, code: u16) -> u64 {
+        self.cycle(true, None, false, false);
+        for b in bits(u64::from(code), 13) {
+            self.cycle(true, Some(b), false, false);
+        }
+        self.r
     }
     fn cycle(&mut self, wir: bool, input: Option<Logic>, capture: bool, upd: bool) -> u64 {
         let r = self.r;
@@ -520,6 +528,155 @@ fn tx_tovext_minus_exact_plus_and_no_update_stage() {
     assert_outputs(&p, 0, &data, p.t);
     p.at(last + OV + 1, vec![]);
     assert_outputs(&p, 0, &data, p.t);
+}
+fn assert_tx_contention(result: Result<(), String>, pin: &str) {
+    let error = result.expect_err("host drive on an EXTEST_TX output bump");
+    assert!(
+        error.contains("EXTEST_TX") && error.contains(pin),
+        "{error}"
+    );
+}
+#[test]
+fn tx_load_requires_host_aword_dword_drivers_high_z() {
+    // §13.5.2 REF:13233-13235: the host puts every AWORD/DWORD driver into
+    // High-Z before EXTEST_TX becomes current; the bumps then turn outputs.
+    // CK held static (no release) is a host driver on CK_t/CK_c.
+    let mut p = Physical::new(0);
+    let r = p.load_to_update(2);
+    let mut result = Ok(());
+    for (at, ds) in cycle(r, true, None, false, true) {
+        result = p.try_at(at, ds);
+        if result.is_err() {
+            // Reported when the WSP hold confirms the UpdateWIR falling edge.
+            assert_eq!(at, r + 10 * NS + 600_000);
+            break;
+        }
+    }
+    assert_tx_contention(result, "CK_");
+    assert!(p.s.stopped());
+    // A DWORD level left from before the load is the same contention.
+    let mut p = Physical::new(0);
+    p.release_ck();
+    p.at(p.t + NS, vec![d("DQ40", Logic::One)]);
+    p.r = p.r.max(p.t + 3 * NS);
+    let r = p.load_to_update(2);
+    let result = cycle(r, true, None, false, true)
+        .into_iter()
+        .try_for_each(|(at, ds)| p.try_at(at, ds));
+    assert_tx_contention(result, "DQ40");
+    // EXTEST_RX tri-states the device instead: the same host levels load.
+    let mut p = Physical::new(0);
+    p.at(p.t + NS, vec![d("DQ40", Logic::One)]);
+    p.r = p.r.max(p.t + 3 * NS);
+    p.load(1);
+}
+#[test]
+fn tx_release_inside_the_update_hold_still_contends() {
+    // The obligation is at the UpdateWIR falling edge (protocol time), not
+    // at its later WSP hold confirmation (10ps after the edge here): a
+    // release 5ps after the edge is still a driver at the edge.
+    let mut p = Physical::new(0);
+    p.release_ck();
+    p.at(p.t + NS, vec![d("R5", Logic::One)]);
+    p.r = p.r.max(p.t + 3 * NS);
+    let r = p.load_to_update(2);
+    let fall = r + 10 * NS;
+    let mut result = Ok(());
+    for (at, ds) in cycle(r, true, None, false, true) {
+        if at > fall && result.is_ok() {
+            result = p.try_at(fall + 5_000, vec![d("R5", Logic::Z)]);
+        }
+        if result.is_ok() {
+            result = p.try_at(at, ds);
+        }
+    }
+    assert_tx_contention(result, "R5");
+    // Released exactly at the edge is legal.
+    let mut p = Physical::new(0);
+    p.release_ck();
+    p.at(p.t + NS, vec![d("R5", Logic::One)]);
+    p.r = p.r.max(p.t + 3 * NS);
+    let r = p.load_to_update(2);
+    for (at, mut ds) in cycle(r, true, None, false, true) {
+        if at == r + 10 * NS {
+            ds.push(d("R5", Logic::Z));
+        }
+        p.at(at, ds);
+    }
+    p.r += 20 * NS;
+    p.cycle(false, None, false, false);
+    assert_eq!(p.outputs(p.t).len(), 122);
+}
+#[test]
+fn rx_ck_and_wdqs_scan_patterns_are_data_not_clock_events() {
+    // §13.5.2: CK_t/CK_c and WDQS_t/WDQS_c are scanned on both pins; under
+    // EXTEST_RX an arbitrary pattern is capture data, not a CK start.
+    let mut p = Physical::new(0);
+    p.load(1);
+    let at = p.t + NS;
+    p.at(
+        at,
+        vec![
+            d("CK_t", Logic::One),
+            d("CK_c", Logic::One),
+            d("WDQS0_t", Logic::One),
+            d("WDQS0_c", Logic::One),
+        ],
+    );
+    p.at(
+        at + NS,
+        vec![d("CK_t", Logic::Zero), d("CK_c", Logic::Zero)],
+    );
+    p.at(
+        at + 2 * NS,
+        vec![d("CK_t", Logic::One), d("CK_c", Logic::Zero)],
+    );
+    p.at(
+        at + 3 * NS,
+        vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)],
+    );
+    p.at(
+        at + 4 * NS,
+        vec![d("CK_t", Logic::One), d("CK_c", Logic::One)],
+    );
+    p.r = p.r.max(p.t + 3 * NS);
+    p.cycle(false, None, true, false);
+    let bits = p.s.inspect_core().test_port.boundary_bits().to_vec();
+    let names = names(0);
+    let at_pin = |pin: &str| {
+        bits[names
+            .iter()
+            .position(|n| n.as_deref() == Some(pin))
+            .unwrap()]
+    };
+    assert_eq!(at_pin("CK_t"), Logic::One);
+    assert_eq!(at_pin("CK_c"), Logic::One);
+    assert_eq!(at_pin("WDQS0_t"), Logic::One);
+    assert_eq!(at_pin("WDQS0_c"), Logic::One);
+    assert!(!p.s.stopped());
+}
+#[test]
+fn tx_host_drive_contends_until_the_instruction_ends() {
+    for (pin, value) in [
+        ("C3", Logic::Zero),
+        ("WDQS1_c", Logic::One),
+        ("CK_c", Logic::X),
+    ] {
+        let mut p = Physical::new(0);
+        p.release_ck();
+        p.load(2);
+        // Z keeps the bump a pure device output.
+        p.at(p.t + NS, vec![d(pin, Logic::Z), d("DQ0", Logic::Z)]);
+        let at = p.t + NS;
+        assert_tx_contention(p.try_at(at, vec![d(pin, value)]), pin);
+    }
+    // Leaving EXTEST_TX (here WRST) returns the bumps to inputs.
+    let mut p = Physical::new(0);
+    p.release_ck();
+    p.load(2);
+    p.at(p.t + NS, vec![d("WRST_n", Logic::Zero)]);
+    p.at(p.t + NS, vec![d("DQ0", Logic::One), d("CK_t", Logic::Zero)]);
+    assert!(p.outputs(p.t).is_empty());
 }
 #[test]
 fn tx_capture_and_update_do_not_change_wbr_or_outputs() {
@@ -815,12 +972,22 @@ fn two_channel_pin_stack_selection_broadcast_and_unselected_state() {
     let untouched = p.s.channel(1).unwrap().inspect_core();
     assert!(untouched.test_port.reset_required.is_none());
     assert_eq!(untouched.test_port.boundary_bits(), &[Logic::X; 122]);
-    assert!(p
-        .s
-        .channel(1)
-        .unwrap()
-        .boundary_outputs(SimTime(p.t))
-        .is_empty());
+    assert!(
+        p.s.channel(1)
+            .unwrap()
+            .boundary_outputs(SimTime(p.t))
+            .is_empty()
+    );
+    // The unselected channel's bumps stay inputs: its host may drive them.
+    for value in [Logic::One, Logic::Z] {
+        p.t += NS;
+        p.s.advance(PinStackStep {
+            at: SimTime(p.t),
+            channels: [(1, vec![d("DQ5", value)])].into_iter().collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
     p.r = p.t + 3 * NS;
     p.load(0x1f02);
     let shared = vec![Logic::One; 122];
@@ -1133,11 +1300,11 @@ fn extest_only_tx_wakes_and_delivers_after_last_shift_without_more_clocks() {
     p.s.drain_read_pins();
     p.at(valid - 1, vec![]);
     assert!(p.outputs(p.t).iter().all(|(_, v)| *v == Logic::X));
-    assert!(p
-        .s
-        .drain_read_pins()
-        .iter()
-        .all(|(_, sample)| sample.at.0 < valid));
+    assert!(
+        p.s.drain_read_pins()
+            .iter()
+            .all(|(_, sample)| sample.at.0 < valid)
+    );
     // The public scheduler must advertise the completion even though the
     // host supplies no further WRCK/CK edges or UpdateWR events.
     let wake = p.s.next_completion().expect("pending tOVEXT must wake");

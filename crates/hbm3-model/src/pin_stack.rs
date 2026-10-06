@@ -176,7 +176,11 @@ impl PinStack {
     }
     /// External device-level thermal evidence (section 6.6) taking effect at
     /// `at`; it is applied in the global step at that time.
-    pub fn thermal(&mut self, at: SimTime, evidence: crate::thermal::ThermalEvidence) -> Result<()> {
+    pub fn thermal(
+        &mut self,
+        at: SimTime,
+        evidence: crate::thermal::ThermalEvidence,
+    ) -> Result<()> {
         if self.stopped || self.frontier.is_some_and(|f| at <= f) {
             return Err("thermal evidence at a processed time or in a stopped stack".into());
         }
@@ -192,8 +196,10 @@ impl PinStack {
     pub fn temp(&self) -> [Logic; 2] {
         let [t1, t0] = self.device.temp();
         [
-            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120).unwrap_or(t1),
-            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 121).unwrap_or(t0),
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120)
+                .unwrap_or(t1),
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 121)
+                .unwrap_or(t0),
         ]
     }
     /// TEMP and CATTRIP output changes at the times they took effect.
@@ -265,7 +271,9 @@ impl PinStack {
                 );
             }
             if da0.value == Logic::X && !locked {
-                return Err("DA0 level unknown while the DA port is not locked out; section 13.1".into());
+                return Err(
+                    "DA0 level unknown while the DA port is not locked out; section 13.1".into(),
+                );
             }
         }
         self.step(step)
@@ -346,8 +354,12 @@ impl PinStack {
                 }
                 crate::thermal::ThermalEvidence::RefreshBand { band, source } => {
                     if self.device.set_refresh_band(band) {
-                        self.device
-                            .stack_fact("", at.0, StackFactEvent::RefreshBand { band }, vec![]);
+                        self.device.stack_fact(
+                            "",
+                            at.0,
+                            StackFactEvent::RefreshBand { band },
+                            vec![],
+                        );
                         bands.push((band, source));
                     }
                 }
@@ -384,9 +396,8 @@ impl PinStack {
         // An asynchronous WRST_n that cut a repair already executed in its
         // channel; its stop cannot withdraw the reset (Table 106).
         let executed = failures.iter().all(|(_, _, d)| {
-            d.as_ref().is_some_and(|d| {
-                matches!(d.consequence, DeviceConsequence::RepairInterrupted(_))
-            })
+            d.as_ref()
+                .is_some_and(|d| matches!(d.consequence, DeviceConsequence::RepairInterrupted(_)))
         });
         let mut withdraw = broadcast && !executed;
         // Other failures in the step do not mask it.
@@ -472,10 +483,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-24\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-25\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-24\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-25\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

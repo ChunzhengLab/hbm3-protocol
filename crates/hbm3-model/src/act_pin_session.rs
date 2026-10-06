@@ -18,6 +18,10 @@ pub struct ActPinSession {
     /// they become valid (tOVEXT).
     #[serde(default)]
     controller_levels: std::collections::BTreeMap<String, crate::pins::Logic>,
+    /// When each bump's host driver last went from a level to Z: a release
+    /// after a protocol edge was still driving at that edge.
+    #[serde(default)]
+    controller_released: std::collections::BTreeMap<String, SimTime>,
     #[serde(default)]
     boundary_tx: Option<(SimTime, Vec<crate::pins::Logic>)>,
     #[serde(default)]
@@ -168,19 +172,17 @@ struct OutputWork {
     supplied_data: std::collections::BTreeMap<(String, u8), crate::memory::Beat>,
     /// DWORD loopback READ beats: raw DBI/SEV and the DPAR copy.
     #[serde(default)]
-    supplied_raw: std::collections::BTreeMap<
-        (String, u8),
-        (crate::loopback::RawLanes, crate::pins::Logic),
-    >,
+    supplied_raw:
+        std::collections::BTreeMap<(String, u8), (crate::loopback::RawLanes, crate::pins::Logic)>,
 }
 impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE38\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE39\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE38\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE39\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -423,7 +425,9 @@ impl ActPinSession {
             })
             .transpose()?;
         if ca_parity.is_none() && columns {
-            ca_parity = Some(crate::ca_parity::CaParity::monitor(config.raw().ck_period_fs)?);
+            ca_parity = Some(crate::ca_parity::CaParity::monitor(
+                config.raw().ck_period_fs,
+            )?);
         }
         if !preinitialized && let Some(ca) = ca_parity.as_mut().filter(|ca| !ca.monitor_only()) {
             ca.power_up_undefined();
@@ -453,6 +457,7 @@ impl ActPinSession {
         Ok(Self {
             aword_rise: None,
             controller_levels: std::collections::BTreeMap::new(),
+            controller_released: std::collections::BTreeMap::new(),
             boundary_tx: None,
             boundary_active: false,
             disabled_outputs: false,
@@ -711,10 +716,13 @@ impl ActPinSession {
             .ca_input
             .as_ref()
             .and_then(|ca| ca.at(raw.profile_ck_fs.unwrap_or(raw.ck_period_fs), period));
-        self.sampler
-            .set_timing(timing.map(|t| {
-                (SimDuration(t.setup), SimDuration(t.hold), SimDuration(t.pulse_width))
-            }));
+        self.sampler.set_timing(timing.map(|t| {
+            (
+                SimDuration(t.setup),
+                SimDuration(t.hold),
+                SimDuration(t.pulse_width),
+            )
+        }));
         // Earlier-period samples have confirmed before a new period is
         // learned; the frontier itself never moves back (see `confirmed`).
         if let Some(t) = timing {
@@ -738,8 +746,10 @@ impl ActPinSession {
         if let Some(c) = &mut self.read_config {
             c.ck = SimDuration(period);
             // The lane classes are fixed; their invalid edges follow the UI.
-            let (classes, _, parity_window) =
-                crate::config::read_window_classes(self.core.config().raw().pin_timing.as_ref(), period);
+            let (classes, _, parity_window) = crate::config::read_window_classes(
+                self.core.config().raw().pin_timing.as_ref(),
+                period,
+            );
             c.classes = classes;
             c.parity_window = Some(parity_window);
             crate::read_strobe::ReadStrobeReceiver::new(SimTime(0), c.clone())?;
@@ -883,7 +893,10 @@ impl ActPinSession {
                 self.aword_seen = aword;
                 if matches!(
                     report.event,
-                    crate::ieee1500::PortEvent::Falling { update: true, select_wir: false }
+                    crate::ieee1500::PortEvent::Falling {
+                        update: true,
+                        select_wir: false
+                    }
                 ) {
                     let level = |pin: &str| self.sampler.inspect(pin).map(|p| p.value);
                     if level("CK_t")? != crate::pins::Logic::Zero
@@ -948,6 +961,31 @@ impl ActPinSession {
                     } else {
                         observation.at.checked_add(SimDuration(delay))?
                     };
+                    // The host has put its AWORD/DWORD drivers into High-Z
+                    // before loading EXTEST_TX (REF:13233).
+                    // A release confirmed after the UpdateWIR edge was
+                    // still a host driver at that edge.
+                    if !rx && self.boundary_tx.is_none() {
+                        let levels: Vec<_> = self
+                            .controller_levels
+                            .iter()
+                            .map(|(pin, value)| {
+                                let released_late = self
+                                    .controller_released
+                                    .get(pin)
+                                    .is_some_and(|t| *t > observation.at);
+                                (
+                                    pin.clone(),
+                                    if released_late {
+                                        crate::pins::Logic::X
+                                    } else {
+                                        *value
+                                    },
+                                )
+                            })
+                            .collect();
+                        self.check_extest_tx_bumps(levels.iter().map(|(p, v)| (p, *v)))?;
+                    }
                     if !self.boundary_active
                         || self.boundary_tx.as_ref().map(|(_, b)| b) != Some(&bits)
                     {
@@ -956,7 +994,8 @@ impl ActPinSession {
                         let channel = report.state.channel();
                         let mut maps: [std::collections::BTreeMap<String, crate::pins::Logic>; 2] =
                             Default::default();
-                        for (pin, bit) in crate::boundary::wbr_pins(channel).into_iter().zip(&bits) {
+                        for (pin, bit) in crate::boundary::wbr_pins(channel).into_iter().zip(&bits)
+                        {
                             if let Some((pc, local)) = pin.as_deref().and_then(boundary_local) {
                                 maps[pc].insert(local, *bit);
                             }
@@ -1128,6 +1167,33 @@ impl ActPinSession {
     pub(crate) fn core(&self) -> &Simulator {
         &self.core
     }
+    /// EXTEST_RX/TX is current on this selected channel: the AWORD and
+    /// DWORD bumps carry scan data (section 13.5.2).
+    fn scanning(&self) -> bool {
+        let port = self.core.test_port();
+        matches!(
+            port.instruction,
+            crate::ieee1500::Instruction::ExtestRx { .. }
+                | crate::ieee1500::Instruction::ExtestTx { .. }
+        ) && port.selected()
+            && !port.reset_asserted
+    }
+    /// A host level other than Z on a WBR bump while EXTEST_TX makes the
+    /// bump a device output is a host error.
+    fn check_extest_tx_bumps<'a>(
+        &self,
+        levels: impl Iterator<Item = (&'a String, crate::pins::Logic)>,
+    ) -> Result<()> {
+        let bumps = crate::boundary::wbr_pins(self.core.test_port().channel());
+        for (pin, value) in levels {
+            if value != crate::pins::Logic::Z && bumps.iter().flatten().any(|b| b == pin) {
+                return Err(format!(
+                    "EXTEST_TX: the host drives {pin} {value:?} while the channel's AWORD/DWORD bumps are outputs; the host puts its drivers into High-Z before loading EXTEST_TX (section 13.5.2)"
+                ));
+            }
+        }
+        Ok(())
+    }
     /// EXTEST_TX outputs on every WBR bump at `at` (Table 110 order, with
     /// the pin name); X before tOVEXT has elapsed; empty outside EXTEST_TX.
     pub fn boundary_outputs(&self, at: SimTime) -> Vec<(Option<String>, crate::pins::Logic)> {
@@ -1137,7 +1203,16 @@ impl ActPinSession {
         crate::boundary::wbr_pins(self.core.test_port().channel())
             .into_iter()
             .zip(bits)
-            .map(|(pin, bit)| (pin, if at < *valid { crate::pins::Logic::X } else { *bit }))
+            .map(|(pin, bit)| {
+                (
+                    pin,
+                    if at < *valid {
+                        crate::pins::Logic::X
+                    } else {
+                        *bit
+                    },
+                )
+            })
             .collect()
     }
     pub(crate) fn set_device_repair_lock(
@@ -1565,11 +1640,22 @@ impl ActPinSession {
                 );
             }
         }
-        if self.core.config().raw().extest.is_some() {
-            for drive in &physical_drives {
-                self.controller_levels.insert(drive.pin.clone(), drive.value);
+        for drive in &physical_drives {
+            let before = self
+                .controller_levels
+                .insert(drive.pin.clone(), drive.value);
+            if drive.value == crate::pins::Logic::Z
+                && before.is_some_and(|l| l != crate::pins::Logic::Z)
+            {
+                self.controller_released.insert(drive.pin.clone(), at);
             }
-
+        }
+        // Section 13.5.2 (REF:13233-13235): under EXTEST_TX every AWORD and
+        // DWORD bump is a device output; a host driver on one contends.
+        if self.boundary_tx.is_some() {
+            self.check_extest_tx_bumps(physical_drives.iter().map(|d| (&d.pin, d.value)))?;
+        }
+        if self.core.config().raw().extest.is_some() {
             let channel = self.core.test_port().channel();
             let view = crate::boundary::wbr_pins(channel)
                 .into_iter()
@@ -1606,15 +1692,26 @@ impl ActPinSession {
         // any other (section 13.5.2); they have no receiver path.
         let port = self.core.test_port();
         if self.core.config().raw().extest.is_some()
-            && matches!(port.instruction, crate::ieee1500::Instruction::ExtestRx { .. })
+            && matches!(
+                port.instruction,
+                crate::ieee1500::Instruction::ExtestRx { .. }
+            )
             && port.selected()
             && !port.reset_asserted
         {
             physical_drives.retain(|d| {
                 !matches!(
                     d.pin.as_str(),
-                    "RDQS0_t" | "RDQS0_c" | "RDQS1_t" | "RDQS1_c" | "DERR0" | "DERR1" | "AERR"
-                        | "TEMP0" | "TEMP1" | "CATTRIP"
+                    "RDQS0_t"
+                        | "RDQS0_c"
+                        | "RDQS1_t"
+                        | "RDQS1_c"
+                        | "DERR0"
+                        | "DERR1"
+                        | "AERR"
+                        | "TEMP0"
+                        | "TEMP1"
+                        | "CATTRIP"
                 )
             });
         }
@@ -1661,12 +1758,10 @@ impl ActPinSession {
             if !instantiated && !self.lane_physical.contains_key(&bump) {
                 continue;
             }
-            let (driver, value) = self
-                .lane_physical
-                .get(&bump)
-                .map_or((crate::pins::Driver::Controller, crate::pins::Logic::Z), |d| {
-                    (d.driver, d.value)
-                });
+            let (driver, value) = self.lane_physical.get(&bump).map_or(
+                (crate::pins::Driver::Controller, crate::pins::Logic::Z),
+                |d| (d.driver, d.value),
+            );
             routed.push(PinDrive {
                 pin: logical.clone(),
                 driver,
@@ -1800,15 +1895,7 @@ impl ActPinSession {
                 });
             // Under EXTEST the AWORD carries scan data, not PDE/PDX drives
             // (section 13.5.2).
-            let scan = {
-                let port = self.core.test_port();
-                matches!(
-                    port.instruction,
-                    crate::ieee1500::Instruction::ExtestRx { .. }
-                        | crate::ieee1500::Instruction::ExtestTx { .. }
-                ) && port.selected()
-                    && !port.reset_asserted
-            };
+            let scan = self.scanning();
             let initial_pde = initial_pde && !scan;
             let init_actions = self.initialization.observe_inputs(
                 (!self.sampler.inspect("RESET_n")?.drivers.is_empty())
@@ -1816,7 +1903,8 @@ impl ActPinSession {
                 self.sampler.inspect("WRST_n")?.value,
                 static_low,
                 initial_pde,
-                batch.edge,
+                // A scanned CK pattern is capture data, not a CK start.
+                batch.edge.filter(|_| !scan),
                 power_stable,
             )?;
             for action in init_actions {
@@ -1829,7 +1917,8 @@ impl ActPinSession {
                             self.core.enqueue_sampled_writes(beat.at, vec![beat])?;
                         }
                         for parity in output.parities {
-                            self.core.enqueue_sampled_parities(parity.at, vec![parity])?;
+                            self.core
+                                .enqueue_sampled_parities(parity.at, vec![parity])?;
                         }
                     }
                 }
@@ -2150,16 +2239,21 @@ impl ActPinSession {
         let mut physical_declarations = std::mem::take(&mut context.physical_declarations);
         let mut physical_read_declarations =
             std::mem::take(&mut context.physical_read_declarations);
+        let scan = self.scanning();
         let result: Result<()> = (|| {
             for mut frame in batch.frames {
+                // Under EXTEST the AWORD is scan data (section 13.5.2): CK
+                // edges sample no command, initialization or loopback frame.
+                if scan {
+                    continue;
+                }
                 // Table 92 values are speed-bin data: at a CK period without
                 // them no CA sample is certified, in any mode (Indeterminate,
                 // not a controller fault; CA parity is not judged either).
-                if frame
-                    .lanes
-                    .iter()
-                    .any(|l| l.faults.contains(&crate::sampling::SampleFault::UndeclaredTiming))
-                {
+                if frame.lanes.iter().any(|l| {
+                    l.faults
+                        .contains(&crate::sampling::SampleFault::UndeclaredTiming)
+                }) {
                     return Err(crate::sampling::frame_error(&frame.lanes, "CA"));
                 }
                 // Section 6.8.2 b/d: the AWORD MISR modes re-enable the AWORD
@@ -2590,13 +2684,16 @@ impl ActPinSession {
                             if let Some(receiver) = &mut self.write_receivers[pc] {
                                 receiver.append(id.clone(), command.start_rise)?;
                             } else {
-                                let wdbi = self.core.mode_register(0)?.is_some_and(|mr0| mr0 & 2 != 0);
+                                let wdbi =
+                                    self.core.mode_register(0)?.is_some_and(|mr0| mr0 & 2 != 0);
                                 let parity_latency = if self
                                     .core
                                     .mode_register(0)?
                                     .is_some_and(|m| crate::data_parity::enabled(m, true))
                                 {
-                                    Some(self.core.mode_register(1)?.ok_or("PL uninitialized")? >> 5)
+                                    Some(
+                                        self.core.mode_register(1)?.ok_or("PL uninitialized")? >> 5,
+                                    )
                                 } else {
                                     None
                                 };
@@ -2737,11 +2834,10 @@ impl ActPinSession {
                 .flatten()
                 .filter_map(|r| r.earliest_open_frame())
                 .min();
-            if let Some(mut confirmed) = at
-                .0
-                .checked_sub(self.hold.0)
-                .map(|c| open_write.map_or(c, |e| c.min(e.0.saturating_sub(1))))
-                .map(|c| c.max(self.confirmed_until.map_or(0, |t| t.0)))
+            if let Some(mut confirmed) =
+                at.0.checked_sub(self.hold.0)
+                    .map(|c| open_write.map_or(c, |e| c.min(e.0.saturating_sub(1))))
+                    .map(|c| c.max(self.confirmed_until.map_or(0, |t| t.0)))
             {
                 for (fault, _, _) in &physical_faults {
                     if let Some(expected) = fault.expected_at {
@@ -2830,10 +2926,8 @@ impl ActPinSession {
                                         .ok_or("missing SRX config")?
                                         .exit(self.core.config().raw().ck_period_fs)?,
                                 };
-                                if matches!(
-                                    record.command,
-                                    crate::device::Command::SelfRefreshExit
-                                ) && self.read_config.is_some()
+                                if matches!(record.command, crate::device::Command::SelfRefreshExit)
+                                    && self.read_config.is_some()
                                 {
                                     // SRX resets the READ DBIac state of both
                                     // PCs (section 6.2.1.1, REF:1951).
@@ -3054,7 +3148,7 @@ impl ActPinSession {
                     .map(|(output, duty)| output.min(duty));
                 if self.read_config.is_some()
                     || self.core.config().raw().extest.is_some()
-                || self.core.config().raw().channel_disable.is_some()
+                    || self.core.config().raw().channel_disable.is_some()
                     || self.core.config().raw().data_parity.is_some()
                     || self.alignment.is_some()
                     || self.duty.is_some()
@@ -3077,7 +3171,8 @@ impl ActPinSession {
                                 observation.beat.ok_or("read beat missing")?,
                             );
                             if let Some(raw) = raw {
-                                work.supplied_raw.insert((observation.id.clone(), index), raw);
+                                work.supplied_raw
+                                    .insert((observation.id.clone(), index), raw);
                             }
                         }
                         if observation.kind == "ReadParityProduced"
@@ -3108,8 +3203,7 @@ impl ActPinSession {
                             self.output_queue
                                 .entry(shift(observation.at)?)
                                 .or_default()
-                                .actions
-                                [usize::from(output.pc)]
+                                .actions[usize::from(output.pc)]
                             .push(crate::read_pins::ReadPinAction::Severity(output.value));
                         }
                         if observation.kind == "DerrChanged" {
@@ -3233,7 +3327,11 @@ fn boundary_local(pin: &str) -> Option<(usize, String)> {
     if let Some(local) = crate::lane_repair::dword_local(pin) {
         return Some(local);
     }
-    for (prefix, local) in [("RDQS", None), ("DERR", Some("DERR")), ("DPAR", Some("DPAR"))] {
+    for (prefix, local) in [
+        ("RDQS", None),
+        ("DERR", Some("DERR")),
+        ("DPAR", Some("DPAR")),
+    ] {
         if let Some(rest) = pin.strip_prefix(prefix) {
             let pc = rest[..1].parse::<usize>().ok().filter(|pc| *pc < 2)?;
             let name = match local {

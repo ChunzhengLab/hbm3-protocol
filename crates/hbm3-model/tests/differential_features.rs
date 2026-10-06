@@ -924,7 +924,16 @@ fn pin_path_flips(
     flips: &BTreeSet<u64>,
 ) -> PinResult {
     let mut s = ActPinSession::with_data_strobes(
-        config.validate().unwrap(),
+        {
+            let mut c = config;
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = HOLD;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(HOLD),
         SimDuration(HOLD),
         "synthetic feature differential; independent Tables 30/31/43".into(),

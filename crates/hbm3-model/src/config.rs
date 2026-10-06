@@ -247,6 +247,99 @@ pub struct LatencyRange {
     pub write_latency: [u64; 2],
     pub evidence: Evidence,
 }
+/// Table 92 command/address input timings (REF:10169–10201) as digital
+/// times: tIS before and tIH after each sampling CK edge, and tCIPW, the
+/// narrowest level a CA input may hold. The VIH/VIL and VREFCA references
+/// of notes 5 and 27 are analog and not modeled. The values are speed-bin
+/// data: the top level holds the profile's own period, `periods` the other
+/// clock epoch periods; a period without values leaves CA input timing
+/// unknown there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaInputConfig {
+    pub setup: Parameter,
+    pub hold: Parameter,
+    pub pulse_width: Parameter,
+    #[serde(default)]
+    pub periods: Vec<CaInputPeriod>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaInputPeriod {
+    pub period_fs: u64,
+    pub setup: Parameter,
+    pub hold: Parameter,
+    pub pulse_width: Parameter,
+}
+/// CA input timing at one CK period, in fs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaTiming {
+    pub setup: u64,
+    pub hold: u64,
+    pub pulse_width: u64,
+}
+impl CaTiming {
+    /// How long after its edge a sample stays provisional: its hold, or
+    /// until the sampled level has lasted tCIPW (the level began at least
+    /// tIS before the edge).
+    pub fn confirmation(&self) -> u64 {
+        self.hold.max(self.pulse_width.saturating_sub(self.setup))
+    }
+}
+impl CaInputConfig {
+    /// The timing at `period`; `own` is the profile's own period.
+    pub fn at(&self, own: u64, period: u64) -> Option<CaTiming> {
+        let timing = |s: &Parameter, h: &Parameter, w: &Parameter| CaTiming {
+            setup: s.value,
+            hold: h.value,
+            pulse_width: w.value,
+        };
+        if period == own {
+            return Some(timing(&self.setup, &self.hold, &self.pulse_width));
+        }
+        // Without an entry for `period`, the top level applies only if it
+        // was written for that period (a profile re-based to an epoch).
+        self.periods
+            .iter()
+            .find(|p| p.period_fs == period)
+            .map(|p| timing(&p.setup, &p.hold, &p.pulse_width))
+    }
+    fn validate(&self, c: &Config) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        let entries = std::iter::once((c.ck_period_fs, &self.setup, &self.hold, &self.pulse_width))
+            .chain(self.periods.iter().map(|p| (p.period_fs, &p.setup, &p.hold, &p.pulse_width)));
+        for (period, setup, hold, width) in entries {
+            for p in [setup, hold, width] {
+                validate_parameter(p, c.kind)?;
+                if p.unit != Unit::Fs || p.value == 0 {
+                    return Err("ca_input: tIS/tIH/tCIPW are positive fs values (Table 92)".into());
+                }
+            }
+            let declared = period == c.ck_period_fs
+                || c.clock_epochs.as_ref().is_some_and(|e| e.periods_fs.contains(&period));
+            let timing = CaTiming {
+                setup: setup.value,
+                hold: hold.value,
+                pulse_width: width.value,
+            };
+            // Consecutive CA edges are half a CK apart: a sample must be
+            // confirmed before the next edge's setup window opens.
+            // The same period may be listed twice (a profile whose own period
+            // is also an epoch entry) only with the same values.
+            let repeated = !seen.insert(period)
+                && self.at(c.ck_period_fs, period) != Some(timing);
+            if !declared
+                || repeated
+                || timing.setup.saturating_add(timing.confirmation()) >= period / 2
+            {
+                return Err(
+                    "ca_input: one entry per declared CK period, with tIS + max(tIH, tCIPW - tIS) below half a CK".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
 /// Physical strobe offsets of the pin path (Table 93 tDQSS; Table 92
 /// tWDQS2DQ_O; Figures 31/40). Absent, the pin path uses the nominal
 /// zero offsets of the figures (their notes call these illustrations).
@@ -514,6 +607,8 @@ pub struct Config {
     pub clock_epochs: Option<ClockEpochConfig>,
     #[serde(default)]
     pub pin_timing: Option<PinTimingConfig>,
+    #[serde(default)]
+    pub ca_input: Option<CaInputConfig>,
     pub schema: String,
     pub standard: String,
     pub source_sha256: String,
@@ -1277,6 +1372,9 @@ impl Config {
         }
         if let Some(pin) = &self.pin_timing {
             pin.validate(&self)?;
+        }
+        if let Some(ca) = &self.ca_input {
+            ca.validate(&self)?;
         }
         if let Some(wsp) = &self.wsp {
             if !self.features.iter().any(|f| f == "mbist") {

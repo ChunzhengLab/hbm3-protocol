@@ -591,6 +591,31 @@ mod pins {
         assert!(err.contains("CK period change"), "{err}");
     }
 
+    /// Table 92 tIS/tIH/tCIPW are speed-bin data (REF:10169–10201): after a
+    /// change to a period the profile declares no CA timing for, no CA sample
+    /// is certified. The run stops as Indeterminate, not as a controller or
+    /// CA parity fault; the declared period runs on.
+    #[test]
+    fn an_undeclared_ca_timing_period_is_indeterminate() {
+        let (restart, t) = (71 * NS, 2 * NS);
+        let events = wave(true, &edges(restart, t, 120), 24 + 10, &[]);
+        let mut c = config();
+        c.ca_input.as_mut().unwrap().periods.retain(|p| p.period_fs != t);
+        let mut s = ActPinSession::with_data_strobes(
+            c.validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic clock epoch fixture; sections 6.3.4.1/2, 6.5".into(),
+        )
+        .unwrap();
+        let err = run(&mut s, events.clone()).unwrap_err();
+        assert!(err.contains("Indeterminate") && err.contains("Table 92"), "{err}");
+        assert!(!err.contains("parity"), "{err}");
+        // Nothing decodes on the new grid: SRX never commits.
+        assert!(exits(&mut s).is_empty());
+        run(&mut session(), events).unwrap();
+    }
+
     fn half_edges(from: u64, period: u64, count: u64, first_rising: bool) -> Vec<(u64, bool)> {
         (0..count)
             .map(|j| (from + j * period / 2, (j % 2 == 0) == first_rising))

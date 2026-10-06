@@ -1705,7 +1705,16 @@ fn check_pin_stack_repair_mrs_timing(early_fs: u64, separate_confirmation: bool)
                 wsp.falling_hold.value = 0;
             }
             ActPinSession::with_columns(
-                config.validate().unwrap(),
+                {
+                    let mut c = config;
+                    let ca = c.ca_input.as_mut().unwrap();
+                    ca.setup.value = 10_000;
+                    ca.hold.value = hold;
+                    ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                    c
+                }
+                .validate()
+                .unwrap(),
                 SimDuration(10_000),
                 SimDuration(hold),
                 "synthetic row-repair simultaneous WSP/CA".into(),
@@ -1936,7 +1945,16 @@ fn pin_stack_prior_mrs_confirmed_after_lock_is_not_retroactively_blocked() {
                 wsp.rising_hold.value = 0;
                 wsp.falling_hold.value = 0;
                 ActPinSession::with_columns(
-                    config.validate().unwrap(),
+                    {
+                        let mut c = config;
+                        let ca = c.ca_input.as_mut().unwrap();
+                        ca.setup.value = 10_000;
+                        ca.hold.value = hold;
+                        ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                        c
+                    }
+                    .validate()
+                    .unwrap(),
                     SimDuration(10_000),
                     SimDuration(hold),
                     "synthetic delayed MRS after device lock propagation".into(),
@@ -2123,7 +2141,16 @@ fn pin_stack_automatic_ready_uses_protocol_time_not_later_confirmation() {
         wsp.rising_hold.value = 0;
         wsp.falling_hold.value = 0;
         ActPinSession::with_data_strobes(
-            config.validate().unwrap(),
+            {
+                let mut c = config;
+                let ca = c.ca_input.as_mut().unwrap();
+                ca.setup.value = 10_000;
+                ca.hold.value = hold;
+                ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                c
+            }
+            .validate()
+            .unwrap(),
             SimDuration(10_000),
             SimDuration(hold),
             "synthetic automatic Ready/repair, unequal hold".into(),
@@ -2329,7 +2356,16 @@ fn pin_stack_pre_completed_before_load_is_idle_despite_different_holds() {
         wsp.rising_hold.value = 0;
         wsp.falling_hold.value = 0;
         ActPinSession::with_columns(
-            config.validate().unwrap(),
+            {
+                let mut c = config;
+                let ca = c.ca_input.as_mut().unwrap();
+                ca.setup.value = 10_000;
+                ca.hold.value = hold;
+                ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                c
+            }
+            .validate()
+            .unwrap(),
             SimDuration(10_000),
             SimDuration(hold),
             "synthetic unequal-hold PRE/repair fixture".into(),
@@ -2453,7 +2489,16 @@ fn pin_stack_refresh_idle_after_load_cannot_retroactively_satisfy_bank_idle() {
         wsp.rising_hold.value = 0;
         wsp.falling_hold.value = 0;
         ActPinSession::with_columns(
-            config.validate().unwrap(),
+            {
+                let mut c = config;
+                let ca = c.ca_input.as_mut().unwrap();
+                ca.setup.value = 10_000;
+                ca.hold.value = if selected { 20_000 } else { 10_000 };
+                ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                c
+            }
+            .validate()
+            .unwrap(),
             SimDuration(10_000),
             SimDuration(if selected { 20_000 } else { 10_000 }),
             "synthetic REF/repair different confirmation steps".into(),

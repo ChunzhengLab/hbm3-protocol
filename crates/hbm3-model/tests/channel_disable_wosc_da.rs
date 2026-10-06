@@ -1272,7 +1272,16 @@ fn da0_settles_earlier_pending_lock_mrs_before_selection() {
     // Compare a single late DA0 submission with explicit empty advancement.
     let hold = 100_000;
     let s = ActPinSession::with_columns(
-        config(true).validate().unwrap(),
+        {
+            let mut c = config(true);
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = 10_000;
+            ca.hold.value = hold;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(10_000),
         SimDuration(hold),
         "synthetic DA pending MRS".into(),

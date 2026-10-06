@@ -1,4 +1,33 @@
 {
+  "ca_input": {
+    "setup": {
+      "value": 10000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic CA input timing standing for Table 92 tIS/tIH/tCIPW (REF:10169-10201); not a speed-bin value"
+      }
+    },
+    "hold": {
+      "value": 10000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic CA input timing standing for Table 92 tIS/tIH/tCIPW (REF:10169-10201); not a speed-bin value"
+      }
+    },
+    "pulse_width": {
+      "value": 20000,
+      "unit": "Fs",
+      "evidence": {
+        "kind": "Synthetic",
+        "document": "mechanism-test",
+        "locator": "synthetic CA input timing standing for Table 92 tIS/tIH/tCIPW (REF:10169-10201); not a speed-bin value"
+      }
+    }
+  },
   "schema": "hbm3-profile-0.1",
   "standard": "JESD238B.01",
   "source_sha256": "0466bf0da37abff8c82e25cbdfff4ff9e1b5e61a4a1fd16fac010a3ff3aae4c7",

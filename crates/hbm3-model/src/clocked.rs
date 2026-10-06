@@ -38,6 +38,12 @@ pub struct ClockedSampler {
     receiver: DifferentialReceiver,
     sequence: u64,
     pending: BTreeMap<u64, (Edge, SimTime)>,
+    /// Set while the current CK period has no declared input timing.
+    #[serde(default)]
+    timing_unknown: bool,
+    /// Pending frames sampled while the timing was unknown.
+    #[serde(default)]
+    uncertified: BTreeSet<u64>,
 }
 impl ClockedSampler {
     pub fn new(bus: PinBus, config: ClockedConfig) -> Result<Self> {
@@ -65,10 +71,21 @@ impl ClockedSampler {
             receiver: DifferentialReceiver::default(),
             sequence: 0,
             pending: BTreeMap::new(),
+            timing_unknown: false,
+            uncertified: BTreeSet::new(),
         })
     }
     pub fn next_completion(&self) -> Option<SimTime> {
         self.sampler.next_completion()
+    }
+    /// Rebind the setup/hold windows for a new CK period; None when that
+    /// period has no declared timing (later samples are not certified).
+    pub(crate) fn set_timing(&mut self, timing: Option<(SimDuration, SimDuration)>) {
+        self.timing_unknown = timing.is_none();
+        if let Some((setup, hold)) = timing {
+            self.config.setup = setup;
+            self.config.hold = hold;
+        }
     }
     pub(crate) fn truncate_holds(&mut self, at: SimTime) {
         self.sampler.truncate_holds(at);
@@ -96,6 +113,9 @@ impl ClockedSampler {
             let sequence = self.sequence;
             self.sequence = sequence.checked_add(1).ok_or("sample sequence overflow")?;
             self.pending.insert(sequence, (edge, at));
+            if self.timing_unknown {
+                self.uncertified.insert(sequence);
+            }
             for (lane, pin) in self.config.lanes.iter().enumerate() {
                 requests.push(SampleRequest {
                     id: format!("{sequence}/{lane}"),
@@ -124,6 +144,13 @@ impl ClockedSampler {
                 return Err("incomplete sample frame".into());
             }
             let (edge, sampled_at) = self.pending.remove(&seq).ok_or("missing sample frame")?;
+            let mut lanes = lanes;
+            if self.uncertified.remove(&seq) {
+                for report in lanes.values_mut() {
+                    report.value = None;
+                    report.faults.push(crate::sampling::SampleFault::UndeclaredTiming);
+                }
+            }
             // Normally sampled_at + hold; earlier when a reset truncated it.
             let confirmed_at = lanes
                 .values()

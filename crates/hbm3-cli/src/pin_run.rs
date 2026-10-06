@@ -16,8 +16,12 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
     pub(crate) schema: String,
-    pub(crate) setup_fs: u64,
-    pub(crate) hold_fs: u64,
+    /// Optional: Table 92 tIS/tIH come from the profile's `ca_input`; a
+    /// header value must agree with it.
+    #[serde(default)]
+    pub(crate) setup_fs: Option<u64>,
+    #[serde(default)]
+    pub(crate) hold_fs: Option<u64>,
     pub(crate) window_source: String,
     pub(crate) until_fs: u64,
 }
@@ -32,6 +36,22 @@ pub(crate) struct Batch {
     pub(crate) ecs_cycles: Vec<hbm3_model::ecs::Cycle>,
     #[serde(default)]
     pub(crate) power_stable: bool,
+}
+/// The CA sampling window: the profile's tIS/tIH (Table 92), which the
+/// optional header values must match.
+pub(crate) fn ca_window(header: &Header, c: &Config) -> Result<(u64, u64), String> {
+    let ca = c
+        .ca_input
+        .as_ref()
+        .and_then(|ca| ca.at(c.ck_period_fs, c.ck_period_fs))
+        .ok_or("pin input requires the profile's ca_input (Table 92 tIS/tIH/tCIPW)")?;
+    if header.setup_fs.is_some_and(|v| v != ca.setup) || header.hold_fs.is_some_and(|v| v != ca.hold) {
+        return Err(format!(
+            "pin header setup_fs/hold_fs differ from the profile's ca_input tIS/tIH {}/{} fs (Table 92)",
+            ca.setup, ca.hold
+        ));
+    }
+    Ok((ca.setup, ca.hold))
 }
 fn emit(out: &mut impl Write, value: serde_json::Value) -> Result<(), String> {
     serde_json::to_writer(&mut *out, &value).map_err(|e| e.to_string())?;
@@ -151,10 +171,11 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
     let ecc_checked = c.features.iter().any(|f| f == "on_die_ecc");
     let test_checked = c.features.iter().any(|f| f == "ecc_engine_test");
     let wsp_checked = c.wsp.is_some();
+    let (setup_fs, hold_fs) = ca_window(&header, &c)?;
     let mut model = ActPinSession::with_data_strobes(
         c.validate()?,
-        SimDuration(header.setup_fs),
-        SimDuration(header.hold_fs),
+        SimDuration(setup_fs),
+        SimDuration(hold_fs),
         header.window_source.clone(),
     )?;
     if let Some(path) = vcd_path
@@ -171,7 +192,7 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
     let mut out = io::BufWriter::new(io::stdout().lock());
     emit(
         &mut out,
-        serde_json::json!({"type":"header","schema":"hbm3-pin-trace-0.21","provenance":crate::provenance::metadata(&raw,&text),"violation_policy":"StrictStop","source_sha256":SOURCE_HASH,"synthetic":true,"input_mode":"pins","wsp_scope":if wsp_checked {"WSP_CA_DWORD_single_core; sourced_common_port_AC; Table133_cancellation; undefined_mission_interface_until_physical_reset_and_initialization; vendor_MBIST_engine_not_checked"} else {"not_checked"},"wsp_confirmation":"WSP_max_hold_then_mission_hold; actual_times_retained","ca_parity_checked":ca_checked,"metadata_scope":if metadata_checked {"physical_ECC_two_bits_per_UI_MD_controlled"} else {"not_checked"},"ecc_engine_test_scope":if test_checked {"WR_RD_without_core; NE_CEs_Table62; multibit_vendor_outcome; UE_unspecified; retention_unknown"} else {"not_checked"},"ecs_scope":if ecs_checked{"vendor_cycles_REFab_SRE; writeback_counters_logs; average_supply_checkpoints; observed_logical_access_coverage; vendor_codeword_mapping_not_checked"}else{"not_checked"},"on_die_ecc":if ecc_checked {"vendor_outcomes_READ_SEV; test_mode_if_enabled; algorithm_ECS_not_checked"} else {"not_checked"},"data_parity_scope":if data_parity_checked {if metadata_checked {"physical_DPAR_DERR_conditional_MD_nominal_strobes"} else {"physical_DPAR_DERR_MD0_nominal_strobes"}} else {"not_checked"},"ca_parity_realization":if ca_checked { Some(hbm3_model::ca_parity::TRANSITION_REALIZATION) } else { None },"duty_cycle_scope":if duty_checked{"MR8_MR11; continuous_even_pulses_tDCMM; internal_tree_and_nonlinear_curve_from_profile; window_average_nominal_realization; mission_DCA_offsets_and_analog_not_checked"}else{"not_checked"},"wdqs_alignment_scope":if alignment_checked{"MR8; nominal_internal_divider; CK_latch_DERR; pulse_exit_checks; internal_offsets_analog_and_refresh_spikes_not_checked"}else{"not_checked"},"low_power_scope":if power_checked{"PDE_PDX_SRE_SRX; CNOP_entry_hold; buffers_and_CA_parity; fixed_frequency_and_phase_clock_stop_restart; RESET_n_supply_frequency_change_not_checked"}else{"not_checked"},"command_timing":"ACT_RNOP_PRE_REF_RD_WR_AP_CNOP_MRS_PDE_PDX_SRE_SRX_subset","data_timing":"nominal_zero_offset_with_wdqs_and_setup_hold","refresh_compliance":if refresh_checked {"fixed_epoch_bank_accounting"} else {"not_checked"},"initialization":if c_start_reset {"physical_RESET_n; explicit_power_stable; Table7; supported_MR0_9_11_14_15; analog_power_ramp_not_checked"} else {"Preinitialized; physical_functional_reset_supported"},"setup_fs":header.setup_fs,"hold_fs":header.hold_fs,"window_source":header.window_source,"observation_order":"delivery_time_then_record_type; event.at is protocol time","until_fs":header.until_fs}),
+        serde_json::json!({"type":"header","schema":"hbm3-pin-trace-0.21","provenance":crate::provenance::metadata(&raw,&text),"violation_policy":"StrictStop","source_sha256":SOURCE_HASH,"synthetic":true,"input_mode":"pins","wsp_scope":if wsp_checked {"WSP_CA_DWORD_single_core; sourced_common_port_AC; Table133_cancellation; undefined_mission_interface_until_physical_reset_and_initialization; vendor_MBIST_engine_not_checked"} else {"not_checked"},"wsp_confirmation":"WSP_max_hold_then_mission_hold; actual_times_retained","ca_parity_checked":ca_checked,"metadata_scope":if metadata_checked {"physical_ECC_two_bits_per_UI_MD_controlled"} else {"not_checked"},"ecc_engine_test_scope":if test_checked {"WR_RD_without_core; NE_CEs_Table62; multibit_vendor_outcome; UE_unspecified; retention_unknown"} else {"not_checked"},"ecs_scope":if ecs_checked{"vendor_cycles_REFab_SRE; writeback_counters_logs; average_supply_checkpoints; observed_logical_access_coverage; vendor_codeword_mapping_not_checked"}else{"not_checked"},"on_die_ecc":if ecc_checked {"vendor_outcomes_READ_SEV; test_mode_if_enabled; algorithm_ECS_not_checked"} else {"not_checked"},"data_parity_scope":if data_parity_checked {if metadata_checked {"physical_DPAR_DERR_conditional_MD_nominal_strobes"} else {"physical_DPAR_DERR_MD0_nominal_strobes"}} else {"not_checked"},"ca_parity_realization":if ca_checked { Some(hbm3_model::ca_parity::TRANSITION_REALIZATION) } else { None },"duty_cycle_scope":if duty_checked{"MR8_MR11; continuous_even_pulses_tDCMM; internal_tree_and_nonlinear_curve_from_profile; window_average_nominal_realization; mission_DCA_offsets_and_analog_not_checked"}else{"not_checked"},"wdqs_alignment_scope":if alignment_checked{"MR8; nominal_internal_divider; CK_latch_DERR; pulse_exit_checks; internal_offsets_analog_and_refresh_spikes_not_checked"}else{"not_checked"},"low_power_scope":if power_checked{"PDE_PDX_SRE_SRX; CNOP_entry_hold; buffers_and_CA_parity; fixed_frequency_and_phase_clock_stop_restart; RESET_n_supply_frequency_change_not_checked"}else{"not_checked"},"command_timing":"ACT_RNOP_PRE_REF_RD_WR_AP_CNOP_MRS_PDE_PDX_SRE_SRX_subset","data_timing":"nominal_zero_offset_with_wdqs_and_setup_hold","refresh_compliance":if refresh_checked {"fixed_epoch_bank_accounting"} else {"not_checked"},"initialization":if c_start_reset {"physical_RESET_n; explicit_power_stable; Table7; supported_MR0_9_11_14_15; analog_power_ramp_not_checked"} else {"Preinitialized; physical_functional_reset_supported"},"setup_fs":setup_fs,"hold_fs":hold_fs,"window_source":header.window_source,"observation_order":"delivery_time_then_record_type; event.at is protocol time","until_fs":header.until_fs}),
     )?;
     let mut last = None;
     let outcome = (|| {

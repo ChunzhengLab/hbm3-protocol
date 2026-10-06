@@ -256,7 +256,16 @@ fn same_bank_pre_on_act_padding_is_rejected_by_shared_table32_check() {
 #[test]
 fn simultaneous_row_column_sampling_read_latency_uses_first_rising_edge() {
     let mut pins = ActPinSession::with_columns(
-        config().validate().unwrap(),
+        {
+            let mut c = config();
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = 10_000;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(10_000),
         SimDuration(HOLD),
         "synthetic C bus fixture".into(),

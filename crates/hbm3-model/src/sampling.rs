@@ -29,6 +29,24 @@ pub enum SampleFault {
         changed_at: SimTime,
         required_until: SimTime,
     },
+    /// The receiver has no declared input timing at the current CK period
+    /// (Table 92 values are speed-bin data): the level cannot be certified.
+    UndeclaredTiming,
+}
+/// The rejection of a sample frame with an unknown level or a fault; an
+/// undeclared input timing is reported as such (Indeterminate), not as a
+/// controller violation.
+pub(crate) fn frame_error(lanes: &[SampleReport], what: &str) -> String {
+    if lanes
+        .iter()
+        .any(|l| l.faults.contains(&SampleFault::UndeclaredTiming))
+    {
+        format!(
+            "{what} sample Indeterminate: CA input timing (Table 92 tIS/tIH/tCIPW) not declared for the current CK period"
+        )
+    } else {
+        format!("{what} sample contains unknown level or sampling violation")
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleReport {

@@ -29,7 +29,16 @@ fn power_config() -> Config {
 fn session(mut c: Config, delay: u64) -> ActPinSession {
     c.ca_parity.as_mut().unwrap().report_delay.value = delay;
     ActPinSession::with_data_strobes(
-        c.validate().unwrap(),
+        {
+            let mut c = c;
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = HOLD;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(HOLD),
         SimDuration(HOLD),
         "synthetic independent CA fixture; JESD238B.01 §6.4.1 Table 42".into(),

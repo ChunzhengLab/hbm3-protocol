@@ -436,7 +436,16 @@ fn pin(name: impl Into<String>, high: bool) -> PinDrive {
 fn pin_session() -> ActPinSession {
     let c: Config = serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
     ActPinSession::with_write_data(
-        c.validate().unwrap(),
+        {
+            let mut c = c;
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = HOLD;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(HOLD),
         SimDuration(HOLD),
         "explicit synthetic setup/hold; not vendor timing".into(),

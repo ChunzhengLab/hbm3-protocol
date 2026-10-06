@@ -1014,7 +1014,16 @@ fn extest_only(hold: u64, output_delay: u64) -> Physical {
     c.wsp.as_mut().unwrap().falling_hold.value = 10_000;
     Physical::with_session(
         ActPinSession::with_columns(
-            c.validate().unwrap(),
+            {
+                let mut c = c;
+                let ca = c.ca_input.as_mut().unwrap();
+                ca.setup.value = 10_000;
+                ca.hold.value = hold;
+                ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                c
+            }
+            .validate()
+            .unwrap(),
             SimDuration(10_000),
             SimDuration(hold),
             "synthetic EXTEST-only aperture".into(),

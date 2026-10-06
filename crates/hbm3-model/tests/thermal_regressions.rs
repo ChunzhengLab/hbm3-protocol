@@ -116,7 +116,16 @@ fn drive(pin: impl Into<String>, value: Logic) -> PinDrive {
 }
 fn session(c: Config) -> ActPinSession {
     ActPinSession::with_columns(
-        c.validate().unwrap(),
+        {
+            let mut c = c;
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = HOLD;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(HOLD),
         SimDuration(HOLD),
         "synthetic CA setup/hold".into(),

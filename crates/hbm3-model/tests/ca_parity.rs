@@ -211,7 +211,16 @@ fn session(delay: u64) -> ActPinSession {
     let mut c = config();
     c.ca_parity.as_mut().unwrap().report_delay.value = delay;
     ActPinSession::with_data_strobes(
-        c.validate().unwrap(),
+        {
+            let mut c = c;
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = HOLD;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(HOLD),
         SimDuration(HOLD),
         "synthetic CA parity input window; Table 42".into(),
@@ -576,7 +585,16 @@ fn apar_validity_is_monitored_without_ca_parity_support() {
         serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
     for drive_apar in [false, true] {
         let mut s = ActPinSession::with_data_strobes(
-            plain.clone().validate().unwrap(),
+            {
+                let mut c = plain.clone();
+                let ca = c.ca_input.as_mut().unwrap();
+                ca.setup.value = HOLD;
+                ca.hold.value = HOLD;
+                ca.pulse_width.value = ca.setup.value + ca.hold.value;
+                c
+            }
+            .validate()
+            .unwrap(),
             SimDuration(HOLD),
             SimDuration(HOLD),
             "synthetic input window; Tables 30/31 note 2".into(),

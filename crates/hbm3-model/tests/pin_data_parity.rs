@@ -44,7 +44,16 @@ fn config(pl: u64, dbi: bool) -> Config {
 }
 fn session(c: Config) -> ActPinSession {
     ActPinSession::with_data_strobes(
-        c.validate().unwrap(),
+        {
+            let mut c = c;
+            let ca = c.ca_input.as_mut().unwrap();
+            ca.setup.value = HOLD;
+            ca.hold.value = HOLD;
+            ca.pulse_width.value = ca.setup.value + ca.hold.value;
+            c
+        }
+        .validate()
+        .unwrap(),
         SimDuration(HOLD),
         SimDuration(HOLD),
         "synthetic parity input margins; original Figures 62–65".into(),

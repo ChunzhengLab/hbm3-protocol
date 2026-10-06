@@ -198,3 +198,37 @@ fn offsets_profile_still_fails_a_missing_wdqs_edge() {
     let end: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
     assert_eq!(end["success"], false);
 }
+#[test]
+fn header_window_is_optional_and_must_match_the_profile_ca_input() {
+    // Table 92 tIS/tIH come from the profile's ca_input; a header that omits
+    // them replays identically, one that contradicts them is rejected.
+    let text = fs::read_to_string(model().join("scenarios/pin-rw.jsonl")).unwrap();
+    let (header, body) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    let base = run(&model().join("scenarios/pin-rw.jsonl"), &[]);
+    let rows = |o: &std::process::Output| -> Vec<serde_json::Value> {
+        String::from_utf8(o.stdout.clone())
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let write = |h: &serde_json::Value, tag: &str| {
+        let path = std::env::temp_dir().join(format!("hbm3-header-{tag}-{}.jsonl", std::process::id()));
+        fs::write(&path, format!("{h}\n{body}")).unwrap();
+        path
+    };
+    let object = header.as_object_mut().unwrap();
+    object.remove("setup_fs");
+    object.remove("hold_fs");
+    let path = write(&header, "omitted");
+    let omitted = run(&path, &[]);
+    assert!(omitted.status.success(), "{}", String::from_utf8_lossy(&omitted.stderr));
+    assert_eq!(rows(&omitted), rows(&base));
+    header["hold_fs"] = serde_json::json!(20000);
+    let path = write(&header, "mismatch");
+    let rejected = run(&path, &[]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Table 92"));
+}

@@ -24,10 +24,11 @@ pub fn run(input: &str, profile: &str) -> Result<(), String> {
     let raw = fs::read_to_string(profile).map_err(|e| e.to_string())?;
     let (header, batches) = parse(&text)?;
     let config: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let (setup_fs, hold_fs) = crate::pin_run::ca_window(&header, &config)?;
     let model = ActPinSession::with_data_strobes(
         config.validate()?,
-        SimDuration(header.setup_fs),
-        SimDuration(header.hold_fs),
+        SimDuration(setup_fs),
+        SimDuration(hold_fs),
         header.window_source,
     )?;
     session(

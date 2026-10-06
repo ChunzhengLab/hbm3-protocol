@@ -168,23 +168,26 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE27\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE28\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE27\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE28\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
         }
         Ok(session)
     }
+    /// `setup`/`hold` must equal the profile's CA tIS/tIH (Table 92); the
+    /// CA window's source is the profile. `_window_source` names the WRITE
+    /// data window where one exists (`with_write_data`).
     pub fn new(
         config: ValidatedConfig,
         setup: SimDuration,
         hold: SimDuration,
-        source: String,
+        _window_source: String,
     ) -> Result<Self> {
-        Self::build(config, setup, hold, source, false)
+        Self::build(config, setup, hold, false)
     }
     /// Enable C0..C7 alongside the row bus. READ output is still logical beats;
     /// WRITE requires a future WDQS/DQ adapter and will fail if data is absent.
@@ -192,9 +195,9 @@ impl ActPinSession {
         config: ValidatedConfig,
         setup: SimDuration,
         hold: SimDuration,
-        source: String,
+        _window_source: String,
     ) -> Result<Self> {
-        Self::build(config, setup, hold, source, true)
+        Self::build(config, setup, hold, true)
     }
     pub fn with_write_data(
         config: ValidatedConfig,
@@ -219,7 +222,7 @@ impl ActPinSession {
             SimTime(0),
             contract.clone(),
         )?;
-        let mut session = Self::build(config, setup, hold, source, true)?;
+        let mut session = Self::build(config, setup, hold, true)?;
         session.write_config = Some(contract);
         Ok(session)
     }
@@ -251,7 +254,6 @@ impl ActPinSession {
         config: ValidatedConfig,
         setup: SimDuration,
         hold: SimDuration,
-        source: String,
         columns: bool,
     ) -> Result<Self> {
         if config.raw().transfer_failure_policy != crate::config::TransferFailurePolicy::Stop
@@ -287,14 +289,29 @@ impl ActPinSession {
         if config.raw().ca_parity.is_some() && !columns {
             return Err("CA parity requires both row and column pins".into());
         }
-        if setup.0 == 0
-            || hold.0 == 0
-            || setup
-                .0
-                .checked_add(hold.0)
-                .is_none_or(|sum| sum >= config.raw().ck_period_fs / 2)
-        {
-            return Err("ACT setup+hold must fit within a half CK".into());
+        // Table 92 tIS/tIH are device parameters from the profile; the
+        // caller's setup/hold (a pin file header) must agree with them. The
+        // same pair still bounds the WRITE data window until that has its
+        // own Table 92 parameters.
+        let ck = config.raw().ck_period_fs;
+        let ca = config
+            .raw()
+            .ca_input
+            .as_ref()
+            .and_then(|ca| ca.at(ck, ck))
+            .ok_or("pin sessions require the profile's ca_input (Table 92 tIS/tIH/tCIPW)")?;
+        // The protocol frontier trails input by the longest CA confirmation
+        // of any declared period, so a later period never confirms early.
+        let ca_config = config.raw().ca_input.as_ref().expect("checked above");
+        let confirm = std::iter::once(ca.confirmation())
+            .chain(ca_config.periods.iter().filter_map(|p| ca_config.at(ck, p.period_fs)).map(|t| t.confirmation()))
+            .max()
+            .unwrap_or(ca.hold);
+        if (setup.0, hold.0) != (ca.setup, ca.hold) {
+            return Err(format!(
+                "pin input setup/hold {}/{} fs differ from the profile's CA tIS/tIH {}/{} fs (Table 92)",
+                setup.0, hold.0, ca.setup, ca.hold
+            ));
         }
         if config.raw().startup == Startup::Reset && (!columns || config.raw().mrs.is_none()) {
             return Err("Reset pin startup requires columns and MRS".into());
@@ -340,8 +357,11 @@ impl ActPinSession {
                 lanes,
                 setup,
                 hold,
-                rule: "ACT-input-window".into(),
-                source,
+                rule: "CA input window (Table 92 tIS/tIH)".into(),
+                source: format!(
+                    "profile ca_input: {} ({})",
+                    ca_config.setup.evidence.document, ca_config.setup.evidence.locator
+                ),
             },
         )?;
         let clock = clock_monitor(&config)?;
@@ -439,7 +459,7 @@ impl ActPinSession {
             sampler,
             assembler,
             core: Simulator::new(config),
-            hold,
+            hold: SimDuration(confirm),
             next_id: 0,
             stopped: false,
             confirmed_until: None,
@@ -650,6 +670,15 @@ impl ActPinSession {
             return Err("CK epoch change with active strobe receivers".into());
         }
         let half = SimDuration(period / 2);
+        // Table 92 values are speed-bin data: an undeclared period leaves
+        // every later CA sample uncertified.
+        let raw = self.core.config().raw();
+        let timing = raw
+            .ca_input
+            .as_ref()
+            .and_then(|ca| ca.at(raw.profile_ck_fs.unwrap_or(raw.ck_period_fs), period));
+        self.sampler
+            .set_timing(timing.map(|t| (SimDuration(t.setup), SimDuration(t.hold))));
         self.assembler.set_half_period(half)?;
         if let Some(column) = &mut self.column {
             column.set_half_period(half)?;
@@ -1993,6 +2022,16 @@ impl ActPinSession {
             std::mem::take(&mut context.physical_read_declarations);
         let result: Result<()> = (|| {
             for mut frame in batch.frames {
+                // Table 92 values are speed-bin data: at a CK period without
+                // them no CA sample is certified, in any mode (Indeterminate,
+                // not a controller fault; CA parity is not judged either).
+                if frame
+                    .lanes
+                    .iter()
+                    .any(|l| l.faults.contains(&crate::sampling::SampleFault::UndeclaredTiming))
+                {
+                    return Err(crate::sampling::frame_error(&frame.lanes, "CA"));
+                }
                 // Section 6.8.2 b/d: the AWORD MISR modes re-enable the AWORD
                 // input buffers and disable command decode; each CK cycle's
                 // logical samples (after lane repair) feed the AWORD MISR.

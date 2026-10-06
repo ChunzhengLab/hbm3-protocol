@@ -78,7 +78,7 @@ impl RowAssembler {
                     || !l.faults.is_empty()
             })
         {
-            return Err("row sample contains unknown level or sampling violation".into());
+            return Err(crate::sampling::frame_error(&frame.lanes, "row"));
         }
         let bits: [bool; 10] = std::array::from_fn(|i| frame.lanes[i].value == Some(true));
         if let Some((start, command)) = self.power.take() {

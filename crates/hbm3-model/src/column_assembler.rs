@@ -69,7 +69,7 @@ impl ColumnAssembler {
                     || !l.faults.is_empty()
             })
         {
-            return Err("column sample contains unknown level or sampling violation".into());
+            return Err(crate::sampling::frame_error(&frame.lanes, "column"));
         }
         let bits = |f: &SampleFrame| -> [bool; 8] {
             std::array::from_fn(|i| f.lanes[i].value == Some(true))

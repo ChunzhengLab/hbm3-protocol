@@ -243,6 +243,7 @@ impl WriteStrobeReceiver {
                 lanes,
                 setup: config.setup,
                 hold: config.hold,
+                pulse_width: SimDuration(0),
                 rule: "WRITE-tDIVW".into(),
                 source: config.source.clone(),
             },

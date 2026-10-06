@@ -32,6 +32,7 @@ fn sampler() -> ClockedSampler {
             lanes: (0..10).map(|i| format!("R{i}")).collect(),
             setup: SimDuration(2),
             hold: SimDuration(2),
+            pulse_width: SimDuration(0),
             rule: "synthetic-input-window".into(),
             source: "SPEC section 6, synthetic fixture".into(),
         },

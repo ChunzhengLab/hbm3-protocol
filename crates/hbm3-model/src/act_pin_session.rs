@@ -357,7 +357,8 @@ impl ActPinSession {
                 lanes,
                 setup,
                 hold,
-                rule: "CA input window (Table 92 tIS/tIH)".into(),
+                pulse_width: SimDuration(ca.pulse_width),
+                rule: "CA input window (Table 92 tIS/tIH/tCIPW)".into(),
                 source: format!(
                     "profile ca_input: {} ({})",
                     ca_config.setup.evidence.document, ca_config.setup.evidence.locator
@@ -678,7 +679,9 @@ impl ActPinSession {
             .as_ref()
             .and_then(|ca| ca.at(raw.profile_ck_fs.unwrap_or(raw.ck_period_fs), period));
         self.sampler
-            .set_timing(timing.map(|t| (SimDuration(t.setup), SimDuration(t.hold))));
+            .set_timing(timing.map(|t| {
+                (SimDuration(t.setup), SimDuration(t.hold), SimDuration(t.pulse_width))
+            }));
         self.assembler.set_half_period(half)?;
         if let Some(column) = &mut self.column {
             column.set_half_period(half)?;
@@ -1655,6 +1658,30 @@ impl ActPinSession {
             self.data_buses[pc].resolve(at, updates)?;
         }
         let batch = self.sampler.advance(at, &control)?;
+        // Table 92 tCIPW: a known CA level narrower than the minimum that no
+        // edge sampled is still an input violation while the receivers are
+        // enabled (mission mode; in low power only R0, Tables 40/41). A
+        // sampled one faults its sample instead. Before mission mode (reset,
+        // initialization) the monitor is not applied (SPEC: not covered).
+        let ck = self.core.config().raw().ck_period_fs;
+        let low_power = self
+            .power
+            .as_ref()
+            .is_some_and(|p| p.disabled_at(at, ck) && p.exit.is_none());
+        if self.initialization.mission()
+            && let Some(p) = batch
+                .narrow_pulses
+                .iter()
+                .find(|p| !low_power || p.pin == "R0")
+        {
+            return Err(format!(
+                "tCIPW: {} held a level from {} fs to {} fs, below the {} fs minimum pulse width (Table 92)",
+                p.pin,
+                p.from.0,
+                p.to.0,
+                self.sampler.pulse_width().0
+            ));
+        }
         let pending = self
             .stage
             .as_mut()

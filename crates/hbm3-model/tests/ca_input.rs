@@ -197,6 +197,83 @@ mod window {
         }
     }
     #[test]
+    fn narrow_pulses_on_buffered_off_lanes_are_ignored_in_low_power() {
+        // R5 is Don't Care in power-down (Tables 40/41): a 1 ps pulse there
+        // is no violation; the exit still registers.
+        let mut c = super::wide_pulse(super::config_power_down());
+        c.violation_policy = hbm3_model::config::ViolationPolicy::StrictStop;
+        let mut s = ActPinSession::with_data_strobes(
+            c.validate().unwrap(),
+            SimDuration(TIS),
+            SimDuration(TIH),
+            "synthetic".into(),
+        )
+        .unwrap();
+        let mut events = power_down(60, TIS);
+        let t = NS + 40 * NS / 2 + 100_000;
+        events.entry(t).or_default().push(level("R5", false));
+        events.entry(t + 1_000).or_default().push(level("R5", true));
+        drive(&mut s, events).unwrap();
+        assert!(!s.inspect_core().power_down);
+    }
+    const TCIPW: u64 = 100_000;
+    fn run_wide(events: Events) -> Result<(), String> {
+        let mut s = session(super::wide_pulse(super::config_plain()), TIS, TIH).unwrap();
+        drive(&mut s, events)
+    }
+    fn drive(s: &mut ActPinSession, events: Events) -> Result<(), String> {
+        let through = *events.keys().last().unwrap() + 200_000;
+        for (at, drives) in events {
+            s.advance(SimTime(at), &drives)?;
+        }
+        while let Some(next) = s.next_completion().filter(|n| n.0 <= through) {
+            s.advance(next, &[])?;
+        }
+        Ok(())
+    }
+    /// R5 LOW from `from` to `to` (fs from edge 4), HIGH otherwise.
+    fn pulse(from: i64, to: i64) -> Events {
+        let mut e = base(16);
+        let edge = NS + 4 * NS / 2;
+        e.entry(edge.checked_add_signed(from).unwrap()).or_default().push(level("R5", false));
+        e.entry(edge.checked_add_signed(to).unwrap()).or_default().push(level("R5", true));
+        e
+    }
+    #[test]
+    fn a_sampled_level_must_last_tcipw() {
+        // LOW from tIS before the edge: setup and hold met; the level must
+        // last 100 ps, i.e. until 90 ps after the edge.
+        let from = -(TIS as i64);
+        let to = from + TCIPW as i64;
+        run_wide(pulse(from, to)).unwrap();
+        let err = run_wide(pulse(from, to - 1)).unwrap_err();
+        assert!(err.contains("row sample"), "{err}");
+        // Even past the hold, a narrow sampled level is not repaired by the
+        // later level: the sample stays invalid.
+        let err = run_wide(pulse(from, TIH as i64 + 1)).unwrap_err();
+        assert!(err.contains("row sample"), "{err}");
+    }
+    #[test]
+    fn an_unsampled_narrow_pulse_is_reported_in_mission_mode() {
+        // Between edges (100 ps after edge 4, the next edge 500 ps later).
+        run_wide(pulse(100_000, 100_000 + TCIPW as i64)).unwrap();
+        let err = run_wide(pulse(100_000, 100_000 + TCIPW as i64 - 1)).unwrap_err();
+        assert!(err.contains("tCIPW") && err.contains("R5"), "{err}");
+    }
+    #[test]
+    fn a_pending_pulse_check_survives_a_snapshot() {
+        let from = -(TIS as i64);
+        let events = pulse(from, from + TCIPW as i64 - 1);
+        let cut = NS + 2 * NS + 50_000;
+        let (before, after): (Events, Events) = events.into_iter().partition(|(at, _)| *at <= cut);
+        let mut s = session(super::wide_pulse(super::config_plain()), TIS, TIH).unwrap();
+        drive(&mut s, before).unwrap();
+        let mut restored =
+            ActPinSession::from_snapshot_bytes(&s.snapshot_bytes("tcipw").unwrap(), "tcipw").unwrap();
+        let continuous = drive(&mut s, after.clone()).unwrap_err();
+        assert_eq!(drive(&mut restored, after).unwrap_err(), continuous);
+    }
+    #[test]
     fn apar_window_faults_are_reported_not_decoded() {
         // Without CA parity support APAR is monitored for a valid level
         // (Tables 30/31 note 2): a window fault is reported, commands go on.
@@ -211,6 +288,12 @@ mod window {
             );
         }
     }
+}
+/// Table 92 tCIPW: synthetic 100 ps with tIS = tIH = 10 ps, so the level
+/// minimum outlasts the hold (confirmation 90 ps after the edge).
+fn wide_pulse(mut c: Config) -> Config {
+    c.ca_input.as_mut().unwrap().pulse_width.value = 100_000;
+    c
 }
 fn config_power_down() -> Config {
     serde_json::from_str(include_str!("../../../profiles/synthetic-power-down.json")).unwrap()

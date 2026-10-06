@@ -16,6 +16,7 @@ fn request(id: &str) -> SampleRequest {
         pin: "dq".into(),
         setup: SimDuration(5),
         hold: SimDuration(3),
+        pulse_width: SimDuration(0),
         rule: "synthetic-window".into(),
         source: "SPEC section 6; mechanism fixture".into(),
     }
@@ -126,6 +127,7 @@ fn explicit_zero_windows_confirm_resolved_batch_without_hiding_unknowns() {
     let zero = |id: &str| SampleRequest {
         setup: SimDuration(0),
         hold: SimDuration(0),
+        pulse_width: SimDuration(0),
         ..request(id)
     };
     let r = s

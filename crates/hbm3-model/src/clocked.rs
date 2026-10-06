@@ -14,8 +14,20 @@ pub struct ClockedConfig {
     pub lanes: Vec<String>,
     pub setup: SimDuration,
     pub hold: SimDuration,
+    /// Minimum width of a level on any lane (Table 92 tCIPW for CA); zero
+    /// for none.
+    #[serde(default)]
+    pub pulse_width: SimDuration,
     pub rule: String,
     pub source: String,
+}
+/// A known level on a lane that lasted less than the pulse width and that no
+/// CK edge sampled (a sampled one faults that sample instead).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrowPulse {
+    pub pin: String,
+    pub from: SimTime,
+    pub to: SimTime,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SampleFrame {
@@ -30,6 +42,8 @@ pub struct ClockBatch {
     pub edge: Option<Edge>,
     pub invalid_clock: bool,
     pub frames: Vec<SampleFrame>,
+    #[serde(default)]
+    pub narrow_pulses: Vec<NarrowPulse>,
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClockedSampler {
@@ -44,6 +58,12 @@ pub struct ClockedSampler {
     /// Pending frames sampled while the timing was unknown.
     #[serde(default)]
     uncertified: BTreeSet<u64>,
+    /// Start and value of each lane's current known level.
+    #[serde(default)]
+    levels: BTreeMap<String, (SimTime, bool)>,
+    /// The latest CK edge (every lane is sampled on it).
+    #[serde(default)]
+    last_edge: Option<SimTime>,
 }
 impl ClockedSampler {
     pub fn new(bus: PinBus, config: ClockedConfig) -> Result<Self> {
@@ -73,6 +93,8 @@ impl ClockedSampler {
             pending: BTreeMap::new(),
             timing_unknown: false,
             uncertified: BTreeSet::new(),
+            levels: BTreeMap::new(),
+            last_edge: None,
         })
     }
     pub fn next_completion(&self) -> Option<SimTime> {
@@ -80,12 +102,16 @@ impl ClockedSampler {
     }
     /// Rebind the setup/hold windows for a new CK period; None when that
     /// period has no declared timing (later samples are not certified).
-    pub(crate) fn set_timing(&mut self, timing: Option<(SimDuration, SimDuration)>) {
+    pub(crate) fn set_timing(&mut self, timing: Option<(SimDuration, SimDuration, SimDuration)>) {
         self.timing_unknown = timing.is_none();
-        if let Some((setup, hold)) = timing {
+        if let Some((setup, hold, pulse_width)) = timing {
             self.config.setup = setup;
             self.config.hold = hold;
+            self.config.pulse_width = pulse_width;
         }
+    }
+    pub(crate) fn pulse_width(&self) -> SimDuration {
+        self.config.pulse_width
     }
     pub(crate) fn truncate_holds(&mut self, at: SimTime) {
         self.sampler.truncate_holds(at);
@@ -108,8 +134,37 @@ impl ClockedSampler {
             &snapshot[&self.config.positive],
             &snapshot[&self.config.negative],
         );
+        // A known level that ends before the pulse width and that no edge
+        // sampled; an edge in it is judged on that sample instead.
+        let mut narrow_pulses = Vec::new();
+        for pin in &self.config.lanes {
+            let state = &snapshot[pin];
+            if state.changed_at != Some(at) {
+                continue;
+            }
+            if let Some((since, _)) = self.levels.get(pin)
+                && self.config.pulse_width.0 > 0
+                && at.0 - since.0 < self.config.pulse_width.0
+                && self.last_edge.is_none_or(|edge| edge < *since)
+            {
+                narrow_pulses.push(NarrowPulse {
+                    pin: pin.clone(),
+                    from: *since,
+                    to: at,
+                });
+            }
+            match state.value.known().filter(|_| !state.contention) {
+                Some(level) => {
+                    self.levels.insert(pin.clone(), (at, level));
+                }
+                None => {
+                    self.levels.remove(pin);
+                }
+            }
+        }
         let mut requests = Vec::new();
         if let Some(edge) = clock.edge {
+            self.last_edge = Some(at);
             let sequence = self.sequence;
             self.sequence = sequence.checked_add(1).ok_or("sample sequence overflow")?;
             self.pending.insert(sequence, (edge, at));
@@ -122,6 +177,7 @@ impl ClockedSampler {
                     pin: pin.clone(),
                     setup: self.config.setup,
                     hold: self.config.hold,
+                    pulse_width: self.config.pulse_width,
                     rule: self.config.rule.clone(),
                     source: self.config.source.clone(),
                 });
@@ -168,6 +224,7 @@ impl ClockedSampler {
             edge: clock.edge,
             invalid_clock: clock.invalid,
             frames,
+            narrow_pulses,
         })
     }
 }

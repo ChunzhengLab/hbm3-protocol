@@ -199,6 +199,7 @@ fn e1_e2_twenty_physical_inputs_and_independent_edge_sums() {
                         lanes: names.clone(),
                         setup: SimDuration(HOLD),
                         hold: SimDuration(HOLD),
+                        pulse_width: SimDuration(0),
                         rule: "independent physical CA sampling".into(),
                         source: "Table 42; synthetic aperture".into(),
                     },

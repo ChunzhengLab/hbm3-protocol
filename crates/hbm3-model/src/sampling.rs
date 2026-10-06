@@ -15,6 +15,11 @@ pub struct SampleRequest {
     pub setup: SimDuration,
     /// An explicitly zero hold window confirms in the sampling batch.
     pub hold: SimDuration,
+    /// Minimum width of the sampled level (Table 92 tCIPW); zero for none.
+    /// The sample then stays provisional until the level has lasted it,
+    /// at most `pulse_width - setup` after the edge.
+    #[serde(default)]
+    pub pulse_width: SimDuration,
     pub rule: String,
     pub source: String,
 }
@@ -26,6 +31,13 @@ pub enum SampleFault {
         required_fs: u64,
     },
     Hold {
+        changed_at: SimTime,
+        required_until: SimTime,
+    },
+    /// The sampled level, valid at the edge with setup and hold met, ended
+    /// before it had lasted the required pulse width.
+    PulseWidth {
+        level_since: SimTime,
         changed_at: SimTime,
         required_until: SimTime,
     },
@@ -64,6 +76,10 @@ pub struct SamplingBus {
     bus: PinBus,
     pending: BTreeMap<String, SampleReport>,
     used_ids: BTreeSet<String>,
+    /// Per pending sample: the end of its hold window and, with a pulse
+    /// width, the start of the sampled level and the end of its minimum.
+    #[serde(default)]
+    limits: BTreeMap<String, (SimTime, Option<(SimTime, SimTime)>)>,
 }
 impl SamplingBus {
     pub fn new(bus: PinBus) -> Self {
@@ -71,6 +87,7 @@ impl SamplingBus {
             bus,
             pending: BTreeMap::new(),
             used_ids: BTreeSet::new(),
+            limits: BTreeMap::new(),
         }
     }
     pub fn bus(&self) -> &PinBus {
@@ -128,11 +145,25 @@ impl SamplingBus {
         for sample in self.pending.values_mut() {
             let pin = &snapshot[&sample.pin];
             if at < sample.finalized_at && pin.changed_at == Some(at) {
-                sample.faults.push(SampleFault::Hold {
-                    changed_at: at,
-                    required_until: sample.finalized_at,
-                });
-                sample.value = None;
+                let (hold_until, pulse) = self
+                    .limits
+                    .get(&sample.id)
+                    .copied()
+                    .unwrap_or((sample.finalized_at, None));
+                if at < hold_until {
+                    sample.faults.push(SampleFault::Hold {
+                        changed_at: at,
+                        required_until: hold_until,
+                    });
+                    sample.value = None;
+                } else if let Some((since, until)) = pulse.filter(|(_, until)| at < *until) {
+                    sample.faults.push(SampleFault::PulseWidth {
+                        level_since: since,
+                        changed_at: at,
+                        required_until: until,
+                    });
+                    sample.value = None;
+                }
             }
         }
         for request in requests {
@@ -151,13 +182,29 @@ impl SamplingBus {
                 });
                 value = None;
             }
+            let hold_until = at.checked_add(request.hold)?;
+            // A level that met setup began at least `setup` before the edge,
+            // so its minimum width ends by `pulse_width - setup` after it.
+            let confirm = request
+                .hold
+                .0
+                .max(request.pulse_width.0.saturating_sub(request.setup.0));
+            let pulse = (request.pulse_width.0 > 0 && value.is_some())
+                .then(|| {
+                    let since = pin.changed_at.unwrap_or(at);
+                    since
+                        .checked_add(request.pulse_width)
+                        .map(|until| (since, until))
+                })
+                .transpose()?;
+            self.limits.insert(request.id.clone(), (hold_until, pulse));
             self.pending.insert(
                 request.id.clone(),
                 SampleReport {
                     id: request.id.clone(),
                     pin: request.pin.clone(),
                     sampled_at: at,
-                    finalized_at: at.checked_add(request.hold)?,
+                    finalized_at: at.checked_add(SimDuration(confirm))?,
                     value,
                     rule: request.rule.clone(),
                     source: request.source.clone(),
@@ -173,7 +220,10 @@ impl SamplingBus {
             .collect();
         let mut reports: Vec<_> = completed
             .into_iter()
-            .map(|id| self.pending.remove(&id).expect("pending sample"))
+            .map(|id| {
+                self.limits.remove(&id);
+                self.pending.remove(&id).expect("pending sample")
+            })
             .collect();
         reports.sort_by(|a, b| (a.finalized_at, &a.id).cmp(&(b.finalized_at, &b.id)));
         Ok(reports)

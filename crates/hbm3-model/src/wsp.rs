@@ -482,6 +482,7 @@ impl WspPins {
                             pin: name.clone(),
                             setup: SimDuration(setup.value),
                             hold: SimDuration(hold.value),
+                            pulse_width: SimDuration(0),
                             rule: if edge == Edge::Rising {
                                 "tSR/tHR".into()
                             } else {

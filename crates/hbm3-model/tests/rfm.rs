@@ -826,21 +826,22 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
         bank: bank(pc, b),
         row: 7,
     };
-    for rfm in [true, false] {
+    // Table 35 note 1 (REF:3321) names ACT and REFpb; RFMpb follows REFpb.
+    for third in [
+        Some(Command::RefreshManagementBank { bank: bank(0, 8) }),
+        Some(Command::RefreshBank { bank: bank(0, 8) }),
+        None,
+    ] {
+        let rfm = third.is_some();
         let mut s = Simulator::new(config().validate().unwrap());
         issue(&mut s, 100, "a1", act(0, 0));
         issue(&mut s, 104, "a2", act(0, 4));
-        if rfm {
-            issue(
-                &mut s,
-                108,
-                "rfm",
-                Command::RefreshManagementBank { bank: bank(0, 8) },
-            );
+        if let Some(command) = third {
+            issue(&mut s, 108, "third", command);
         }
         issue(&mut s, 112, "a3", act(0, 12));
         s.run_until(SimTime(113 * CK)).unwrap();
-        // With RFMpb, four events in [100, 116): the next ACT waits.
+        // With RFMpb/REFpb, four events in [100, 116): the next ACT waits.
         let fifth = status(&s, 115, act(0, 1));
         if rfm {
             assert_eq!(fifth, DecisionStatus::BlockedUntil);
@@ -862,4 +863,119 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
     s.run_until(SimTime(141 * CK)).unwrap();
     assert_ne!(status(&s, 149, all(1)), DecisionStatus::Allowed);
     assert_eq!(status(&s, 150, all(1)), DecisionStatus::Allowed);
+}
+#[test]
+fn table32_matrix_separates_encoding_permission_from_timing() {
+    // Table 32 (REF:2433–2498), transcribed by hand: which PRE may sit on
+    // the falling edge after a rising-edge row command. Only the "Table 32
+    // PRE edge" rule is asserted here; tPPD, recovery and state rules are
+    // separate blockers and may also apply (R.1-10).
+    #[derive(Clone, Copy, PartialEq)]
+    enum Row {
+        Rnop,
+        Bank,
+        All,
+        LowPower,
+        Exit,
+    }
+    let mut c = config();
+    let power: hbm3_model::config::Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-power.json")).unwrap();
+    c.power_down = power.power_down;
+    c.self_refresh = power.self_refresh;
+    c.features.extend(["power_down".into(), "self_refresh".into()]);
+    let mut reset: Parameter = c.refresh.as_ref().unwrap().rfc_pb.clone();
+    reset.value = 20 * CK;
+    reset.unit = Unit::Fs;
+    c.rfm.as_mut().unwrap().self_refresh_reset = Some(reset);
+    let prior_bank = bank(0, 0);
+    // (name, setup commands at ns offsets before the prior, prior, row kind,
+    // reference edge offset in ns: ACT pairs with its second rising edge).
+    type Case = (&'static str, Vec<(u64, Command)>, Option<Command>, Row, u64);
+    let rows: Vec<Case> = vec![
+        ("RNOP", vec![], None, Row::Rnop, 0),
+        ("ACT", vec![], Some(Command::Activate { bank: prior_bank, row: 7 }), Row::Bank, 1),
+        ("PREab", vec![], Some(Command::PrechargeAll { pc: 0 }), Row::All, 0),
+        ("PREpb", vec![], Some(Command::Precharge { bank: prior_bank }), Row::Bank, 0),
+        ("REFab", vec![], Some(Command::RefreshAll { pc: 0 }), Row::All, 0),
+        ("REFpb", vec![], Some(Command::RefreshBank { bank: prior_bank }), Row::Bank, 0),
+        ("RFMab", vec![], Some(Command::RefreshManagementAll { pc: 0 }), Row::All, 0),
+        ("RFMpb", vec![], Some(Command::RefreshManagementBank { bank: prior_bank }), Row::Bank, 0),
+        ("PDE", vec![], Some(Command::PowerDownEnter), Row::LowPower, 0),
+        ("SRE", vec![], Some(Command::SelfRefreshEnter), Row::LowPower, 0),
+        ("PDX", vec![(0, Command::PowerDownEnter)], Some(Command::PowerDownExit), Row::Exit, 0),
+        ("SRX", vec![(0, Command::SelfRefreshEnter)], Some(Command::SelfRefreshExit), Row::Exit, 0),
+    ];
+    // Candidates: (command, same PC as the prior, all-bank PRE, same bank).
+    let candidates = [
+        (Command::Precharge { bank: prior_bank }, true, false, true),
+        (Command::Precharge { bank: bank(0, 5) }, true, false, false),
+        (Command::PrechargeAll { pc: 0 }, true, true, true),
+        (Command::Precharge { bank: bank(1, 0) }, false, false, false),
+        (Command::PrechargeAll { pc: 1 }, false, true, false),
+    ];
+    for (name, setup, prior, row, reference) in rows {
+        let mut s = Simulator::new(c.clone().validate().unwrap());
+        // Low-power exits follow their entry after the minimum stay.
+        let at = if setup.is_empty() { 100 } else { 200 };
+        for (offset, command) in setup {
+            issue(&mut s, 100 + offset, &format!("setup-{name}"), command);
+        }
+        if let Some(command) = prior {
+            issue(&mut s, at, name, command);
+        }
+        s.run_until(SimTime((at + reference) * CK)).unwrap();
+        for (candidate, same_pc, all, same_bank) in candidates.iter().cloned() {
+            let forbidden = match row {
+                Row::Rnop => false,
+                Row::Bank => same_pc && (all || same_bank),
+                Row::All => same_pc,
+                Row::LowPower | Row::Exit => true,
+            };
+            let d = s
+                .evaluate(
+                    SimTime((at + reference) * CK + CK / 2),
+                    &input("pre", candidate.clone()),
+                )
+                .unwrap()
+                .decision;
+            if row == Row::LowPower {
+                // PDE/SRE/PDX/SRX occupy both edges of their cycle (Table
+                // 30): the falling edge is taken, whatever the PC.
+                assert!(
+                    d.blockers.iter().any(|b| b.rule.rule == "shared R/C command slot conflict"),
+                    "{name} then {candidate:?}: {:?}",
+                    d.blockers
+                );
+                continue;
+            }
+            let table32 = d.blockers.iter().any(|b| b.rule.rule == "Table 32 PRE edge");
+            assert_eq!(table32, forbidden, "{name} then {candidate:?}: {:?}", d.blockers);
+        }
+    }
+}
+#[test]
+fn refpb_needs_its_bank_idle_and_trp_satisfied() {
+    // Table 35 note 2 (REF:3321): REFpb to a bank requires the bank idle
+    // with tRP met. tRP 10 ns (synthetic).
+    let status = |s: &Simulator, ns: u64| {
+        s.evaluate(
+            SimTime(ns * CK),
+            &input("ref", Command::RefreshBank { bank: bank(0, 3) }),
+        )
+        .unwrap()
+        .decision
+        .status
+    };
+    let mut s = Simulator::new(config().validate().unwrap());
+    issue(&mut s, 100, "a", Command::Activate { bank: bank(0, 3), row: 7 });
+    s.run_until(SimTime(101 * CK)).unwrap();
+    assert_ne!(status(&s, 130), DecisionStatus::Allowed);
+    issue(&mut s, 130, "p", Command::Precharge { bank: bank(0, 3) });
+    s.run_until(SimTime(131 * CK)).unwrap();
+    assert_ne!(status(&s, 139), DecisionStatus::Allowed);
+    assert_eq!(status(&s, 140), DecisionStatus::Allowed);
+    issue(&mut s, 140, "ref", Command::RefreshBank { bank: bank(0, 3) });
+    s.run_until(SimTime(141 * CK)).unwrap();
+    assert!(matches!(s.bank(bank(0, 3)), BankState::Refreshing { .. }));
 }

@@ -173,17 +173,29 @@ fn wdr_update_latches_reset_without_resetting_wrapper_and_ignores_channel_bits()
 
 #[test]
 fn both_reset_sources_must_clear_in_either_order() {
+    // Table 112 (REF:13988–14015), by hand: RESET_n LOW / HBM_RESET 0 and 1
+    // hold reset; HIGH / 1 holds reset; only HIGH / 0 leaves it (to the
+    // initialization sequence, not straight to Ready).
     for external_first in [false, true] {
         let mut s = core();
         control(&mut s, 0, InitAction::FunctionalReset { wrst_low: true });
         port(&mut s, CK, PortEvent::ReleaseReset);
         load(&mut s, 2 * CK, 5);
+        s.run_until(SimTime(19 * CK)).unwrap();
+        // Row LOW / 0.
+        assert!(!s.inspect().test_port.hbm_reset);
+        assert_eq!(s.initialization_state(), InitState::ResetHeld);
         set(&mut s, 20 * CK, Logic::One);
         control(&mut s, 23 * CK, InitAction::ClockStatic);
+        s.run_until(SimTime(23 * CK)).unwrap();
+        // Row LOW / 1.
+        assert!(s.inspect().test_port.hbm_reset);
+        assert_eq!(s.initialization_state(), InitState::ResetHeld);
         let first = 22 * CK + TRES;
         if external_first {
             control(&mut s, first, InitAction::ReleaseReset);
             s.run_until(SimTime(first)).unwrap();
+            // Row HIGH / 1 (asserted below).
             assert!(s.inspect().test_port.hbm_reset);
             set(&mut s, first + CK, Logic::Zero);
         } else {
@@ -194,6 +206,8 @@ fn both_reset_sources_must_clear_in_either_order() {
         }
         assert_eq!(s.initialization_state(), InitState::ResetHeld);
         s.run_until(SimTime(first + 3 * CK)).unwrap();
+        // Row HIGH / 0.
+        assert!(!s.inspect().test_port.hbm_reset);
         assert_eq!(s.initialization_state(), InitState::PrechargedPowerDown);
         assert_eq!(s.inspect().test_port.instruction, Instruction::HbmReset);
         assert!(!s.inspect().test_port.reset_asserted);

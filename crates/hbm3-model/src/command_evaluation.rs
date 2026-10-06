@@ -1158,7 +1158,23 @@ impl Simulator {
                 if Self::add(reference, self.ck() / 2)? != issued.start {
                     continue;
                 }
-                let disallowed = match issued.command {
+                // Table 32 rows PDX/SRX: no PRE on the falling edge after
+                // them, whichever PC (tXP/tXS block it as well, separately).
+                // Rows PDE/SRE need no rule: they occupy both edges of their
+                // cycle (Table 30).
+                let exit = matches!(
+                    prior.command,
+                    Command::PowerDownExit | Command::SelfRefreshExit
+                );
+                // Table 32 row PREab: no PRE to its PC. Accepted PREab is
+                // also recorded per bank; this keeps the rule explicit.
+                let target_pc = match issued.command {
+                    Command::PrechargeAll { pc } => Some(pc),
+                    Command::Precharge { bank } => Some(bank.pc),
+                    _ => None,
+                };
+                let prior_all = matches!(prior.command, Command::PrechargeAll { pc } if Some(pc) == target_pc);
+                let disallowed = target_pc.is_some() && (exit || prior_all) || match issued.command {
                     Command::PrechargeAll { pc } => {
                         matches!(
                             prior.command,
@@ -1184,7 +1200,7 @@ impl Simulator {
                         "Table 32 PRE edge",
                         "JESD238B.01 Table 32",
                         Some(Self::add(issued.start, self.ck() / 2)?),
-                        "Table 32 disallows same-bank PRE on following falling edge; PREab following row command requires other PC",
+                        "Table 32 disallows same-bank PRE on following falling edge; PREab following a row command, and any PRE after PREab, require other PC; no PRE follows PDX/SRX",
                         vec![
                             Cause::Command {
                                 operation: prior.id.clone(),

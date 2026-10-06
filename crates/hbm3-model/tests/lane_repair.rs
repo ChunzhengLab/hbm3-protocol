@@ -92,14 +92,45 @@ fn table_row(v: LaneVector, physical: &[&str], logical: &[&str]) {
             assert!(!m.disabled.contains(p));
         }
     }
+    // Pins on no repair chain never move (Tables 45/46/51; section 6.7).
     for p in [
-        "CK_t", "CK_c", "AERR", "WDQS0_t", "RDQS0_t", "DPAR0", "DERR0",
+        "CK_t", "CK_c", "AERR", "WDQS0_t", "WDQS0_c", "WDQS1_t", "WDQS1_c", "RDQS0_t",
+        "RDQS0_c", "RDQS1_t", "RDQS1_c", "DPAR0", "DPAR1", "DERR0", "DERR1",
     ] {
         assert!(!m.input.contains_key(p) && !m.output.contains_key(p) && !m.disabled.contains(p));
     }
 }
+/// Lanes of another chain keep their own bumps.
+fn unmoved(v: LaneVector, pins: &[&str]) {
+    let m = v.mapping();
+    for &p in pins {
+        assert_eq!(m.input.get(p).map(String::as_str), Some(p), "{p}, {v:?}");
+        assert_eq!(m.output.get(p).map(String::as_str), Some(p), "{p}, {v:?}");
+        assert!(!m.disabled.contains(p));
+    }
+}
 #[test]
 fn table_45_46_51_124_hand_transcribed_mapping_rows() {
+    let row = [
+        "R1", "R2", "R3", "R0", "R4", "R5", "R6", "R7", "R8", "R9",
+    ];
+    let column = [
+        "C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "APAR", "ARFU",
+    ];
+    // Tables 49/50 (REF:5371–5497) are this Table 45 case: R0 broken, the
+    // column chain unchanged.
+    unmoved(vector(&[(5, 0)]), &column);
+    // Tables 47/48 (REF:5239–5363) are the Table 46 C4 case below: the row
+    // chain unchanged.
+    unmoved(vector(&[(4, 4)]), &row);
+    // Tables 52/53 (REF:5726–5877) are the Table 51 ECC0 case below: byte 1
+    // unchanged.
+    unmoved(
+        vector(&[(0, 0)]),
+        &[
+            "ECC1", "DQ8", "DQ9", "DQ10", "DQ11", "DQ12", "DQ13", "DQ14", "DQ15", "DBI1",
+        ],
+    );
     table_row(
         vector(&[(5, 0)]),
         &[

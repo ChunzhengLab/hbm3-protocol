@@ -3962,3 +3962,56 @@ fn shared_wrst_cutting_hard_repair_is_not_withdrawn_by_the_stack() {
     assert!(channel.row_repair().pending.is_none());
     assert_eq!(channel.row_repair().hard_unknown.len(), 1);
 }
+#[test]
+fn table66_self_rep_covers_each_stack_height_with_two_instructions_per_sid() {
+    // Table 66 (REF:7192–7219), by hand: 4H SID {0} in 2 instructions, 8H
+    // {0,1} in 4, 12H {0,1,2} in 6, 16H {0,1,2,3} in 8 — one SELF_REP per
+    // SID and channel group (1Ch, 1Dh). Heights by Table 4 density code.
+    // The fixture's vendor groups are 1Ch = channels 0–7, 1Dh = 8–15.
+    let groups = cfg().row_repair.unwrap().self_repair.unwrap();
+    let mut all: Vec<u8> = groups.group_1c.iter().chain(&groups.group_1d).copied().collect();
+    all.sort();
+    assert_eq!(all, (0..16).collect::<Vec<u8>>());
+    for (code, sids, instructions) in [
+        ("0000", vec![0u8], 2),
+        ("0001", vec![0, 1], 4),
+        ("0010", vec![0, 1, 2], 6),
+        ("0011", vec![0, 1, 2, 3], 8),
+    ] {
+        assert_eq!(sids.len() * 2, instructions);
+        for sid in 0..4u8 {
+            let mut config = cfg();
+            config.density_code = code.into();
+            if code != "0000" {
+                config.timings.insert(
+                    Timing::CcdReadSid,
+                    config.timings[&Timing::CcdShort].clone(),
+                );
+            }
+            let present = sids.contains(&sid);
+            // Channel 0 is in 1Ch: 1Dh does not select it.
+            let mut other = Core::new(config.clone());
+            other.program(0x1d1a, self_word(1, u32::from(sid), 0, false), 9);
+            assert_eq!(other.s.row_repair().self_repair.run, SelfRepairRun::NotRunning);
+            let mut c = Core::new(config);
+            c.load(0x1c1a);
+            c.shift(&bits(self_word(1, u32::from(sid), 0, false), 9));
+            if present {
+                c.port(update(false));
+                assert!(
+                    matches!(c.s.row_repair().self_repair.run, SelfRepairRun::Running { sid: s, .. } if s == sid),
+                    "{code} SID{sid}"
+                );
+            } else {
+                c.reject(
+                    c.t + 1,
+                    Command::TestPort {
+                        event: update(false),
+                    },
+                    DecisionStatus::NeedsAction,
+                    "self repair SID",
+                );
+            }
+        }
+    }
+}

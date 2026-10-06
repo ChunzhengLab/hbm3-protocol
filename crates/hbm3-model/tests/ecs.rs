@@ -1062,3 +1062,46 @@ fn ended_or_cancelled_sre_cannot_supply_a_later_ecs_result() {
         assert!(s.inspect().ecs_effects.is_empty());
     }
 }
+#[test]
+fn table57_log_overwrite_priority_all_sixteen_cells() {
+    // Table 57 (REF:6480–6508), transcribed by hand; rows previous log,
+    // columns current error. ERRTH 0 lets every CEs qualify for logging, so
+    // the threshold filter is not what is being observed.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Cell {
+        Nothing,
+        Update,
+        Maintain,
+    }
+    use Cell::*;
+    let order = [Severity::Ne, Severity::Ces, Severity::Cem, Severity::Ue];
+    let table = [
+        [Nothing, Update, Update, Update],
+        [Maintain, Update, Update, Update],
+        [Maintain, Maintain, Update, Update],
+        [Maintain, Maintain, Maintain, Update],
+    ];
+    let corrected = |s: Severity| matches!(s, Severity::Ces | Severity::Cem).then(|| data(300));
+    let mut c = config();
+    c.ecs.as_mut().unwrap().threshold.value = 0;
+    for (p, previous) in order.into_iter().enumerate() {
+        for (n, current) in order.into_iter().enumerate() {
+            let mut s = seeded_config(c.clone());
+            result(&mut s, 100, "old", previous, corrected(previous), 0);
+            result(&mut s, 200, "new", current, corrected(current), 0);
+            let log = s.inspect().ecs.logs[0].clone();
+            let cell = (previous, current);
+            match table[p][n] {
+                Nothing => assert!(log.is_none(), "{cell:?}"),
+                Update => {
+                    let log = log.unwrap();
+                    assert_eq!((log.cycle.as_str(), log.severity), ("new", current), "{cell:?}");
+                }
+                Maintain => {
+                    let log = log.unwrap();
+                    assert_eq!((log.cycle.as_str(), log.severity), ("old", previous), "{cell:?}");
+                }
+            }
+        }
+    }
+}

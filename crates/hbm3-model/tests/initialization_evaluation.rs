@@ -470,3 +470,27 @@ fn queried_control_never_executes_queued_input_and_missing_parameters_do_not_pas
         FactKey::Configuration
     );
 }
+#[test]
+fn table108_note1_every_rfu_opcode_updates_to_bypass() {
+    // Table 108 (REF:12911–13180), by hand: opcodes 03h, 04h, 0Ch and
+    // 1Ch–3Fh are RFU; note 1 sends an unsupported encoding to BYPASS. Codes
+    // the simulator does not model (e.g. 01h) stay Unsupported instead.
+    let rfu = [0x03u16, 0x04, 0x0c].into_iter().chain(0x1c..=0x3f);
+    for opcode in rfu {
+        let mut s = core(Startup::Preinitialized);
+        let at = load(&mut s, opcode);
+        commit(
+            &mut s,
+            at,
+            port(
+                "update",
+                PortEvent::Falling {
+                    select_wir: true,
+                    update: true,
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(s.inspect().test_port.instruction, Instruction::Bypass, "{opcode:#x}");
+    }
+}

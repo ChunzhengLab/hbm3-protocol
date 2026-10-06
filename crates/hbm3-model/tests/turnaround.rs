@@ -73,15 +73,24 @@ fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
 /// READ bank 0 at 70 ns, WRITE bank 4 `gap` tCK later (after an MRS to RL
 /// `rl` at 10 ns when given); the WRITE's acceptance result.
 fn read_then_write(rl: Option<u8>, gap: u64) -> Result<(), String> {
-    let mut s = Simulator::new(config().validate().unwrap());
-    if let Some(rl) = rl {
-        issue(&mut s, 10 * CK, "mrs", Command::ModeRegisterSet { address: 2, value: rl });
+    run(config(), &[(2, rl)], 0, gap)
+}
+/// The same on `c`, after MRS `(address, value)` pairs at 10, 14, .. ns, with
+/// the WRITE to bank 4 of PC `write_pc`.
+fn run(c: Config, mrs: &[(u8, Option<u8>)], write_pc: u8, gap: u64) -> Result<(), String> {
+    let mut s = Simulator::new(c.validate().unwrap());
+    for (i, (address, value)) in mrs.iter().enumerate() {
+        if let Some(value) = value {
+            let at = (10 + 4 * i as u64) * CK;
+            issue(&mut s, at, &format!("mrs{i}"), Command::ModeRegisterSet { address: *address, value: *value });
+        }
     }
+    let target = BankKey { pc: write_pc, sid: 0, bank: 4 };
     issue(&mut s, 30 * CK, "act0", Command::Activate { bank: bank(0), row: 1 });
-    issue(&mut s, 34 * CK, "act4", Command::Activate { bank: bank(4), row: 1 });
+    issue(&mut s, 34 * CK, "act4", Command::Activate { bank: target, row: 1 });
     issue(&mut s, 70 * CK, "read", Command::Read { bank: bank(0), column: 0 });
     let at = (70 + gap) * CK;
-    issue(&mut s, at, "write", Command::Write { bank: bank(4), column: 0 });
+    issue(&mut s, at, "write", Command::Write { bank: target, column: 0 });
     s.run_until(SimTime(at + CK)).map(|_| ())
 }
 #[test]
@@ -103,3 +112,30 @@ fn a_higher_rl_moves_the_turnaround_beyond_the_declared_trtw() {
     assert!(err.contains("drive contention"), "{err}");
     read_then_write(Some(8), 7).unwrap();
 }
+#[test]
+fn the_other_pc_keeps_its_own_bus() {
+    // Occupancy is per PC (DWORD): the WRITE that contends on PC0 is legal
+    // on PC1 beside the same READ.
+    assert!(run(config(), &[(2, Some(8))], 0, 6).is_err());
+    run(config(), &[(2, Some(8))], 1, 6).unwrap();
+}
+#[test]
+fn parity_latency_moves_both_dpar_drives_alike() {
+    // RPAR/WPAR on (MR0 = 0x30), PL 4: DPAR is driven 4 tCK after its data
+    // in both directions, so the turnaround boundary after RL 8 stays at 7
+    // tCK, and DPAR never contends with data pins.
+    let parity = || {
+        let mut c: Config = serde_json::from_str(include_str!(
+            "../../../profiles/synthetic-data-parity.json"
+        ))
+        .unwrap();
+        let base = config();
+        c.pin_timing = base.pin_timing;
+        c.timings.get_mut(&Timing::Rtw).unwrap().value = 6 * CK;
+        c
+    };
+    let err = run(parity(), &[(0, Some(0x30)), (2, Some(8))], 0, 6).unwrap_err();
+    assert!(err.contains("drive contention"), "{err}");
+    run(parity(), &[(0, Some(0x30)), (2, Some(8))], 0, 7).unwrap();
+}
+

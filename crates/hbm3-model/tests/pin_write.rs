@@ -448,7 +448,15 @@ fn full_pin_read(seamless: bool) {
 /// (PC0 at 30 ns, PC1 at 31 ns; seamless: both on PC0); returns the session
 /// after the run.
 fn full_pin_read_run(c: Config, seamless: bool) -> ActPinSession {
-    let mut s = ActPinSession::with_data_strobes(
+    let (mut s, input) = full_pin_read_input(c, seamless);
+    for (at, drives) in input {
+        s.advance(SimTime(at), &drives).unwrap();
+    }
+    s
+}
+/// The session and pin events of `full_pin_read_run`, not yet run.
+fn full_pin_read_input(c: Config, seamless: bool) -> (ActPinSession, BTreeMap<u64, Vec<PinDrive>>) {
+    let s = ActPinSession::with_data_strobes(
         c.validate().unwrap(),
         SimDuration(10_000),
         SimDuration(10_000),
@@ -519,10 +527,7 @@ fn full_pin_read_run(c: Config, seamless: bool) -> ActPinSession {
             value,
         }));
     }
-    for (at, drives) in input {
-        s.advance(SimTime(at), &drives).unwrap();
-    }
-    s
+    (s, input)
 }
 
 #[test]
@@ -1854,6 +1859,120 @@ mod read_window {
         );
         let t0 = pins(&snapshots, 0, edge + 212_500);
         assert_eq!(bit(&t0, 0), Logic::X);
+    }
+    /// Events in (from, to] with the session's own wakeups in between.
+    fn step(
+        s: &mut ActPinSession,
+        e: &BTreeMap<u64, Vec<PinDrive>>,
+        from: Option<u64>,
+        to: u64,
+    ) {
+        let first = from.map_or(0, |f| f + 1);
+        for (at, d) in e.range(first..=to) {
+            while let Some(t) = s.next_completion().filter(|t| t.0 < *at) {
+                s.advance(t, &[]).unwrap();
+            }
+            s.advance(SimTime(*at), d).unwrap();
+        }
+        if !e.contains_key(&to) {
+            while let Some(t) = s.next_completion().filter(|t| t.0 < to) {
+                s.advance(t, &[]).unwrap();
+            }
+            s.advance(SimTime(to), &[]).unwrap();
+        }
+    }
+    #[test]
+    fn a_snapshot_between_beats_resumes_like_the_continuous_run() {
+        // PC0 beat 0 leaves its window at 36.21 ns, beat 1 enters at 36.25.
+        let c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        let cut = 36 * CK + QH + 10_000;
+        let (mut continuous, e) = full_pin_read_input(c.clone(), false);
+        let (mut split, _) = full_pin_read_input(c, false);
+        let end = *e.keys().last().unwrap();
+        step(&mut continuous, &e, None, cut);
+        step(&mut split, &e, None, cut);
+        let between = split.drain_read_pins();
+        let (_, last) = between.iter().rev().find(|(pc, _)| *pc == 0).unwrap();
+        assert!((0..32).all(|i| last.pins[&format!("DQ{i}")].value == Logic::X));
+        continuous.drain_read_pins();
+        let bytes = split.snapshot_bytes("x-window").unwrap();
+        let mut restored = ActPinSession::from_snapshot_bytes(&bytes, "x-window").unwrap();
+        step(&mut continuous, &e, Some(cut), end);
+        step(&mut restored, &e, Some(cut), end);
+        let after: Vec<_> = restored.drain_read_pins();
+        assert_eq!(
+            format!("{after:?}"),
+            format!("{:?}", continuous.drain_read_pins())
+        );
+        // Beat 1 still arrives in its window after the restore.
+        let beat1 = pins(&after, 0, 36 * CK + CK / 4);
+        let sampled = sample_dword(std::array::from_fn(|i| &beat1[&format!("DQ{i}")]));
+        assert_eq!((sampled.value, sampled.known_mask), (101, u32::MAX));
+        assert_eq!(
+            restored.snapshot_bytes("end").unwrap(),
+            continuous.snapshot_bytes("end").unwrap()
+        );
+    }
+    #[test]
+    fn reset_inside_a_read_window_revives_no_cached_beat() {
+        // RESET_n 100 ps into PC0 beat 2's window (36.5 ns): neither the
+        // cached beat nor any later window event drives a value again,
+        // continuously or after a restore at the reset.
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        let init: Config = serde_json::from_str(include_str!(
+            "../../../profiles/synthetic-pin-initialization.json"
+        ))
+        .unwrap();
+        c.mrs = init.mrs;
+        c.features.push("mrs".into());
+        let (s, mut e) = full_pin_read_input(c, false);
+        e.get_mut(&0).unwrap().push(drive("RESET_n".into(), true));
+        let reset = 36 * CK + 2 * CK / 4 + 100_000;
+        for restore in [false, true] {
+            let mut s = s.clone();
+            step(&mut s, &e, None, reset - 1);
+            let x = |pin: &str| PinDrive {
+                pin: pin.into(),
+                driver: Driver::Controller,
+                value: Logic::X,
+            };
+            s.advance(
+                SimTime(reset),
+                &[drive("RESET_n".into(), false), x("CK_t"), x("CK_c")],
+            )
+            .unwrap();
+            if restore {
+                let bytes = s.snapshot_bytes("reset").unwrap();
+                s = ActPinSession::from_snapshot_bytes(&bytes, "reset").unwrap();
+            }
+            let strobes: BTreeMap<u64, Vec<PinDrive>> = e
+                .range(reset + 1..)
+                .map(|(at, d)| {
+                    (*at, d.iter().filter(|d| d.pin.starts_with("WDQS")).cloned().collect())
+                })
+                .collect();
+            let end = *strobes.keys().last().unwrap() + 4 * CK;
+            step(&mut s, &strobes, Some(reset), end);
+            // Reset leaves the DWORD outputs undefined (X, SPEC section 6);
+            // no known beat value is driven again.
+            let mut checked = 0;
+            for (pc, snapshot) in s.drain_read_pins() {
+                if snapshot.at.0 >= reset {
+                    checked += 1;
+                    for i in 0..32 {
+                        let device = snapshot.pins[&format!("DQ{i}")].drivers.get(&Driver::Device);
+                        assert!(
+                            device.is_none_or(|v| *v == Logic::X),
+                            "restore {restore}: PC{pc} DQ{i} {device:?} at {}",
+                            snapshot.at.0
+                        );
+                    }
+                }
+            }
+            assert!(checked > 0);
+        }
     }
 }
 

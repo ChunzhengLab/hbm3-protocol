@@ -364,7 +364,10 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
         });
     }
     let pl_delay = cycles(plan.mode.pl_cycles, ck)?;
-    let parity_enabled = crate::data_parity::enabled(plan.mode.mr0, input.write);
+    // Section 6.8.2 g: a DWORD loopback READ has no parity logic (DPAR
+    // copies DQ2 with PL 0 instead).
+    let parity_enabled = crate::data_parity::enabled(plan.mode.mr0, input.write)
+        && (input.write || !crate::loopback::enabled(plan.mode.mr7));
     if parity_enabled {
         let p = config
             .raw()

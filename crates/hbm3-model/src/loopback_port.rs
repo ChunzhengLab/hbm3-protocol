@@ -215,6 +215,14 @@ impl Simulator {
         }
         self.loopback.aword_updated = Some(at);
     }
+    /// The raw lanes and DPAR copy of a produced loopback READ beat.
+    pub(crate) fn take_loopback_read(
+        &mut self,
+        operation: &str,
+        index: u8,
+    ) -> Option<(crate::loopback::RawLanes, crate::pins::Logic)> {
+        self.loopback.read_raw.remove(&format!("{operation}#{index}"))
+    }
     pub fn loopback(&self) -> &LoopbackState {
         &self.loopback
     }
@@ -407,6 +415,22 @@ impl Simulator {
             }
         }
         beat.metadata = Some(metadata);
+        // Section 6.8.2 g (REF:6050): in LFSR and Register read modes DPAR
+        // carries a copy of the DWORD's logical DQ2 (DQ34 on PC1) with PL 0,
+        // whatever MR0 RPAR says; reading the sticky bits leaves it
+        // unspecified, as do the other modes (X).
+        let dpar = if !sticky && matches!(dmode, DwordMode::Lfsr | DwordMode::Register) {
+            if beat.known_mask & 4 != 0 {
+                crate::pins::Logic::from(beat.value & 4 != 0)
+            } else {
+                crate::pins::Logic::X
+            }
+        } else {
+            crate::pins::Logic::X
+        };
+        self.loopback
+            .read_raw
+            .insert(format!("{operation}#{index}"), (raw, dpar));
         self.observe(
             "ReadBeatProduced",
             operation,

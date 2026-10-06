@@ -32,7 +32,8 @@ fn cfg() -> Config {
     let evidence = serde_json::json!({"kind":"Synthetic","document":"pin loopback regression","locator":"invented fixture, not device timing"});
     v["loopback"] = serde_json::json!({
         "capture_delay":{"value":40 * NS,"unit":"Fs","evidence":evidence},
-        "config_delay":{"value":40 * NS,"unit":"Fs","evidence":evidence}
+        "config_delay":{"value":40 * NS,"unit":"Fs","evidence":evidence},
+        "register_storage":{"storage":"All","evidence":evidence}
     });
     serde_json::from_value(v).unwrap()
 }
@@ -73,6 +74,16 @@ const WR: u64 = 80;
 /// MR0 (WDBI/RDBI), MR7 Preset then MISR mode, PDE with tCPDED, then one
 /// loopback WRITE on PC0 with every raw lane driven at its latch.
 fn events() -> (Events, u64) {
+    events_with(3, false)
+}
+/// READ to PC0 bank 0 column 3 (Table 31; READ is C0..C2 = H,L,H).
+const READ: [[bool; 8]; 2] = [
+    [true, false, true, false, false, false, false, false],
+    [false, false, false, true, true, false, false, false],
+];
+/// The READ (when `read`) follows the WRITE by RD - WR ns.
+const RD: u64 = 110;
+fn events_with(mode: u8, read: bool) -> (Events, u64) {
     let mut e = Events::new();
     for (p, v) in [
         ("CK_t", false), ("CK_c", true), ("RESET_n", true), ("WRST_n", false),
@@ -85,11 +96,15 @@ fn events() -> (Events, u64) {
     let commands: BTreeMap<u64, [[bool; 8]; 2]> = [
         (10, mrs(0, 3)),
         (25, mrs(7, 1)),
-        (40, mrs(7, 1 | (3 << 3))),
-        (WR, WRITE),
+        (40, mrs(7, 1 | (mode << 3))),
     ]
     .into();
-    let end = WR + 20;
+    let mut commands = commands;
+    commands.insert(WR, WRITE);
+    if read {
+        commands.insert(RD, READ);
+    }
+    let end = if read { RD + 20 } else { WR + 20 };
     for half in 2..=2 * end {
         let at = half * NS / 2;
         let cycle = half / 2;
@@ -115,6 +130,26 @@ fn events() -> (Events, u64) {
         }
         drive(&mut e, at, "CK_t", bit(rising));
         drive(&mut e, at, "CK_c", bit(!rising));
+    }
+    if read {
+        // The host releases the data pins after its WRITE burst.
+        let t = (WR + 12) * NS;
+        for i in 0..32 {
+            drive(&mut e, t, format!("DQ{i}"), Logic::Z);
+        }
+        for i in 0..4 {
+            drive(&mut e, t, format!("DBI{i}"), Logic::Z);
+        }
+        for i in 0..2 {
+            drive(&mut e, t, format!("ECC{i}"), Logic::Z);
+            drive(&mut e, t, format!("SEV{i}"), Logic::Z);
+        }
+        // READ (RL 6): the host drives the 20-edge WDQS train from RD + 4.
+        for edge in 0..20u64 {
+            let at = (RD + 4) * NS + edge * UI;
+            drive(&mut e, at, "WDQS0_t", bit(edge % 2 == 0));
+            drive(&mut e, at, "WDQS0_c", bit(edge % 2 != 0));
+        }
     }
     // WL 4: WDQS train from WR + 3 ns, data on edges 4..11.
     let first = (WR + 3) * NS;
@@ -163,6 +198,9 @@ fn session() -> ActPinSession {
 }
 /// The command-level oracle: same MRS/PDE/WRITE times, same raw lanes.
 fn command_level() -> Simulator {
+    command_level_with(3, false)
+}
+fn command_level_with(mode: u8, read: bool) -> Simulator {
     let mut s = Simulator::new(cfg().validate().unwrap());
     let send = |s: &mut Simulator, at: u64, id: &str, command: Command| {
         s.enqueue_batch(InputBatch {
@@ -177,7 +215,7 @@ fn command_level() -> Simulator {
     };
     send(&mut s, 10 * NS, "mr0", Command::ModeRegisterSet { address: 0, value: 3 });
     send(&mut s, 25 * NS, "mr7a", Command::ModeRegisterSet { address: 7, value: 1 });
-    send(&mut s, 40 * NS, "mr7b", Command::ModeRegisterSet { address: 7, value: 1 | (3 << 3) });
+    send(&mut s, 40 * NS, "mr7b", Command::ModeRegisterSet { address: 7, value: 1 | (mode << 3) });
     send(&mut s, PDE * NS, "pde", Command::PowerDownEnter);
     send(&mut s, WR * NS, "w", Command::Write { bank: BankKey { pc: 0, sid: 0, bank: 0 }, column: 3 });
     for k in 0..8u64 {
@@ -192,7 +230,10 @@ fn command_level() -> Simulator {
         })
         .unwrap();
     }
-    s.run_until(SimTime((WR + 20) * NS)).unwrap();
+    if read {
+        send(&mut s, RD * NS, "r", Command::Read { bank: BankKey { pc: 0, sid: 0, bank: 0 }, column: 3 });
+    }
+    s.run_until(SimTime(((if read { RD } else { WR }) + 20) * NS)).unwrap();
     s
 }
 #[test]
@@ -239,4 +280,73 @@ fn a_sev_lane_window_violation_fails_the_loopback_beat() {
     let mut s = session();
     let err = run(&mut s, &e, end).unwrap_err();
     assert!(err.contains("setup/hold"), "{err}");
+}
+
+/// Section 6.8.2 f/g (REF:6038-6050): a loopback READ outputs raw lanes —
+/// DQ not DBI-encoded even with RDBI on, DBI/ECC/SEV as stored — and, in
+/// Register mode, DPAR carries the beat's DQ2 with PL 0. Register mode with
+/// all-UI storage reads back the WRITE's raw lanes. Oracle: the
+/// command-level LoopbackReadBeat of the same sequence.
+#[test]
+fn a_loopback_read_drives_raw_lanes_and_copies_dq2_onto_dpar() {
+    let (e, end) = events_with(2, true);
+    let mut s = session();
+    run(&mut s, &e, end).unwrap();
+    let pins = s.drain_read_pins();
+    let mut c = command_level_with(2, true);
+    let oracle: Vec<_> = c
+        .drain_observations()
+        .into_iter()
+        .filter(|o| o.kind == "LoopbackReadBeat")
+        .collect();
+    assert_eq!(oracle.len(), 8);
+    let level = |b: bool| if b { Logic::One } else { Logic::Zero };
+    for (k, o) in oracle.iter().enumerate() {
+        // Register mode returns what was written.
+        let (written, written_raw) = beat(k as u64);
+        let beat = o.beat.unwrap();
+        let raw: RawLanes = serde_json::from_str(&o.detail).unwrap();
+        assert_eq!((beat.value, raw.dbi, raw.sev), (written.value, written_raw.dbi, written_raw.sev));
+        // Data edge k: RD + RL + k UI (tWDQS2DQ_O 0 in this profile).
+        let at = (RD + 6) * NS + k as u64 * UI;
+        let p = &pins
+            .iter()
+            .find(|(pc, v)| *pc == 0 && v.at == SimTime(at))
+            .unwrap_or_else(|| panic!("no PC0 output at {at}"))
+            .1
+            .pins;
+        assert_eq!(beat.known_mask, u32::MAX);
+        for i in 0..32 {
+            assert_eq!(p[&format!("DQ{i}")].value, level(beat.value >> i & 1 != 0), "beat {k} DQ{i}");
+        }
+        for i in 0..4 {
+            assert_eq!(p[&format!("DBI{i}")].value, level(raw.dbi >> i & 1 != 0), "beat {k} DBI{i}");
+        }
+        let md = beat.metadata.unwrap();
+        for i in 0..2 {
+            assert_eq!(p[&format!("ECC{i}")].value, level(md.value >> i & 1 != 0));
+            assert_eq!(p[&format!("SEV{i}")].value, level(raw.sev >> i & 1 != 0));
+        }
+        assert_eq!(p["DPAR"].value, level(beat.value & 4 != 0), "beat {k} DPAR");
+    }
+    // Released after the burst.
+    let after = pins
+        .iter()
+        .filter(|(pc, v)| *pc == 0 && v.at.0 > (RD + 9) * NS)
+        .last()
+        .unwrap();
+    assert_eq!(after.1.pins["DPAR"].value, Logic::Z);
+    assert_eq!(after.1.pins["SEV0"].value, Logic::Z);
+}
+#[test]
+fn dpar_is_unspecified_outside_lfsr_and_register_reads() {
+    // MISR-mode read: REF:6050 defines the copy only for LFSR and Register
+    // reads; elsewhere DPAR is X.
+    let (e, end) = events_with(3, true);
+    let mut s = session();
+    run(&mut s, &e, end).unwrap();
+    let pins = s.drain_read_pins();
+    let at = (RD + 6) * NS;
+    let p = &pins.iter().find(|(pc, v)| *pc == 0 && v.at == SimTime(at)).unwrap().1.pins;
+    assert_eq!(p["DPAR"].value, Logic::X);
 }

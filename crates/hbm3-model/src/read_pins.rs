@@ -17,6 +17,9 @@ pub enum ReadPinAction {
     PreconditionOdd,
     PreconditionEven,
     Data(Beat),
+    /// DWORD loopback READ beat (section 6.8.2 f/g): raw DQ, DBI (driven
+    /// only with RDBI), ECC and SEV, nothing encoded; DPAR carries the copy.
+    LoopbackData(Beat, crate::loopback::RawLanes, Logic),
     /// Table 92 window class `c` takes the cached beat (see `set_windows`).
     DataValid(u8),
     /// Window class `c` leaves its guaranteed window: driven lanes go X.
@@ -68,6 +71,9 @@ pub struct ReadPinBus {
     pending: BTreeMap<String, Logic>,
     #[serde(default)]
     pending_parity: Option<Logic>,
+    /// A loopback READ drives DPAR with its DQ2 copy until release.
+    #[serde(default)]
+    loopback_dpar: bool,
     encoder: crate::dbi::DbiEncoder,
     last_parity: Logic,
     normal_derr: Logic,
@@ -120,6 +126,7 @@ impl ReadPinBus {
             windows: vec![],
             pending: BTreeMap::new(),
             pending_parity: None,
+            loopback_dpar: false,
         })
     }
     /// Install the Table 92 window classes (logical lanes per class).
@@ -321,6 +328,39 @@ impl ReadPinBus {
                         self.pending = values;
                     }
                 }
+                ReadPinAction::LoopbackData(beat, raw, dpar) => {
+                    let bit = |known: u8, value: u8, i: usize| {
+                        if known >> i & 1 == 0 {
+                            Logic::X
+                        } else if value >> i & 1 != 0 {
+                            Logic::One
+                        } else {
+                            Logic::Zero
+                        }
+                    };
+                    let md = beat.metadata.unwrap_or_default();
+                    let mut values = BTreeMap::new();
+                    for (lane, value) in drive_dword(*beat).into_iter().enumerate() {
+                        values.insert(format!("DQ{lane}"), value);
+                    }
+                    for byte in 0..4 {
+                        values.insert(
+                            format!("DBI{byte}"),
+                            if self.rdbi { bit(raw.dbi_known, raw.dbi, byte) } else { Logic::Z },
+                        );
+                    }
+                    for lane in 0..2 {
+                        values.insert(format!("ECC{lane}"), bit(md.known_mask, md.value, lane));
+                        device.insert(format!("SEV{lane}"), bit(raw.sev_known, raw.sev, lane));
+                    }
+                    device.insert("DPAR".into(), *dpar);
+                    self.loopback_dpar = true;
+                    if self.windows.is_empty() {
+                        device.extend(values);
+                    } else {
+                        self.pending = values;
+                    }
+                }
                 ReadPinAction::DataValid(class) => {
                     for lane in self.windows.get(usize::from(*class)).ok_or("unknown READ window class")? {
                         if let Some(value) = self.pending.get(lane) {
@@ -349,6 +389,9 @@ impl ReadPinBus {
                     }
                     for lane in 0..2 {
                         device.insert(format!("ECC{lane}"), Logic::Z);
+                    }
+                    if std::mem::take(&mut self.loopback_dpar) {
+                        device.insert("DPAR".into(), Logic::Z);
                     }
                     for lane in 0..32 {
                         device.insert(format!("DQ{lane}"), Logic::Z);

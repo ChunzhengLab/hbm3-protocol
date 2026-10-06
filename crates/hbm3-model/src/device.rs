@@ -839,10 +839,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-33\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-34\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-33\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-34\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -2220,16 +2220,6 @@ impl Simulator {
             || self.batches.contains(&batch.at.0)
         {
             return Err("closed, duplicate timestamp or stopped session".into());
-        }
-        // The pin-level DWORD loopback READ output (undecoded raw lanes,
-        // section 6.8.2 f) is not modeled yet; WRITEs sample raw lanes.
-        if pins
-            && self.registers.read(7)?.is_some_and(crate::loopback::enabled)
-            && batch.commands.iter().any(|i| {
-                matches!(i.command, Command::Read { .. } | Command::ReadAuto { .. })
-            })
-        {
-            return Err("unsupported: pin-level DWORD loopback READ output is not modeled; section 6.8.2 f".into());
         }
         let submitted = batch.commands.clone();
         let mut automatic = BTreeSet::new();

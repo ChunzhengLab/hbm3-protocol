@@ -151,6 +151,10 @@ pub struct LoopbackState {
     /// READ output groups (UI0-3, UI4-7) per byte, fixed at the first beat.
     #[serde(default)]
     pub read_groups: std::collections::BTreeMap<String, [[Word; 2]; 4]>,
+    /// Raw DBI/SEV of a produced loopback READ beat and its DPAR copy,
+    /// keyed "transfer#index", until the pin outputs take them.
+    #[serde(default)]
+    pub read_raw: std::collections::BTreeMap<String, (RawLanes, crate::pins::Logic)>,
 }
 impl Default for LoopbackState {
     fn default() -> Self {
@@ -167,6 +171,7 @@ impl Default for LoopbackState {
             raw_inputs: Default::default(),
             write_groups: Default::default(),
             read_groups: Default::default(),
+            read_raw: Default::default(),
         }
     }
 }

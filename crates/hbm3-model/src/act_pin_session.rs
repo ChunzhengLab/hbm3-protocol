@@ -163,15 +163,21 @@ struct OutputWork {
     required_parity: Vec<(String, u8, usize)>,
     supplied_parity: std::collections::BTreeMap<(String, u8), crate::pins::Logic>,
     supplied_data: std::collections::BTreeMap<(String, u8), crate::memory::Beat>,
+    /// DWORD loopback READ beats: raw DBI/SEV and the DPAR copy.
+    #[serde(default)]
+    supplied_raw: std::collections::BTreeMap<
+        (String, u8),
+        (crate::loopback::RawLanes, crate::pins::Logic),
+    >,
 }
 impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE35\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE36\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE35\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE36\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -679,6 +685,7 @@ impl ActPinSession {
             work.required_parity.clear();
             work.supplied_data.clear();
             work.supplied_parity.clear();
+            work.supplied_raw.clear();
         }
 
         Ok(())
@@ -2462,10 +2469,16 @@ impl ActPinSession {
                                         id.clone(),
                                         command.start_rise,
                                         config.clone(),
+                                        // A DWORD loopback READ has no parity
+                                        // burst (section 6.8.2 g).
                                         if self
                                             .core
                                             .mode_register(0)?
                                             .is_some_and(|m| crate::data_parity::enabled(m, false))
+                                            && !self
+                                                .core
+                                                .mode_register(7)?
+                                                .is_some_and(crate::loopback::enabled)
                                         {
                                             Some(
                                                 self.core
@@ -3016,17 +3029,16 @@ impl ActPinSession {
                         if observation.kind == "ReadBeatProduced"
                             && self.read_pc.contains_key(&observation.id)
                         {
-                            self.output_queue
-                                .entry(shift(observation.at)?)
-                                .or_default()
-                                .supplied_data
-                                .insert(
-                                    (
-                                        observation.id.clone(),
-                                        observation.index.ok_or("read beat index missing")?,
-                                    ),
-                                    observation.beat.ok_or("read beat missing")?,
-                                );
+                            let index = observation.index.ok_or("read beat index missing")?;
+                            let raw = self.core.take_loopback_read(&observation.id, index);
+                            let work = self.output_queue.entry(shift(observation.at)?).or_default();
+                            work.supplied_data.insert(
+                                (observation.id.clone(), index),
+                                observation.beat.ok_or("read beat missing")?,
+                            );
+                            if let Some(raw) = raw {
+                                work.supplied_raw.insert((observation.id.clone(), index), raw);
+                            }
                         }
                         if observation.kind == "ReadParityProduced"
                             && self.read_pc.contains_key(&observation.id)
@@ -3082,11 +3094,17 @@ impl ActPinSession {
                     {
                         let (time, mut work) = self.output_queue.pop_first().unwrap();
                         for (id, index, pc) in work.required_data {
+                            let raw = work.supplied_raw.remove(&(id.clone(), index));
                             let beat = work
                                 .supplied_data
                                 .remove(&(id, index))
                                 .ok_or("READ pin event missing core data")?;
-                            work.actions[pc].push(crate::read_pins::ReadPinAction::Data(beat));
+                            work.actions[pc].push(match raw {
+                                Some((raw, dpar)) => {
+                                    crate::read_pins::ReadPinAction::LoopbackData(beat, raw, dpar)
+                                }
+                                None => crate::read_pins::ReadPinAction::Data(beat),
+                            });
                         }
                         for (id, index, pc) in work.required_parity {
                             let value = work

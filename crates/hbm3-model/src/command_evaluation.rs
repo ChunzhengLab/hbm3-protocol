@@ -597,21 +597,6 @@ impl Simulator {
                 vec![self.source_cause(StateSubject::Mode(7))],
             );
         }
-        if loopback
-            && matches!(issued.command, Command::Read { .. })
-            && issued.mr0 & 0x10 != 0
-        {
-            out.coverage.unsupported_command = true;
-            gate(
-                &mut out,
-                S::Unsupported,
-                "DWORD loopback read parity",
-                "JESD238B.01 section 6.8.2 g",
-                None,
-                "loopback reads copy DQ2/DQ34 onto DPAR with PL=0; not modeled",
-                vec![self.source_cause(StateSubject::Mode(0))],
-            );
-        }
         // Section 13.1.1 / Table 20: MR8 OP0 (DA lockout) exists only on
         // channels a and e.
         if matches!(issued.command, Command::ModeRegisterSet { address: 8, value } if value & 1 != 0)

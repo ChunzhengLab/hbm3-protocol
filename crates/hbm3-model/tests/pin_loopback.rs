@@ -332,8 +332,7 @@ fn a_loopback_read_drives_raw_lanes_and_copies_dq2_onto_dpar() {
     // Released after the burst.
     let after = pins
         .iter()
-        .filter(|(pc, v)| *pc == 0 && v.at.0 > (RD + 9) * NS)
-        .last()
+        .rfind(|(pc, v)| *pc == 0 && v.at.0 > (RD + 9) * NS)
         .unwrap();
     assert_eq!(after.1.pins["DPAR"].value, Logic::Z);
     assert_eq!(after.1.pins["SEV0"].value, Logic::Z);

@@ -2974,7 +2974,7 @@ impl Simulator {
                         self.config.raw().transfer_failure_policy,
                     )
                 })
-                .map(|failures| {
+                .inspect(|_| {
                     // Sampled DWORD loopback lanes reach the MISR like
                     // normalized ones (section 6.8.2 f).
                     for beat in beats {
@@ -2985,7 +2985,6 @@ impl Simulator {
                             );
                         }
                     }
-                    failures
                 }),
             _ => Ok(vec![]),
         };

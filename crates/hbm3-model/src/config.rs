@@ -527,8 +527,9 @@ impl PinTimingConfig {
             }
         }
         // Table 93 note 18: tRTW(min) = RU((RL + BL/4 - WL + 0.5) tCK +
-        // tWDQS2DQ_O(max) - tWDQS2DQ_I(min)). The pin path samples write data
-        // on the WDQS edges themselves (trained tWDQS2DQ_I = 0).
+        // tWDQS2DQ_O(max) - tWDQS2DQ_I(min)). tWDQS2DQ_I(min) is taken as 0,
+        // the largest requirement: a single declared write_input delay does
+        // not establish the device's minimum (Table 93 note 34).
         let span = (2 * (rl + 2) * ck + max.value * 2).saturating_sub(2 * wl * ck) + ck;
         let required = span.div_ceil(2 * ck) * ck;
         if let Some(rtw) = c.timings.get(&Timing::Rtw)

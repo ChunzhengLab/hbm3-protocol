@@ -1680,12 +1680,11 @@ impl Ledger {
                 &beat.lane_reports,
             )
             .map_err(Failure::internal)?;
-            let md_enabled = self
-                .get(&beat.input.transfer)
-                .map_err(Failure::internal)?
-                .mode
-                .mr9
-                .is_some_and(|m| m & 1 != 0);
+            let mode = &self.get(&beat.input.transfer).map_err(Failure::internal)?.mode;
+            // DWORD loopback keeps the ECC buffers on and samples them as
+            // raw data (section 6.8.2 f, REF:6036).
+            let md_enabled =
+                mode.mr9.is_some_and(|m| m & 1 != 0) || crate::loopback::enabled(mode.mr7);
             if md_enabled {
                 let md = beat
                     .input
@@ -1748,6 +1747,7 @@ impl Ledger {
                 .lane_reports
                 .iter()
                 .chain(beat.metadata_reports.iter())
+                .chain(beat.raw_reports.iter())
                 .filter(|r| {
                     r.faults.iter().any(|f| {
                         matches!(
@@ -2754,6 +2754,7 @@ mod physical_tests {
             .unwrap();
         let mut receipt = crate::write_strobe::ReceivedWriteBeat {
             metadata_reports: vec![],
+            raw_reports: vec![],
             at: window.at,
             confirmed_at: SimTime(window.hold_until.0 - 1),
             input: crate::device::WriteInput {

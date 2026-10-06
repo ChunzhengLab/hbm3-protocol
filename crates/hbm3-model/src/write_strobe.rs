@@ -110,6 +110,9 @@ pub struct ReceivedWriteBeat {
     pub lane_reports: Vec<SampleReport>,
     #[serde(default)]
     pub metadata_reports: Vec<SampleReport>,
+    /// DWORD loopback: the SEV lanes, sampled as raw data (section 6.8.2 f).
+    #[serde(default)]
+    pub raw_reports: Vec<SampleReport>,
     /// Set when an asynchronous reset at this time ended the hold window.
     #[serde(default)]
     pub reset_at: Option<SimTime>,
@@ -155,6 +158,10 @@ pub struct WriteStrobeReceiver {
     config: WriteStrobeConfig,
     wdbi: bool,
     metadata: bool,
+    /// DWORD loopback (MR7 OP0): DQ/DBI/ECC/SEV are raw data, nothing is
+    /// DBI-decoded (section 6.8.2 f).
+    #[serde(default)]
+    loopback: bool,
     parity_latency: Option<u8>,
     parity_slots: std::collections::BTreeMap<SimTime, (String, u8)>,
     data_dbi: std::collections::BTreeMap<(String, u8), [crate::pins::Logic; 4]>,
@@ -197,6 +204,29 @@ impl WriteStrobeReceiver {
         wdbi: bool,
         parity_latency: Option<u8>,
         metadata: bool,
+    ) -> Result<Self> {
+        Self::build(transfer, command_at, config, wdbi, parity_latency, metadata, false)
+    }
+    /// DWORD loopback WRITE (section 6.8.2 f, REF:6030–6042): the same WDQS
+    /// train, latch and windows; DQ, DBI (with WDBI on), ECC and SEV are all
+    /// sampled as raw lanes and none is decoded.
+    pub fn new_loopback(
+        transfer: String,
+        command_at: SimTime,
+        config: WriteStrobeConfig,
+        wdbi: bool,
+        parity_latency: Option<u8>,
+    ) -> Result<Self> {
+        Self::build(transfer, command_at, config, wdbi, parity_latency, true, true)
+    }
+    fn build(
+        transfer: String,
+        command_at: SimTime,
+        config: WriteStrobeConfig,
+        wdbi: bool,
+        parity_latency: Option<u8>,
+        metadata: bool,
+        loopback: bool,
     ) -> Result<Self> {
         if parity_latency.is_some_and(|pl| pl > 4) {
             return Err("reserved WRITE parity latency".into());
@@ -255,6 +285,10 @@ impl WriteStrobeReceiver {
         definitions.extend((0..2).map(|i| (format!("ECC{i}"), Direction::Bidirectional)));
         if metadata {
             lanes.extend((0..2).map(|i| format!("ECC{i}")));
+        }
+        definitions.extend((0..2).map(|i| (format!("SEV{i}"), Direction::Bidirectional)));
+        if loopback {
+            lanes.extend((0..2).map(|i| format!("SEV{i}")));
         }
         definitions.push(("DPAR".into(), Direction::Bidirectional));
         if parity_latency.is_some() {
@@ -350,6 +384,7 @@ impl WriteStrobeReceiver {
             sampler,
             wdbi,
             metadata,
+            loopback,
             parity_latency,
             parity_slots,
             data_dbi: Default::default(),
@@ -375,13 +410,14 @@ impl WriteStrobeReceiver {
         if self.stopped || self.completed || self.ids.contains(&transfer) {
             return Err("closed train or duplicate WRITE transfer".into());
         }
-        let candidate = Self::new_with_metadata(
+        let candidate = Self::build(
             transfer.clone(),
             command_at,
             self.config.clone(),
             self.wdbi,
             self.parity_latency,
             self.metadata,
+            self.loopback,
         )?;
         if self.frontier.is_some_and(|at| candidate.first_edge <= at)
             || candidate.first_edge.0.abs_diff(self.first_edge.0) % self.config.ck.0 != 0
@@ -543,7 +579,8 @@ impl WriteStrobeReceiver {
                 }
                 // JESD238B.01 6.2.1: DBI HIGH inverts its byte; ECC is
                 // independent. Unknown/faulty DBI makes only that byte unknown.
-                if self.wdbi {
+                // DWORD loopback keeps the wire value (section 6.8.2 f).
+                if self.wdbi && !self.loopback {
                     for byte in 0..4 {
                         let mask = 0xffu32 << (byte * 8);
                         let report = &frame.lanes[32 + byte];
@@ -589,16 +626,41 @@ impl WriteStrobeReceiver {
                     beat.metadata = Some(md);
                 }
                 let data_reports = frame.lanes[..data_lane_count].to_vec();
+                // DWORD loopback raw lanes: DBI as received (0 is assumed
+                // with WDBI off, REF:6034), SEV as received (REF:6036).
+                let (raw, raw_reports) = if self.loopback {
+                    let mut raw = crate::loopback::RawLanes::default();
+                    let known = |r: &SampleReport| r.value.filter(|_| r.faults.is_empty());
+                    for byte in 0..4 {
+                        let value = if self.wdbi { known(&frame.lanes[32 + byte]) } else { Some(false) };
+                        if let Some(high) = value {
+                            raw.dbi_known |= 1 << byte;
+                            raw.dbi |= u8::from(high) << byte;
+                        }
+                    }
+                    let sev = frame.lanes[data_lane_count + 2..data_lane_count + 4].to_vec();
+                    for (lane, r) in sev.iter().enumerate() {
+                        if let Some(high) = known(r) {
+                            raw.sev_known |= 1 << lane;
+                            raw.sev |= u8::from(high) << lane;
+                        }
+                    }
+                    (Some(raw), sev)
+                } else {
+                    (None, vec![])
+                };
                 beats.push(ReceivedWriteBeat {
                     at: frame.at,
                     confirmed_at: frame.confirmed_at,
                     input: WriteInput {
                         transfer,
                         index,
-                        beat, raw: None,
+                        beat,
+                        raw,
                     },
                     lane_reports: data_reports,
                     metadata_reports,
+                    raw_reports,
                     reset_at: None,
                 });
             }

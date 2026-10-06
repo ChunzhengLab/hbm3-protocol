@@ -839,10 +839,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-32\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-33\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-32\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-33\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -2221,21 +2221,15 @@ impl Simulator {
         {
             return Err("closed, duplicate timestamp or stopped session".into());
         }
-        // The pin-level DWORD loopback data path (raw DBI/SEV sampling and
-        // undecoded output, section 6.8.2 f) is not modeled.
+        // The pin-level DWORD loopback READ output (undecoded raw lanes,
+        // section 6.8.2 f) is not modeled yet; WRITEs sample raw lanes.
         if pins
             && self.registers.read(7)?.is_some_and(crate::loopback::enabled)
             && batch.commands.iter().any(|i| {
-                matches!(
-                    i.command,
-                    Command::Read { .. }
-                        | Command::Write { .. }
-                        | Command::ReadAuto { .. }
-                        | Command::WriteAuto { .. }
-                )
+                matches!(i.command, Command::Read { .. } | Command::ReadAuto { .. })
             })
         {
-            return Err("unsupported: pin-level DWORD loopback data path is not modeled; section 6.8.2 f".into());
+            return Err("unsupported: pin-level DWORD loopback READ output is not modeled; section 6.8.2 f".into());
         }
         let submitted = batch.commands.clone();
         let mut automatic = BTreeSet::new();
@@ -2989,6 +2983,19 @@ impl Simulator {
                         beats,
                         self.config.raw().transfer_failure_policy,
                     )
+                })
+                .map(|failures| {
+                    // Sampled DWORD loopback lanes reach the MISR like
+                    // normalized ones (section 6.8.2 f).
+                    for beat in beats {
+                        if let Some(raw) = beat.input.raw {
+                            self.loopback.raw_inputs.insert(
+                                format!("{}#{}", beat.input.transfer, beat.input.index),
+                                raw,
+                            );
+                        }
+                    }
+                    failures
                 }),
             _ => Ok(vec![]),
         };

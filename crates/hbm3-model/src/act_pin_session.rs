@@ -168,10 +168,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE34\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE35\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE34\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE35\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -1112,6 +1112,10 @@ impl ActPinSession {
     }
     pub fn inspect_core(&self) -> crate::device::Inspection {
         self.core.inspect()
+    }
+    /// The core's loopback (MISR/LFSR) state.
+    pub fn loopback(&self) -> &crate::loopback::LoopbackState {
+        self.core.loopback()
     }
     pub fn stopped(&self) -> bool {
         self.stopped
@@ -2198,6 +2202,10 @@ impl ActPinSession {
                 }
                 self.advance_power_outputs(frame.at)?;
                 let ck = self.core.config().raw().ck_period_fs;
+                // DWORD loopback in PD/SR after tCPDED (section 6.8.2 c,
+                // REF:5998-6000): the column bus stays live, the row bus
+                // carries only R0 static LOW until PDX/SRX.
+                let mut loopback_frame = false;
                 if let Some(power) = &self.power {
                     let valid = |i: usize, value: bool| {
                         frame
@@ -2224,7 +2232,9 @@ impl ActPinSession {
                         }
                         continue;
                     }
-                    if power.exit.is_none() && power.disabled_at(frame.at, ck) {
+                    let loopback_live =
+                        power.loopback && power.exit.is_none() && frame.at >= power.parity_off;
+                    if power.exit.is_none() && (power.disabled_at(frame.at, ck) || loopback_live) {
                         if !valid(0, false) && !valid(0, true) {
                             return Err("invalid low-power R0 sample".into());
                         }
@@ -2258,8 +2268,18 @@ impl ActPinSession {
                             if let Some(column) = &mut self.column {
                                 column.invalidate_clock();
                             }
+                            continue;
                         }
-                        continue;
+                        if !loopback_live {
+                            continue;
+                        }
+                        if !valid(0, false) {
+                            return Err(
+                                "DWORD loopback in PD/SR keeps R0 static LOW; section 6.8.2 c"
+                                    .into(),
+                            );
+                        }
+                        loopback_frame = true;
                     }
                     if power.exit.is_none()
                         && frame.at < power.parity_off
@@ -2276,7 +2296,7 @@ impl ActPinSession {
                     }
                     // After tCPDED, parity is off. The remaining valid-clock
                     // interval still requires valid AWORD input levels.
-                    if power.exit.is_none() && frame.at >= power.parity_off {
+                    if power.exit.is_none() && frame.at >= power.parity_off && !loopback_frame {
                         if frame
                             .lanes
                             .iter()
@@ -2298,7 +2318,7 @@ impl ActPinSession {
                         .iter()
                         .zip([false, true, false])
                         .all(|(l, b)| l.value == Some(b) && l.faults.is_empty());
-                if power_first || self.assembler.pending_power().is_some() {
+                if !loopback_frame && (power_first || self.assembler.pending_power().is_some()) {
                     if !frame.lanes[10..18]
                         .iter()
                         .all(|l| l.value.is_some() && l.faults.is_empty())
@@ -2342,11 +2362,14 @@ impl ActPinSession {
                     {
                         self.pending_mrs = Some(column_frame.at);
                     }
+                    // DWORD loopback: RNOP with R0 = LOW (REF:6000 step 5).
                     if self.pending_mrs.is_some()
                         && !frame.lanes.iter().enumerate().all(|(i, l)| {
                             l.value.is_some()
                                 && l.faults.is_empty()
-                                && (i >= 4 || l.value == Some(true))
+                                && (i >= 4
+                                    || l.value == Some(true)
+                                    || (loopback_frame && i == 0 && l.value == Some(false)))
                         })
                     {
                         return Err("MRS requires RNOP on both sampled row edges".into());
@@ -2514,28 +2537,39 @@ impl ActPinSession {
                             if let Some(receiver) = &mut self.write_receivers[pc] {
                                 receiver.append(id.clone(), command.start_rise)?;
                             } else {
-                                let mut receiver =
+                                let wdbi = self.core.mode_register(0)?.is_some_and(|mr0| mr0 & 2 != 0);
+                                let parity_latency = if self
+                                    .core
+                                    .mode_register(0)?
+                                    .is_some_and(|m| crate::data_parity::enabled(m, true))
+                                {
+                                    Some(self.core.mode_register(1)?.ok_or("PL uninitialized")? >> 5)
+                                } else {
+                                    None
+                                };
+                                // Section 6.8.2 f: DWORD loopback samples raw lanes.
+                                let mut receiver = if self
+                                    .core
+                                    .mode_register(7)?
+                                    .is_some_and(crate::loopback::enabled)
+                                {
+                                    crate::write_strobe::WriteStrobeReceiver::new_loopback(
+                                        id.clone(),
+                                        command.start_rise,
+                                        config.clone(),
+                                        wdbi,
+                                        parity_latency,
+                                    )?
+                                } else {
                                     crate::write_strobe::WriteStrobeReceiver::new_with_metadata(
                                         id.clone(),
                                         command.start_rise,
                                         config.clone(),
-                                        self.core.mode_register(0)?.is_some_and(|mr0| mr0 & 2 != 0),
-                                        if self
-                                            .core
-                                            .mode_register(0)?
-                                            .is_some_and(|m| crate::data_parity::enabled(m, true))
-                                        {
-                                            Some(
-                                                self.core
-                                                    .mode_register(1)?
-                                                    .ok_or("PL uninitialized")?
-                                                    >> 5,
-                                            )
-                                        } else {
-                                            None
-                                        },
+                                        wdbi,
+                                        parity_latency,
                                         self.core.mode_register(9)?.is_some_and(|m| m & 1 != 0),
-                                    )?;
+                                    )?
+                                };
                                 let mut initial = Vec::new();
                                 for pin in [
                                     "WDQS_t".to_string(),
@@ -2546,6 +2580,7 @@ impl ActPinSession {
                                 .chain((0..32).map(|i| format!("DQ{i}")))
                                 .chain((0..4).map(|i| format!("DBI{i}")))
                                 .chain((0..2).map(|i| format!("ECC{i}")))
+                                .chain((0..2).map(|i| format!("SEV{i}")))
                                 {
                                     for (driver, value) in
                                         &self.data_buses[pc].inspect(&pin)?.drivers
@@ -2571,6 +2606,9 @@ impl ActPinSession {
                         }
                         self.core.enqueue_sampled_column(id, command)?;
                     }
+                }
+                if loopback_frame {
+                    continue;
                 }
                 if let Some(row) = self.assembler.push(frame)? {
                     let id = format!("pin-act-{}", self.next_id);
@@ -2685,13 +2723,21 @@ impl ActPinSession {
                                 let permitted = self.core.clock_stop_permitted_after()?.ok_or(
                                     "internal: low-power entry without core clock permission",
                                 )?;
-                                let power = crate::pin_power::Episode::new(
+                                let mut power = crate::pin_power::Episode::new(
                                     &record.command,
                                     record.start,
                                     self.core.config().raw(),
                                     permitted,
                                 )?;
-                                if let Some(ca) = &mut self.ca_parity {
+                                // Section 6.8.2 c/h: DWORD loopback enabled before
+                                // entry keeps the buffers on and parity active.
+                                power.loopback = self
+                                    .core
+                                    .mode_register(7)?
+                                    .is_some_and(crate::loopback::enabled);
+                                if let Some(ca) = &mut self.ca_parity
+                                    && !power.loopback
+                                {
                                     ca.begin_low_power(record.start)?;
                                 }
                                 let (entry, cycles) = self

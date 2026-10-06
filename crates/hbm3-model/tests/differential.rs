@@ -931,6 +931,8 @@ fn nonzero_strobe_offsets_keep_logical_results_and_move_read_outputs() {
             read_output: fs(od, "tWDQS2DQ_O actual"),
             read_output_min: fs(1_000_000, "tWDQS2DQ_O min"),
             read_output_max: fs(2_400_000, "tWDQS2DQ_O max"),
+            read_lane_offsets: Default::default(),
+            read_offsets_evidence: None,
         });
         let trace = dense_trace();
         let label = format!("tDQSS {dqss} fs");

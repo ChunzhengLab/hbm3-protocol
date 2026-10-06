@@ -436,6 +436,42 @@ pub struct PinTimingConfig {
     pub read_output: Parameter,
     pub read_output_min: Parameter,
     pub read_output_max: Parameter,
+    /// Fixed per-lane position of the latest valid data transition after
+    /// its RDQS edge (signed fs, DWORD-local Table 38 names, both PCs);
+    /// absent lanes transition on the edge. RDQS itself is the reference.
+    #[serde(default)]
+    pub read_lane_offsets: std::collections::BTreeMap<String, i64>,
+    /// Required when `read_lane_offsets` is declared.
+    #[serde(default)]
+    pub read_offsets_evidence: Option<Evidence>,
+}
+/// Table 38 read de-skew groups of one DWORD (DWORD-local names; REF:3776–3820);
+/// RDQS is a regular output of T4 (REF:3780).
+pub const READ_DESKEW_GROUPS: [&[&str]; 6] = [
+    &["DQ0", "DQ1", "DQ2", "DQ8", "DQ9", "DQ10", "ECC0", "ECC1"],
+    &["DQ3", "DQ4", "DQ11", "DQ12", "RD0", "DPAR"],
+    &["DQ5", "DQ6", "DQ7", "DQ13", "DQ14", "DQ15", "DBI0", "DBI1"],
+    &["DQ16", "DQ17", "DQ18", "DQ24", "DQ25", "DQ26", "SEV0", "SEV1"],
+    &["DQ19", "DQ20", "DQ27", "DQ28", "RD1", "RDQS"],
+    &["DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3"],
+];
+/// Table 92: tDQ2DQtra_O and tDQ2DQter_O (max, fs).
+pub const READ_SKEW_INTRA_FS: i64 = 10_000;
+pub const READ_SKEW_INTER_FS: i64 = 30_000;
+/// Table 92 READ data window at `ck` under ideal WDQS (tWQSH = tWQSL = 1
+/// UI, UI = tCK/4): (tQH(min), tQW(min)) with tQSH = tQSL = UI - 0.08
+/// tWDQS = 0.84 UI, tQH = min(tQSH, tQSL), tQW = tQH - 0.07 UI; rounded up.
+pub fn read_data_window(ck: u64) -> (u64, u64) {
+    let ui = ck / 4;
+    ((ui * 84).div_ceil(100), (ui * 77).div_ceil(100))
+}
+/// The guaranteed data window of a lane whose latest valid transition is
+/// `offset` after its RDQS edge: (valid from, invalid from), relative to
+/// the edge. The earliest permitted invalid transition is the later of
+/// tQH(min) from the edge and tQW(min) after the valid transition.
+pub fn read_lane_window(ck: u64, offset: i64) -> (i64, i64) {
+    let (qh, qw) = read_data_window(ck);
+    (offset, (qh as i64).max(offset + qw as i64))
 }
 /// Table 93 tDQSS(max) = MIN(200 ps, 0.2 tCK); tDQSS(min) is its negative.
 pub fn dqss_limit_fs(ck_fs: u64) -> u64 {
@@ -450,6 +486,56 @@ pub fn read_output_tail_cycles(ck_fs: u64, read_output_max_fs: u64) -> Result<u6
         .ok_or_else(|| "read output tail overflow".into())
 }
 impl PinTimingConfig {
+    pub fn read_offset(&self, lane: &str) -> i64 {
+        self.read_lane_offsets.get(lane).copied().unwrap_or(0)
+    }
+    /// Table 38 groups with the Table 92 skews, and at every declared
+    /// period a window that closes before the lane's next beat opens.
+    fn validate_read_lanes(&self, kind: ProfileKind, periods: &[u64]) -> Result<()> {
+        if !self.read_lane_offsets.is_empty() {
+            let evidence = self
+                .read_offsets_evidence
+                .as_ref()
+                .filter(|e| !e.document.trim().is_empty() && !e.locator.trim().is_empty())
+                .filter(|e| kind != ProfileKind::Device || e.kind == EvidenceKind::Vendor);
+            if evidence.is_none() {
+                return Err("pin_timing.read_lane_offsets requires concrete source evidence".into());
+            }
+        }
+        let all: Vec<&str> = READ_DESKEW_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+        if self
+            .read_lane_offsets
+            .keys()
+            .any(|k| k == "RDQS" || !all.contains(&k.as_str()))
+        {
+            return Err("pin_timing.read_lane_offsets names a pin outside the Table 38 data groups".into());
+        }
+        let spread = |lanes: &[&str]| {
+            let values: Vec<i64> = lanes.iter().map(|l| self.read_offset(l)).collect();
+            values.iter().max().unwrap() - values.iter().min().unwrap()
+        };
+        if READ_DESKEW_GROUPS.iter().any(|g| spread(g) > READ_SKEW_INTRA_FS)
+            || spread(&all) > READ_SKEW_INTER_FS
+        {
+            // tDQSQtra (20 ps, T4 to RDQS) is implied: RDQS is the zero
+            // reference inside T4, which tDQ2DQtra_O already limits to 10 ps.
+            return Err(
+                "pin_timing.read_lane_offsets exceed Table 92 tDQ2DQtra_O (10 ps within a Table 38 group) or tDQ2DQter_O (30 ps across the DWORD with RDQS)".into(),
+            );
+        }
+        for &ck in periods {
+            for lane in &all {
+                let offset = self.read_offset(lane);
+                let (_, invalid) = read_lane_window(ck, offset);
+                if invalid >= (ck / 4) as i64 + offset {
+                    return Err(format!(
+                        "pin_timing.read_lane_offsets: {lane} at {offset} fs leaves no tQW window before its next beat at tCK {ck} fs (Table 92)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     fn validate(&self, c: &Config) -> Result<()> {
         if self.dqss_evidence.document.trim().is_empty()
             || self.dqss_evidence.locator.trim().is_empty()
@@ -483,6 +569,7 @@ impl PinTimingConfig {
             .clock_epochs
             .as_ref()
             .map_or_else(|| vec![c.ck_period_fs], |e| e.periods_fs.clone());
+        self.validate_read_lanes(c.kind, &periods)?;
         for &ck in &periods {
             if self.dqss_fs.unsigned_abs() > dqss_limit_fs(ck) {
                 return Err(format!(

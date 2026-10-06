@@ -979,3 +979,17 @@ fn refpb_needs_its_bank_idle_and_trp_satisfied() {
     s.run_until(SimTime(141 * CK)).unwrap();
     assert!(matches!(s.bank(bank(0, 3)), BankState::Refreshing { .. }));
 }
+#[test]
+fn rfm_neither_advances_the_refresh_counter_nor_counts_banks() {
+    // REF:3363: RFM does not replace periodic refresh nor advance the
+    // internal refresh counter; REFpb/REFab do (Table 34).
+    let mut s = Simulator::new(config().validate().unwrap());
+    issue(&mut s, 100, "rfmab", Command::RefreshManagementAll { pc: 0 });
+    issue(&mut s, 200, "rfmpb", Command::RefreshManagementBank { bank: bank(0, 3) });
+    s.run_until(SimTime(201 * CK)).unwrap();
+    assert!(s.inspect().refresh_rounds.is_empty());
+    issue(&mut s, 300, "refpb", Command::RefreshBank { bank: bank(0, 3) });
+    s.run_until(SimTime(301 * CK)).unwrap();
+    let rounds = s.inspect().refresh_rounds;
+    assert_eq!((rounds[0].mask, rounds[0].generation), (1 << 3, Some(0)));
+}

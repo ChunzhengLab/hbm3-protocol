@@ -60,7 +60,7 @@ fn per_sid_round_order_barrier_and_resynchronization() {
     assert_eq!(rounds.mask(0, 0), u16::MAX);
     assert!(rounds.accept(b, 44, 10).is_err());
     rounds.accept(b, 45, 10).unwrap();
-    rounds.synchronize_pc(0);
+    rounds.refresh_all(0, &[0, 1]);
     assert_eq!(rounds.mask(0, 0), 0);
     assert_ne!(rounds.mask(1, 0), 0);
 }
@@ -336,4 +336,90 @@ fn monitored_refresh_scenario_catches_later_average_deficit() {
             .unwrap_err()
             .contains("refresh obligation")
     );
+}
+#[test]
+fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
+    // Table 34 (REF:2962–3140), reproduced step by step on one SID of 16
+    // banks: each completed set of 16 REFpb advances the refresh counter;
+    // REFab interrupts the third set, refreshes every bank at the current
+    // counter (n + 2, banks 2, 9 and 0 included again), resets the bank
+    // count and advances the counter to n + 3. Counters are relative to
+    // the reset (n = 0); the absolute row is the vendor's.
+    let c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-accounting.json")).unwrap();
+    let mut s = Simulator::new(c.validate().unwrap());
+    let round = |s: &Simulator| {
+        let r = s
+            .inspect()
+            .refresh_rounds
+            .into_iter()
+            .find(|r| (r.pc, r.sid) == (0, 0));
+        r.map_or((0, Some(0)), |r| (r.mask, r.generation))
+    };
+    let mut at = 10;
+    let mut step = |s: &mut Simulator, at: u64, b: u8| {
+        issue(s, at, &format!("refpb-{at}"), Command::RefreshBank { bank: bank(0, 0, b) });
+        s.run_until(SimTime(at * CK)).unwrap();
+    };
+    // Counts 1–16: banks 0000..1111 at n.
+    for b in 0..16 {
+        assert_eq!(round(&s).1, Some(0));
+        step(&mut s, at, b);
+        at += 5;
+    }
+    assert_eq!(round(&s), (0, Some(1)));
+    // Counts 17–32 at n + 1: 0100, 0111, 1011, 0110, …, 1100, 0001.
+    at += 10;
+    for b in [4, 7, 11, 6, 0, 2, 3, 5, 8, 9, 10, 13, 14, 15, 12, 1] {
+        assert_eq!(round(&s).1, Some(1));
+        step(&mut s, at, b);
+        at += 5;
+    }
+    assert_eq!(round(&s), (0, Some(2)));
+    // Counts 33–35 at n + 2: 0010, 1001, 0000; the set is incomplete.
+    at += 10;
+    for b in [2, 9, 0] {
+        step(&mut s, at, b);
+        at += 5;
+    }
+    assert_eq!(round(&s), ((1 << 2) | (1 << 9) | 1, Some(2)));
+    // Count 36: REFab at n + 2, bank count to 0, counter then n + 3.
+    at += 10;
+    issue(&mut s, at, "refab", Command::RefreshAll { pc: 0 });
+    s.run_until(SimTime(at * CK)).unwrap();
+    assert_eq!(round(&s), (0, Some(3)));
+    // Counts 37–38 at n + 3: 1010, 0101; a fresh set may start with any bank,
+    // including 2, 9 and 0 refreshed before the REFab.
+    at += 45;
+    for b in [10, 5, 2] {
+        step(&mut s, at, b);
+        at += 5;
+    }
+    assert_eq!(round(&s), ((1 << 10) | (1 << 5) | (1 << 2), Some(3)));
+    // Declared accounting policy: every accepted REF serves each target bank
+    // once, so bank 2 was served by counts 3, 18, 33, 36 and the latest REFpb.
+    let served = s
+        .inspect()
+        .refresh_obligations
+        .into_iter()
+        .find(|o| o.bank == bank(0, 0, 2))
+        .unwrap()
+        .serviced;
+    assert_eq!(served, 5);
+}
+#[test]
+fn refab_advances_only_its_pc_and_self_refresh_makes_the_counter_unknown() {
+    let c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-self-refresh.json")).unwrap();
+    let mut s = Simulator::new(c.validate().unwrap());
+    issue(&mut s, 10, "refab", Command::RefreshAll { pc: 0 });
+    s.run_until(SimTime(10 * CK)).unwrap();
+    let r = s.inspect().refresh_rounds;
+    assert!(r.iter().any(|r| (r.pc, r.sid, r.generation) == (0, 0, Some(1))));
+    // PC1 is untouched by a REFab to PC0.
+    assert!(r.iter().all(|r| r.pc != 1));
+    issue(&mut s, 100, "sre", Command::SelfRefreshEnter);
+    s.run_until(SimTime(101 * CK)).unwrap();
+    let r = s.inspect().refresh_rounds;
+    assert!(!r.is_empty() && r.iter().all(|r| r.generation.is_none() && r.mask == 0));
 }

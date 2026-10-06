@@ -191,7 +191,7 @@ fn recovery_queries_and_actual_rejection_keep_native_parameters_and_origins() {
     issue(&mut s, 84 * CK, "rda", candidate.command);
     assert!(s.run_until(SimTime(85 * CK)).is_err());
     let diagnostic = s.diagnostics().last().unwrap();
-    assert_eq!(diagnostic.schema, "hbm3-diagnostic-0.36");
+    assert_eq!(diagnostic.schema, "hbm3-diagnostic-0.37");
     let data = &diagnostic.decision.as_ref().unwrap().data;
     assert_eq!(
         data.blockers

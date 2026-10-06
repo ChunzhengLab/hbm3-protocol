@@ -6,6 +6,21 @@ use std::collections::BTreeMap;
 struct Round {
     mask: u16,
     barrier: u64,
+    /// The internal refresh counter relative to the last reset (Table 34:
+    /// the rows the next refresh of this SID targets). Its absolute value
+    /// is the vendor's; `unknown` after self refresh, which advances it by
+    /// an amount the device alone knows.
+    generation: u64,
+    unknown: bool,
+}
+/// One (PC, SID) round as observed: the REFpb bank count (mask) and the
+/// relative refresh counter (None when unknown).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoundView {
+    pub pc: u8,
+    pub sid: u8,
+    pub mask: u16,
+    pub generation: Option<u64>,
 }
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct RefreshRounds {
@@ -74,13 +89,25 @@ impl RefreshRounds {
         }
         let mut next = self.clone();
         let mask = mask | bit;
-        let barrier = if mask == u16::MAX {
-            at.checked_add(recovery).ok_or("refresh barrier overflow")?
+        // Table 34: the 16th REFpb of a set completes the round; the bank
+        // count returns to 0 and the refresh counter advances.
+        let (barrier, generation) = if mask == u16::MAX {
+            (
+                at.checked_add(recovery).ok_or("refresh barrier overflow")?,
+                r.generation + 1,
+            )
         } else {
-            r.barrier
+            (r.barrier, r.generation)
         };
-        next.rounds
-            .insert((bank.pc, bank.sid), Round { mask, barrier });
+        next.rounds.insert(
+            (bank.pc, bank.sid),
+            Round {
+                mask,
+                barrier,
+                generation,
+                unknown: r.unknown,
+            },
+        );
         Ok((next, None))
     }
     pub fn accept(&mut self, bank: BankKey, at: u64, recovery: u64) -> Result<()> {
@@ -91,8 +118,37 @@ impl RefreshRounds {
         *self = next;
         Ok(())
     }
-    pub fn synchronize_pc(&mut self, pc: u8) {
-        self.rounds.retain(|(p, _), _| *p != pc);
+    /// REFab to `pc` (section 6.3.2.6, Table 34): every SID's bank count
+    /// returns to 0 and the banks are refreshed at the current counter,
+    /// which then advances. A pending round barrier no longer applies.
+    pub fn refresh_all(&mut self, pc: u8, sids: &[u8]) {
+        for &sid in sids {
+            let round = self.rounds.entry((pc, sid)).or_default();
+            round.mask = 0;
+            round.barrier = 0;
+            round.generation += 1;
+        }
+    }
+    /// SRE: bank counts return to 0 (section 6.3.2.6); the device refreshes
+    /// internally, so the counter becomes unknown.
+    pub fn self_refresh_entry(&mut self, pcs_sids: &[(u8, u8)]) {
+        for &key in pcs_sids {
+            let round = self.rounds.entry(key).or_default();
+            round.mask = 0;
+            round.barrier = 0;
+            round.unknown = true;
+        }
+    }
+    pub fn views(&self) -> Vec<RoundView> {
+        self.rounds
+            .iter()
+            .map(|(&(pc, sid), r)| RoundView {
+                pc,
+                sid,
+                mask: if r.mask == u16::MAX { 0 } else { r.mask },
+                generation: (!r.unknown).then_some(r.generation),
+            })
+            .collect()
     }
     pub fn mask(&self, pc: u8, sid: u8) -> u16 {
         self.rounds.get(&(pc, sid)).map_or(0, |r| r.mask)

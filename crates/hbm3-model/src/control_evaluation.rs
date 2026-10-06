@@ -535,7 +535,9 @@ impl Simulator {
                     }
                 } else if let Command::RefreshAll { pc } = issued.command {
                     let mut rounds = self.refresh_rounds.clone();
-                    rounds.synchronize_pc(pc);
+                    let mut sids: Vec<u8> = self.pc_banks(pc)?.iter().map(|b| b.sid).collect();
+                    sids.dedup();
+                    rounds.refresh_all(pc, &sids);
                     proposed.refresh_rounds = Some(rounds);
                 } else if let Command::RefreshManagementBank { bank } = issued.command
                     && let Some(v) = self.refresh_rounds.assess_barrier(bank, issued.start)
@@ -697,8 +699,12 @@ impl Simulator {
                 }
                 proposed.discard_refresh_audits = true;
                 let mut rounds = self.refresh_rounds.clone();
-                rounds.synchronize_pc(0);
-                rounds.synchronize_pc(1);
+                let mut keys = vec![];
+                for pc in 0..2 {
+                    keys.extend(self.pc_banks(pc)?.iter().map(|b| (b.pc, b.sid)));
+                }
+                keys.dedup();
+                rounds.self_refresh_entry(&keys);
                 proposed.refresh_rounds = Some(rounds);
                 proposed.self_refresh = Some((Some(issued.start), None));
             }

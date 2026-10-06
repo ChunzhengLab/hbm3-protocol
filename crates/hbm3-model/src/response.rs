@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.36";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.37";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -144,6 +144,9 @@ pub enum DeviceConsequence {
     /// running self repair ended. The reset executed; the repair's outcome is
     /// unknown and its completion never happens.
     RepairInterrupted(RepairInterruption),
+    /// A tRAS(max) or tPD(max) bound (Table 93) was not ended in time. The
+    /// row or power-down state itself is unchanged.
+    DurationLimitExceeded(crate::duration_bounds::DurationBound),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterruptedRepair {

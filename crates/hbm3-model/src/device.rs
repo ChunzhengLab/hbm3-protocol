@@ -202,6 +202,8 @@ pub struct Inspection {
     pub physical_edges: Vec<crate::contracts::PhysicalEdgeObligation>,
     pub physical_samples: Vec<crate::contracts::PhysicalWriteSampleView>,
     pub refresh_obligations: Vec<crate::refresh::RefreshObligation>,
+    /// REFpb bank counts and relative refresh counters per (PC, SID).
+    pub refresh_rounds: Vec<crate::refresh::RoundView>,
     pub background_facts: Vec<crate::contracts::BackgroundFact>,
     pub ecs_effects: Vec<crate::contracts::EcsEffectFact>,
     pub raa: Option<crate::rfm::RaaView>,
@@ -294,6 +296,10 @@ enum Event {
     },
     DerrBoundary,
     RefreshAudit,
+    /// A tRAS(max)/tPD(max) bound reaches its first failing instant.
+    DurationBoundDue {
+        id: u64,
+    },
     RefreshDone {
         bank: BankKey,
         until: u64,
@@ -463,6 +469,7 @@ pub struct Simulator {
     /// global WOSC instructions.
     #[serde(default)]
     wosc: crate::wosc::WoscState,
+    duration_bounds: crate::duration_bounds::DurationBounds,
     /// An instruction other than BYPASS/DEVICE_ID was loaded since the last
     /// reset (all-channel CHANNEL_DISABLE, section 13.5.16).
     #[serde(default)]
@@ -637,6 +644,7 @@ impl Simulator {
             loopback: Default::default(),
             boundary_views: BTreeMap::new(),
             wosc: Default::default(),
+            duration_bounds: Default::default(),
             non_bypass_loaded: false,
             da_locked: false,
             device_repair_lock: None,
@@ -825,10 +833,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-25\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-26\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-25\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-26\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -928,6 +936,7 @@ impl Simulator {
             control_facts: self.contracts.control_facts().cloned().collect(),
             physical_edges: self.contracts.physical_edges().cloned().collect(),
             physical_samples: self.contracts.physical_sample_views(),
+            refresh_rounds: self.refresh_rounds.views(),
             refresh_obligations: self
                 .project_refresh_accounting(self.now)
                 .expect("valid committed refresh projection")
@@ -1552,6 +1561,10 @@ impl Simulator {
         {
             self.boundary_views = self.boundary_views.split_off(&keep);
         }
+    }
+    /// Open tRAS(max)/tPD(max) bounds (Table 93).
+    pub fn duration_bounds(&self) -> &[crate::duration_bounds::DurationBound] {
+        self.duration_bounds.open()
     }
     pub fn wosc(&self) -> &crate::wosc::WoscState {
         &self.wosc
@@ -3039,6 +3052,11 @@ impl Simulator {
         match event {
             Event::RefreshBand { band, source } => {
                 self.refresh_band = Some(band);
+                let limit = self.duration_limit();
+                for bound in self.duration_bounds.set_rate(self.now, band.multiplier(), limit) {
+                    self.schedule_duration_audit(&bound)
+                        .map_err(Failure::internal)?;
+                }
                 if self.refresh_accounting.is_some() {
                     self.refresh_rates.push((self.now, band.multiplier()));
                     // Re-project from the committed facts and band changes;
@@ -3155,6 +3173,12 @@ impl Simulator {
                         None,
                         None,
                     );
+                }
+                Ok(())
+            }
+            Event::DurationBoundDue { id } => {
+                if let Some(bound) = self.duration_bounds.due(id, self.now) {
+                    self.report_duration_bound(bound).map_err(Failure::internal)?;
                 }
                 Ok(())
             }
@@ -3618,6 +3642,7 @@ impl Simulator {
         self.wrapper_mode_update = None;
         self.refresh_rounds = Default::default();
         self.refresh_accounting = None;
+        self.duration_bounds.cancel_all();
         self.raa.clear();
         self.self_refresh_entered = None;
         self.self_refresh_exited = None;
@@ -3858,6 +3883,7 @@ impl Simulator {
                 self.reset_derr();
             }
             self.refresh_accounting = None;
+            self.duration_bounds.cancel_all();
             self.raa.clear();
         }
         if let Some(deadline) = self.test_port.channel_id_output.deadline
@@ -3877,6 +3903,112 @@ impl Simulator {
         for interruption in interrupted {
             self.report_repair_interruption(&input.id, interruption)?;
         }
+        Ok(())
+    }
+    /// 9 x base tREFI (Table 93 tRAS(max)/tPD(max)); None without a declared
+    /// tREFI.
+    fn duration_limit(&self) -> Option<u64> {
+        self.config
+            .raw()
+            .refresh_accounting
+            .as_ref()
+            .and_then(|c| c.interval.value.checked_mul(9))
+    }
+    fn schedule_duration_audit(
+        &mut self,
+        bound: &crate::duration_bounds::DurationBound,
+    ) -> Result<()> {
+        if let Some(deadline) = bound.deadline {
+            // The bound may be met exactly at the deadline; one fs later it
+            // has failed whatever arrives afterwards.
+            let due = deadline.0.checked_add(1).ok_or("duration bound overflow")?;
+            self.schedule(
+                due.max(self.now),
+                Region::Audit,
+                Event::DurationBoundDue { id: bound.id },
+            )?;
+        }
+        Ok(())
+    }
+    fn start_duration_bound(
+        &mut self,
+        kind: crate::duration_bounds::BoundKind,
+        origin: &str,
+        at: u64,
+    ) -> Result<()> {
+        let rate = self.refresh_band.map_or(1, |band| band.multiplier());
+        let limit = self.duration_limit();
+        if let Some(bound) = self.duration_bounds.start(kind, origin, at, rate, limit) {
+            self.schedule_duration_audit(&bound)?;
+        }
+        Ok(())
+    }
+    fn end_duration_bound(
+        &mut self,
+        kind: crate::duration_bounds::BoundKind,
+        at: u64,
+    ) -> Result<()> {
+        if let Some(late) = self.duration_bounds.end(kind, at) {
+            self.report_duration_bound(late)?;
+        }
+        Ok(())
+    }
+    /// A tRAS(max)/tPD(max) bound expired. Only the obligation fails: the
+    /// standard defines no data consequence, so none is invented.
+    fn report_duration_bound(&mut self, bound: crate::duration_bounds::DurationBound) -> Result<()> {
+        let strict = self.config.raw().violation_policy == ViolationPolicy::StrictStop;
+        let host_action = if strict {
+            HostAction::Stop
+        } else {
+            HostAction::Continue
+        };
+        self.stopped |= strict;
+        let (rule, what) = match bound.kind {
+            crate::duration_bounds::BoundKind::RowOpen(_) => ("tRAS(max)", "row open"),
+            crate::duration_bounds::BoundKind::PowerDown => ("tPD(max)", "power-down"),
+        };
+        let deadline = bound.deadline.map_or(0, |d| d.0);
+        let message = format!(
+            "{what} from {} fs ({:?}) not ended by {deadline} fs; {rule} = 9 x tREFI",
+            bound.started.0, bound.kind
+        );
+        let mut limit = crate::contracts::RuleRef::new(rule, "JESD238B.01 Table 93 (9 x tREFI)");
+        if let Some(config) = &self.config.raw().refresh_accounting {
+            limit.parameters.push(crate::contracts::ParameterBinding {
+                name: "tREFI".into(),
+                value: config.interval.value,
+                unit: config.interval.unit,
+                origin: crate::contracts::ParameterOrigin::Profile {
+                    field: "refresh_accounting.interval".into(),
+                    evidence: Some(config.interval.evidence.clone()),
+                },
+            });
+        }
+        self.record_diagnostic(Diagnostic {
+            schema: DIAGNOSTIC_SCHEMA.into(),
+            id: 0,
+            at: SimTime(self.now),
+            kind: DiagnosticKind::ExternalObligationFailed,
+            causes: vec![Cause::Command {
+                operation: bound.origin.clone(),
+                start: bound.started,
+            }],
+            rules: vec![
+                limit,
+                crate::contracts::RuleRef::new(
+                    "model.duration-bound",
+                    "SPEC section 9: the bound accrues base tREFI at the Table 44 rate in force; only the obligation fails, no data consequence",
+                ),
+            ],
+            evidence_complete: true,
+            evidence_limit: None,
+            timing: vec![],
+            decision: None,
+            consequence: DeviceConsequence::DurationLimitExceeded(bound),
+            host_action,
+            message: message.clone(),
+        })?;
+        self.observe("Violation", "", message, None, None);
         Ok(())
     }
     /// An asynchronous WRST_n LOW cut a repair's minimum time or a running
@@ -4651,6 +4783,18 @@ impl Simulator {
                     .bind_state_source(*subject, reference.clone());
             }
         }
+        let origin = prepared
+            .source
+            .as_ref()
+            .map_or_else(String::new, |r| r.operation.clone());
+        for (bank, state) in &prepared.banks {
+            let kind = crate::duration_bounds::BoundKind::RowOpen(*bank);
+            match state {
+                BankState::Active { .. } => self.start_duration_bound(kind, &origin, self.now)?,
+                BankState::Precharging { .. } => self.end_duration_bound(kind, self.now)?,
+                _ => {}
+            }
+        }
         self.banks.extend(prepared.banks);
         if let Some(value) = prepared.registers {
             self.read_dbi = Default::default();
@@ -4672,6 +4816,12 @@ impl Simulator {
             self.refresh_accounting = Some(value);
         }
         if let Some((entered, exited)) = prepared.power_down {
+            let kind = crate::duration_bounds::BoundKind::PowerDown;
+            match (entered, exited) {
+                (_, Some(at)) => self.end_duration_bound(kind, at)?,
+                (Some(at), None) => self.start_duration_bound(kind, &origin, at)?,
+                _ => {}
+            }
             if let Some(reference) = &prepared.source {
                 self.contracts.bind_state_source(
                     crate::contracts::StateSubject::PowerDown,
@@ -4877,6 +5027,7 @@ impl Simulator {
         // A newer explicit PRE replaces the prior explicit deadline, but must
         // preserve the independently committed AP completion (Table 33 note 8).
         let until = explicit_until.max(self.contracts.pending_close_until(bank).unwrap_or(0));
+        self.end_duration_bound(crate::duration_bounds::BoundKind::RowOpen(bank), self.now)?;
         self.banks.insert(bank, BankState::Precharging { until });
         self.schedule(
             until,

@@ -578,28 +578,8 @@ fn extest_load_is_destructive_and_wrst_does_not_satisfy_reset() {
     // Table133 third group L16137 and §13.8 L16567; design decision #24 chooses
     // these mandatory reset requirements over Figure6 note1's "may".
     for opcode in [1, 2] {
+        // Inside the entry window: tINIT3 has elapsed, CK has not started.
         let mut c = Core::new(0, false);
-        // Reach AwaitMrs, still before Ready, so an otherwise legal RNOP
-        // reaches the destructive-access gate rather than the tINIT5 gate.
-        c.send(
-            OPEN + NS,
-            Command::Initialize {
-                action: InitAction::DrivePdeCnop,
-            },
-        );
-        c.send(
-            OPEN + 3 * NS,
-            Command::Initialize {
-                action: InitAction::StartClock,
-            },
-        );
-        c.send(
-            OPEN + 15 * NS,
-            Command::Initialize {
-                action: InitAction::ExitPowerDown { wdqs_static: true },
-            },
-        );
-        c.send(OPEN + 16 * NS, Command::RowNop);
         c.load(opcode);
         assert!(c.s.test_port().reset_required.is_some());
         c.shift(&[Logic::One; 122]);
@@ -607,11 +587,61 @@ fn extest_load_is_destructive_and_wrst_does_not_satisfy_reset() {
         assert!(matches!(c.s.test_port().instruction, Instruction::Bypass));
         assert_eq!(c.s.test_port().boundary_bits(), &[Logic::X; 122]);
         assert!(c.s.test_port().reset_required.is_some());
-        c.t = (c.t + NS).div_ceil(NS) * NS - 1;
+        // Initialization goes on to AwaitMrs so that an otherwise legal RNOP
+        // reaches the destructive-access gate rather than the tINIT5 gate.
+        let base = (c.t / NS + 1) * NS;
+        for (dt, action) in [
+            (0, InitAction::DrivePdeCnop),
+            (2 * NS, InitAction::StartClock),
+            (14 * NS, InitAction::ExitPowerDown { wdqs_static: true }),
+        ] {
+            c.send(base + dt, Command::Initialize { action });
+        }
+        c.t = base + 15 * NS - 1;
         c.reject(
             Command::RowNop,
             DecisionStatus::NeedsAction,
             "requires functional reset",
+        );
+    }
+}
+#[test]
+fn extest_entry_window_closes_at_the_first_ck_edge() {
+    // §4.4 L949 opens the port after tINIT3; §13.8 L16567 places boundary
+    // scan before normal operation, "e.g. before CK starts toggling". The
+    // project contract closes the window at the first CK edge since reset,
+    // also before Ready (SPEC EXTEST paragraph; JEDEC-REVIEW R.1).
+    for opcode in [1, 2] {
+        let mut open = Core::new(0, false);
+        open.send(
+            OPEN + NS,
+            Command::Initialize {
+                action: InitAction::DrivePdeCnop,
+            },
+        );
+        // PDE/CNOP held, CK still static: loading is allowed.
+        let mut inside = Core {
+            s: open.s.snapshot(),
+            t: open.t,
+        };
+        inside.load(opcode);
+        assert!(inside.s.test_port().reset_required.is_some());
+        open.send(
+            OPEN + 3 * NS,
+            Command::Initialize {
+                action: InitAction::StartClock,
+            },
+        );
+        assert_ne!(open.s.initialization_state(), InitState::Ready);
+        for e in wir(opcode).into_iter().take(14) {
+            open.port(e);
+        }
+        open.reject(
+            Command::TestPort {
+                event: update(true),
+            },
+            DecisionStatus::Unsupported,
+            "EXTEST after first CK",
         );
     }
 }
@@ -646,8 +676,8 @@ fn functional_reset_clears_extest_reset_requirement() {
 }
 #[test]
 fn ready_channel_rejects_selected_extest_but_unselected_is_unchanged() {
-    // §4.4/§13.8 L16567 entry window wording is interpreted in SPEC §2
-    // as post-tINIT3/pre-Ready. Unsupported after Ready is the scope policy.
+    // §4.4 L949 / §13.8 L16567: the project's entry window is tINIT3 to the
+    // first CK edge; a Ready channel is past it.
     for op in [1, 2] {
         let mut c = Core::new(0, true);
         for e in wir(op).into_iter().take(14) {
@@ -658,7 +688,7 @@ fn ready_channel_rejects_selected_extest_but_unselected_is_unchanged() {
                 event: update(true),
             },
             DecisionStatus::Unsupported,
-            "EXTEST after initialization",
+            "EXTEST after first CK",
         );
         let mut other = Core::new(1, true);
         let before = other.s.inspect();

@@ -11,6 +11,8 @@ pub struct WoscState {
     /// Started at, while running.
     pub running: Option<SimTime>,
     /// The latched result of the last run: (VALID, COUNT); None = unknown.
+    /// While running it holds what a stop would start from: (0, 0) from
+    /// the start, or unknown once the run was disturbed (`hbm_reset`).
     pub result: (Option<bool>, Option<u32>),
 }
 /// Power-up: stopped, VALID = 0, COUNT unknown (section 6.10.1).
@@ -23,7 +25,10 @@ impl Default for WoscState {
     }
 }
 impl WoscState {
-    /// WOSC_RUN UpdateWR with 1: start (clears the count, VALID = 0).
+    /// WOSC_RUN UpdateWR with 1: start (clears the count, VALID = 0). A
+    /// further 1 while running is no start: the WDR level stays 1 (project
+    /// reading of sections 6.10.1/13.5.18; the repeated write is not
+    /// described), so the run keeps its start and any disturbance.
     pub fn start(&mut self, at: SimTime) {
         if self.running.is_none() {
             self.running = Some(at);
@@ -36,6 +41,9 @@ impl WoscState {
         let Some(start) = self.running.take() else {
             return;
         };
+        if self.result == (None, None) {
+            return;
+        }
         self.result = match period {
             Some(p) => {
                 let count = (at.0 - start.0) / p;
@@ -52,6 +60,15 @@ impl WoscState {
     pub fn reset(&mut self) {
         if self.running.take().is_some() {
             self.result = (Some(false), None);
+        }
+    }
+    /// HBM_RESET while running. Section 13.5.3 (REF:13933) makes HBM_RESET
+    /// equivalent to RESET_n, but section 6.10.1 names only RESET_n and
+    /// WRST_n for the oscillator: the run's result is unknown (project
+    /// contract), not invalid and not continued.
+    pub fn hbm_reset(&mut self) {
+        if self.running.is_some() {
+            self.result = (None, None);
         }
     }
     /// WOSC_COUNT capture: bit 0 VALID, bits 24:1 COUNT (Table 128). While

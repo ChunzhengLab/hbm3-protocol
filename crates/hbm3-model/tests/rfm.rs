@@ -811,3 +811,55 @@ fn arfm_cannot_start_without_alternate_parameters_or_select_unknown_capability()
         .unwrap();
     assert_eq!(q.decision.status, DecisionStatus::Unsupported);
 }
+#[test]
+fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
+    // Table 35 note 1 REF:3321 and REF:3355: RFMpb is scheduled like REFpb,
+    // which counts toward tFAW; RFMab like REFab, which needs every bank of
+    // its PC idle. Project contract (JEDEC-REVIEW R.1). tFAW 16 ns.
+    let status = |s: &Simulator, ns: u64, command: Command| {
+        s.evaluate(SimTime(ns * CK), &input("probe", command))
+            .unwrap()
+            .decision
+            .status
+    };
+    let act = |pc: u8, b: u8| Command::Activate {
+        bank: bank(pc, b),
+        row: 7,
+    };
+    for rfm in [true, false] {
+        let mut s = Simulator::new(config().validate().unwrap());
+        issue(&mut s, 100, "a1", act(0, 0));
+        issue(&mut s, 104, "a2", act(0, 4));
+        if rfm {
+            issue(
+                &mut s,
+                108,
+                "rfm",
+                Command::RefreshManagementBank { bank: bank(0, 8) },
+            );
+        }
+        issue(&mut s, 112, "a3", act(0, 12));
+        s.run_until(SimTime(113 * CK)).unwrap();
+        // With RFMpb, four events in [100, 116): the next ACT waits.
+        let fifth = status(&s, 115, act(0, 1));
+        if rfm {
+            assert_eq!(fifth, DecisionStatus::BlockedUntil);
+            assert_eq!(status(&s, 116, act(0, 1)), DecisionStatus::Allowed);
+        } else {
+            assert_eq!(fifth, DecisionStatus::Allowed);
+        }
+        // tFAW is per PC.
+        assert_eq!(status(&s, 115, act(1, 1)), DecisionStatus::Allowed);
+    }
+    // RFMab: any active bank of the target PC blocks; the other PC does not.
+    let mut s = Simulator::new(config().validate().unwrap());
+    issue(&mut s, 100, "a", act(1, 3));
+    s.run_until(SimTime(101 * CK)).unwrap();
+    let all = |pc| Command::RefreshManagementAll { pc };
+    assert_eq!(status(&s, 140, all(0)), DecisionStatus::Allowed);
+    assert_ne!(status(&s, 140, all(1)), DecisionStatus::Allowed);
+    issue(&mut s, 140, "p", Command::Precharge { bank: bank(1, 3) });
+    s.run_until(SimTime(141 * CK)).unwrap();
+    assert_ne!(status(&s, 149, all(1)), DecisionStatus::Allowed);
+    assert_eq!(status(&s, 150, all(1)), DecisionStatus::Allowed);
+}

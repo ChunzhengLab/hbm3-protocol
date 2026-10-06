@@ -3,6 +3,7 @@
 use hbm3_model::{
     config::{Config, Timing, ViolationPolicy},
     contracts::{EvaluationStatus, FactKey, OperationPlan, Status},
+    decision::DecisionStatus,
     device::{BankKey, BankState, Command, CommandInput, InputBatch, Simulator, WriteInput},
     lifecycle::InitAction,
     memory::{Beat, BurstAddress},
@@ -847,5 +848,79 @@ fn independent_same_time_row_and_column_operations_commute_and_keep_scope() {
             ));
         }
         assert_eq!(projections[0], projections[1]);
+    }
+}
+
+#[test]
+fn explicit_prepb_after_rda_or_wra_needs_no_extra_interval_and_keeps_the_ap_barrier() {
+    // Section 6.3.2.3 REF:2634: AP may run beside an explicit PRE; Table 33
+    // note 8 REF:2831: an explicit precharge's tRP never replaces the AP's
+    // own. Project contract: PREpb to the same bank after RDA/WRA needs only
+    // the ordinary READ/WRITE-to-PRE recovery, no extra interval, and the
+    // bank is idle only at max(PRE + tRP, AP done). AP cycles are set past
+    // the ordinary recovery so the two times differ.
+    // Probes run at a time after the closed frontier.
+    let tick = |s: &Simulator, at: u64| {
+        s.evaluate(
+            SimTime(at),
+            &CommandInput {
+                id: "probe".into(),
+                command: Command::Precharge { bank: bank(0, 0) },
+            },
+        )
+        .unwrap()
+        .decision
+    };
+    for read in [false, true] {
+        let mut c = config();
+        if read {
+            c.auto_precharge.as_mut().unwrap().rtp_cycles = 8;
+        } else {
+            c.auto_precharge.as_mut().unwrap().wr_cycles = 30;
+        }
+        let mut s = setup(c, !read, None);
+        // WRA at 100: WL 4 + BL/4 2 + tWR 20 -> 126; AP at 100+4+2+30 = 136.
+        // RDA at 122: tRTP 4 -> 126; AP at 122 + 8 = 130.
+        let ap_done = if read {
+            issue(&mut s, 122 * CK, "rda", rda(bank(0, 0)));
+            140 * CK
+        } else {
+            146 * CK
+        };
+        s.run_until(SimTime(125 * CK - 1)).unwrap();
+        let early = tick(&s, 125 * CK);
+        assert_eq!(early.status, DecisionStatus::BlockedUntil, "{early:?}");
+        assert!(early
+            .blockers
+            .iter()
+            .all(|b| b.conditional_earliest_start == Some(SimTime(126 * CK))));
+        let exact = tick(&s, 126 * CK);
+        assert_eq!(exact.status, DecisionStatus::Allowed, "{exact:?}");
+        issue(&mut s, 126 * CK, "pre", Command::Precharge { bank: bank(0, 0) });
+        s.run_until(SimTime(127 * CK)).unwrap();
+        // The explicit tRP (126 + 10) ends before the AP's: the AP holds.
+        assert_eq!(s.bank(bank(0, 0)), BankState::Precharging { until: ap_done });
+        let act = |s: &Simulator, at: u64| {
+            s.evaluate(
+                SimTime(at),
+                &CommandInput {
+                    id: "act2".into(),
+                    command: Command::Activate {
+                        bank: bank(0, 0),
+                        row: 9,
+                    },
+                },
+            )
+            .unwrap()
+            .decision
+            .status
+        };
+        // ACT activates on its second rising edge (tRP ends there): the
+        // explicit tRP alone would admit an ACT from 135; the AP holds it to
+        // one cycle before the AP completes.
+        s.run_until(SimTime(136 * CK - 1)).unwrap();
+        assert_ne!(act(&s, 136 * CK), DecisionStatus::Allowed);
+        assert_ne!(act(&s, ap_done - 2 * CK), DecisionStatus::Allowed);
+        assert_eq!(act(&s, ap_done - CK), DecisionStatus::Allowed);
     }
 }

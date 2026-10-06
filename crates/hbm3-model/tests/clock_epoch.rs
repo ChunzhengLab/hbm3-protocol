@@ -237,6 +237,69 @@ fn mrs_after_frequency_change_needs_declared_txsmrsf() {
     }
 }
 
+/// Figure 56 note 1 (REF:4376–4378): during tXS only RNOP/CNOP, except MRS
+/// after tXSMRS, or tXSMRSF after a frequency change, which "can be required
+/// longer than tXS". Project contract: a non-MRS command needs tXS only, also
+/// while a longer tXSMRSF still holds MRS back (JEDEC-REVIEW R.1).
+#[test]
+fn non_mrs_commands_follow_txs_while_a_longer_txsmrsf_holds_mrs() {
+    let t = 2 * NS;
+    for declared in [true, false] {
+        let mut c = config();
+        let sr = c.self_refresh.as_mut().unwrap();
+        // tXS = MAX(10 tCK, 50 ns) = 50 ns; tXSMRSF 60 ns (synthetic).
+        if declared {
+            sr.exit_mrs_delay_after_frequency_change.as_mut().unwrap().value = 60 * NS;
+        } else {
+            sr.exit_mrs_delay_after_frequency_change = None;
+        }
+        let mut s = Simulator::new(c.validate().unwrap());
+        issue(&mut s, 0, "sre", Command::SelfRefreshEnter);
+        s.start_clock_epoch(SimTime(TCKSRE), t).unwrap();
+        let srx = TCKSRE + 5 * t;
+        issue(&mut s, srx, "srx", Command::SelfRefreshExit);
+        s.run_until(SimTime(srx)).unwrap();
+        let decide = |at: u64, command: Command| {
+            s.evaluate(
+                SimTime(at),
+                &CommandInput {
+                    id: "probe".into(),
+                    command,
+                },
+            )
+            .unwrap()
+            .decision
+        };
+        let act = |at| {
+            decide(
+                at,
+                Command::Activate {
+                    bank: bank(),
+                    row: 1,
+                },
+            )
+        };
+        let mrs = |at| {
+            decide(
+                at,
+                Command::ModeRegisterSet {
+                    address: 0,
+                    value: 0,
+                },
+            )
+        };
+        assert_ne!(act(srx + 24 * t).status, DecisionStatus::Allowed);
+        assert_eq!(act(srx + 25 * t).status, DecisionStatus::Allowed);
+        let held = mrs(srx + 25 * t);
+        if declared {
+            assert_eq!(held.status, DecisionStatus::BlockedUntil);
+            assert_eq!(held.conditional_earliest_start, Some(SimTime(srx + 30 * t)));
+        } else {
+            assert_eq!(held.status, DecisionStatus::Indeterminate);
+        }
+    }
+}
+
 /// A recovery that already finished in its own epoch is not magnified by a
 /// later, slower epoch: tXP of a PDX at 16 ns ended at 26 ns with 1 ns CK, so
 /// the SRX after an 8 ns restart is not blocked until 16 + 10 x 8 ns.

@@ -3769,6 +3769,7 @@ impl Simulator {
             // shadow; a hard repair's reset must still be RESET_n (Table 133
             // note 4 names it), so `reset_required` stays.
             self.lane_repair.reload_shadow();
+            self.wosc.hbm_reset();
             // A RESET reverts soft row repairs (section 13.5.5); a locked
             // one is released only by RESET_n or a power cycle (design
             // decision #20). The reset requirement of Table 133 note 4 stays.
@@ -4701,6 +4702,9 @@ impl Simulator {
             }
             if exited.is_some() {
                 self.self_refresh_exit_ck = Some(self.ck());
+                // Section 6.2.1.1 (REF:1951): Self Refresh exit resets the
+                // internal READ DBIac state to LOW.
+                self.read_dbi = Default::default();
             }
             self.self_refresh_entered = entered;
             self.self_refresh_exited = exited;

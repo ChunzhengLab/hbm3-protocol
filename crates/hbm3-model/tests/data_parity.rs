@@ -759,3 +759,152 @@ fn destructive_mbist_leaves_interface_unknown_until_functional_reset() {
     s.run_until(SimTime(40 * CK)).unwrap();
     assert_eq!(s.inspect().derr, [Logic::Zero; 2]);
 }
+/// The burst of the SRX test: the first READ ends on a wire history under
+/// which the same burst encodes differently than from the reset state.
+const SRX_BURST: [u32; 8] = [0, 0, 0, 0, 0, 0, 0x0f, 0xff];
+/// READ DBIac encoding of `data` from a history (`prior` wire data,
+/// `prior_dbi` bits): parities and the final history; independent of the
+/// model encoder (Table 29 rules).
+fn read_parities(data: &[u32], mut prior: u32, mut prior_dbi: u8) -> (Vec<Logic>, u32, u8) {
+    let parities = data
+        .iter()
+        .map(|&data| {
+            let mut encoded = data;
+            let mut dbi = 0u8;
+            for byte in 0..4 {
+                let mask = 255u32 << (byte * 8);
+                let changes = ((prior ^ data) & mask).count_ones();
+                if changes > 4 || (changes == 4 && prior_dbi & (1 << byte) != 0) {
+                    encoded ^= mask;
+                    dbi |= 1 << byte;
+                }
+            }
+            prior = encoded;
+            prior_dbi = dbi;
+            if (encoded.count_ones() + dbi.count_ones()).is_multiple_of(2) {
+                Logic::Zero
+            } else {
+                Logic::One
+            }
+        })
+        .collect();
+    (parities, prior, prior_dbi)
+}
+/// WRITE `id`'s `SRX_BURST` beats from `first` CK, with DBI and PL 4.
+fn write_burst(s: &mut Simulator, id: &str, first: u64) {
+    for (index, &value) in SRX_BURST.iter().enumerate() {
+        let index = index as u8;
+        let at = first * CK + u64::from(index) * CK / 4;
+        let odd = !(value.count_ones() + 1).is_multiple_of(2);
+        s.enqueue_batch(InputBatch {
+            at: SimTime(at),
+            commands: vec![],
+            writes: vec![WriteInput {
+                transfer: id.into(),
+                index,
+                beat: Beat {
+                    value,
+                    known_mask: u32::MAX,
+                    ..Default::default()
+                },
+                raw: None,
+            }],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
+        })
+        .unwrap();
+        s.enqueue_batch(InputBatch {
+            at: SimTime(at + 4 * CK),
+            commands: vec![],
+            writes: vec![],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![WriteParityInput {
+                transfer: id.into(),
+                index,
+                value: if odd { Logic::One } else { Logic::Zero },
+                dbi: Some([Logic::One, Logic::Zero, Logic::Zero, Logic::Zero]),
+            }],
+        })
+        .unwrap();
+    }
+}
+fn read_parity_values(s: &mut Simulator) -> Vec<Logic> {
+    s.drain_observations()
+        .iter()
+        .filter(|o| o.kind == "ReadParityProduced")
+        .map(|o| {
+            let (_, value, _, _): (u8, Logic, Option<Logic>, Option<[Logic; 4]>) =
+                serde_json::from_str(&o.detail).unwrap();
+            value
+        })
+        .collect()
+}
+#[test]
+fn write_to_read_turnaround_resets_read_dbi_history_of_its_own_pc_only() {
+    // Section 6.2.1.1 REF:1949–1953: a write-to-read turnaround resets the
+    // DBIac state; the project scopes it per PC (each PC has its own data
+    // bus). A WRITE on PC1 leaves PC0's READ history in place.
+    let other = BankKey { pc: 1, ..bank() };
+    let mut c = config(4);
+    c.features.extend(["write_dbi".into(), "read_dbi".into()]);
+    let mut s = Simulator::new(c.validate().unwrap());
+    command(&mut s, 0, "enable", Command::ModeRegisterSet { address: 0, value: 0x37 });
+    command(&mut s, 12, "act", Command::Activate { bank: bank(), row: 7 });
+    command(&mut s, 14, "act1", Command::Activate { bank: other, row: 7 });
+    command(&mut s, 24, "w", Command::Write { bank: bank(), column: 3 });
+    write_burst(&mut s, "w", 28);
+    command(&mut s, 44, "r1", Command::Read { bank: bank(), column: 3 });
+    command(&mut s, 60, "w1", Command::Write { bank: other, column: 3 });
+    write_burst(&mut s, "w1", 64);
+    command(&mut s, 80, "r2", Command::Read { bank: bank(), column: 3 });
+    s.run_until(SimTime(100 * CK)).unwrap();
+    assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+    let parity = read_parity_values(&mut s);
+    assert_eq!(parity.len(), 16);
+    let (fresh, prior, prior_dbi) = read_parities(&SRX_BURST, 0, 0);
+    let (carried, _, _) = read_parities(&SRX_BURST, prior, prior_dbi);
+    assert_ne!(carried, fresh);
+    assert_eq!(parity[..8], fresh[..]);
+    assert_eq!(parity[8..], carried[..]);
+}
+#[test]
+fn self_refresh_exit_resets_read_dbi_history() {
+    // Section 6.2.1.1 REF:1951: SRX resets the internal DBIac state to LOW;
+    // without the reset the second READ would continue the first one's
+    // history. Observed through the READ parity the core produces.
+    let mut c = config(4);
+    c.features
+        .extend(["write_dbi".into(), "read_dbi".into(), "self_refresh".into()]);
+    let power: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-power.json")).unwrap();
+    c.self_refresh = power.self_refresh;
+    if c.refresh.is_none() {
+        c.refresh = power.refresh;
+        c.features.push("refresh".into());
+    }
+    let mut s = Simulator::new(c.validate().unwrap());
+    command(&mut s, 0, "enable", Command::ModeRegisterSet { address: 0, value: 0x37 });
+    command(&mut s, 12, "act", Command::Activate { bank: bank(), row: 7 });
+    command(&mut s, 24, "w", Command::Write { bank: bank(), column: 3 });
+    write_burst(&mut s, "w", 28);
+    let read = |s: &mut Simulator, ck: u64, id: &str| {
+        command(s, ck, id, Command::Read { bank: bank(), column: 3 })
+    };
+    read(&mut s, 44, "r1");
+    command(&mut s, 70, "pre", Command::Precharge { bank: bank() });
+    command(&mut s, 100, "sre", Command::SelfRefreshEnter);
+    command(&mut s, 200, "srx", Command::SelfRefreshExit);
+    command(&mut s, 400, "act2", Command::Activate { bank: bank(), row: 7 });
+    read(&mut s, 420, "r2");
+    s.run_until(SimTime(450 * CK)).unwrap();
+    assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
+    let parity = read_parity_values(&mut s);
+    assert_eq!(parity.len(), 16);
+    let (fresh, prior, prior_dbi) = read_parities(&SRX_BURST, 0, 0);
+    assert_eq!(parity[..8], fresh[..]);
+    let (carried, _, _) = read_parities(&SRX_BURST, prior, prior_dbi);
+    assert_ne!(carried, fresh, "the history must matter for this burst");
+    assert_eq!(parity[8..], fresh[..]);
+}

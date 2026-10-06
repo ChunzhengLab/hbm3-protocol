@@ -820,6 +820,45 @@ fn wosc_wrst_preserves_counting_but_reset_n_invalidates() {
 }
 
 #[test]
+fn wosc_repeated_start_keeps_the_run_and_hbm_reset_leaves_it_unknown() {
+    // §6.10.1 L6889–6899 / §13.5.18: 1 starts, 0 stops. A further 1 while
+    // running is no new start (project reading): the count runs from the
+    // first start. HBM_RESET (§13.5.3) is not named for the oscillator:
+    // the disturbed run's result is unknown, not continued. The WSP keeps
+    // working while HBM_RESET holds the device in reset.
+    let mut base = Core::new(config(true), 0);
+    base.program(0x16, 1);
+    let u = base.t;
+    let mut again = base.fork();
+    again.wait(u + NS);
+    again.program(0x16, 1);
+    assert_eq!(again.s.wosc().running, Some(SimTime(u)));
+    again.stop_at(u + 2 * NS);
+    assert_eq!(again.capture(), bits(401, 25));
+    // After an explicit stop, 1 starts a new run.
+    let restart = again.t;
+    again.program(0x16, 1);
+    assert!(again.s.wosc().running.is_some_and(|t| t > SimTime(restart)));
+    let mut hbm = base.fork();
+    hbm.wait(u + NS);
+    hbm.program(0x05, 1);
+    let at = hbm.t + NS;
+    hbm.stop_at(at);
+    assert_eq!(hbm.capture(), vec![Logic::X; 25]);
+    // A repeated 1 does not clear the disturbance; a stopped start does.
+    let mut disturbed = base.fork();
+    disturbed.wait(u + NS);
+    disturbed.program(0x05, 1);
+    disturbed.program(0x16, 1);
+    disturbed.stop_at(disturbed.t + NS);
+    assert_eq!(disturbed.capture(), vec![Logic::X; 25]);
+    disturbed.program(0x16, 1);
+    let start = disturbed.s.wosc().running.unwrap().0;
+    disturbed.stop_at(start + 2 * NS);
+    assert_eq!(disturbed.capture(), bits(401, 25));
+}
+
+#[test]
 fn wosc_operates_in_power_down_and_self_refresh_without_clocks() {
     // §6.10.1 L6887 expressly names both low-power states and no clocks.
     for sr in [false, true] {

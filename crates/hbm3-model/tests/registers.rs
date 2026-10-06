@@ -381,3 +381,30 @@ fn bank_groups_are_always_effective_without_a_mode_register_enable() {
         assert_eq!(result.is_ok(), allowed, "bank={bank}: {result:?}");
     }
 }
+#[test]
+fn ma4_and_test_mode_are_unsupported_without_committing_registers() {
+    // Table 10 note 1 REF:1149 (MA4 must be 0) and REF:1171 (TM is a vendor
+    // test mode with no functional definition): neither is executed as a
+    // normal register write (project contract, JEDEC-REVIEW R.1).
+    let decide = |s: &Simulator, address: u8, value: u8| {
+        s.evaluate(
+            SimTime(10 * CK),
+            &CommandInput {
+                id: "mrs".into(),
+                command: Command::ModeRegisterSet { address, value },
+            },
+        )
+        .unwrap()
+        .decision
+        .status
+    };
+    let s = Simulator::new(config().validate().unwrap());
+    use hbm3_model::decision::DecisionStatus;
+    assert_eq!(decide(&s, 2, 8), DecisionStatus::Allowed);
+    assert_eq!(decide(&s, 16, 0), DecisionStatus::Unsupported);
+    assert_eq!(decide(&s, 0, 0x80), DecisionStatus::Unsupported);
+    let mut run = s.clone();
+    issue(&mut run, 10 * CK, "ma4", Command::ModeRegisterSet { address: 16, value: 0 });
+    assert!(run.run_until(SimTime(11 * CK)).is_err());
+    assert_eq!(run.mode_register(0).unwrap(), s.mode_register(0).unwrap());
+}

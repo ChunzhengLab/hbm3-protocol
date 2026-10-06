@@ -2589,6 +2589,21 @@ impl ActPinSession {
                                         .ok_or("missing SRX config")?
                                         .exit(self.core.config().raw().ck_period_fs)?,
                                 };
+                                if matches!(
+                                    record.command,
+                                    crate::device::Command::SelfRefreshExit
+                                ) && self.read_config.is_some()
+                                {
+                                    // SRX resets the READ DBIac state of both
+                                    // PCs (section 6.2.1.1, REF:1951).
+                                    for pc in 0..2 {
+                                        self.output_queue
+                                            .entry(observation.at)
+                                            .or_default()
+                                            .actions[pc]
+                                            .push(crate::read_pins::ReadPinAction::ResetHistory);
+                                    }
+                                }
                                 self.output_wake =
                                     Some(record.start.checked_add(SimDuration(recovery))?);
                                 self.clock.wake();

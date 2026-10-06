@@ -207,8 +207,11 @@ impl Simulator {
             operation: input.id.clone(),
             fact: FactKey::TestPortAction,
         };
-        // Section 13.8: boundary scan belongs to initialization, before
-        // normal operation; entering it afterwards is not modeled.
+        // Section 13.8 (REF:16567): boundary scan is entered before normal
+        // memory operation, "e.g. before CK starts toggling"; section 4.4
+        // (REF:949) opens the port after tINIT3. Project contract: the entry
+        // window closes at the first CK edge since reset; later is not
+        // modeled.
         if matches!(
             event,
             PortEvent::Falling {
@@ -219,18 +222,19 @@ impl Simulator {
             port.instruction,
             Instruction::ExtestRx { .. } | Instruction::ExtestTx { .. }
         ) && port.selected()
-            && self.lifecycle.state() == crate::lifecycle::InitState::Ready
+            && (self.lifecycle.state() == crate::lifecycle::InitState::Ready
+                || self.lifecycle.clock_started())
         {
             decision.coverage.unsupported_command = true;
             decision.blockers.push(Blocker {
                 facts: vec![],
                 status: S::Unsupported,
                 scope: Scope::Channel,
-                rule: RuleRef::new("EXTEST after initialization", "JESD238B.01 sections 4.4/13.8"),
+                rule: RuleRef::new("EXTEST after first CK", "JESD238B.01 sections 4.4/13.8"),
                 at: SimTime(at),
                 conditional_earliest_start: None,
                 evidence: Evidence::References(vec![Cause::Fact(self.test_port.evidence_ref())]),
-                detail: "boundary scan after normal operation has begun is not modeled".into(),
+                detail: "boundary scan entry after CK started toggling is outside the modeled window (tINIT3 to first CK)".into(),
             });
         }
         let mut interrupted: Vec<_> = if matches!(event, PortEvent::Reset) {

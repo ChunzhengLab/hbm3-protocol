@@ -413,7 +413,9 @@ fn physical_parity_all_pl_dbi_and_pc_paths_read_back_and_report_without_rejectin
 }
 #[test]
 fn seamless_parity_bursts_share_strobes_and_keep_associated_dbi_history() {
-    for pl in [0, 2, 4] {
+    // REF:4558: PL adds strobe cycles to one continuous train; odd PL is
+    // not split (project contract, SPEC data parity paragraph).
+    for pl in 0..=4 {
         let bursts = [
             burst(),
             Burst {

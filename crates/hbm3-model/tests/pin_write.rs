@@ -416,6 +416,38 @@ fn full_pin_seamless_read_preserves_data_across_bank_boundary() {
 }
 fn full_pin_read(seamless: bool) {
     let c: Config = serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+    let mut s = full_pin_read_run(c, seamless);
+    let snapshots = s.drain_read_pins();
+    for pc in 0..2u8 {
+        for beat in 0..8u64 {
+            let at =
+                SimTime((36 + u64::from(pc) * if seamless { 2 } else { 1 }) * CK + beat * CK / 4);
+            let (_, snapshot) = snapshots
+                .iter()
+                .find(|(p, s)| *p == if seamless { 0 } else { pc } && s.at == at)
+                .unwrap();
+            let sampled = sample_dword(std::array::from_fn(|i| &snapshot.pins[&format!("DQ{i}")]));
+            assert_eq!(sampled.known_mask, u32::MAX);
+            assert_eq!(sampled.value, 100 + u32::from(pc) * 100 + beat as u32);
+        }
+    }
+    if seamless {
+        for (pc, snapshot) in &snapshots {
+            if *pc == 0 && snapshot.at.0 >= 36 * CK && snapshot.at.0 < 40 * CK {
+                assert!((0..32).all(|i| snapshot.pins[&format!("DQ{i}")].value != Logic::Z));
+            }
+        }
+    }
+    assert!(
+        !s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "DataBusContention")
+    );
+}
+/// The pin WRITE of `events_mode` followed by READs of the same bursts
+/// (PC0 at 30 ns, PC1 at 31 ns; seamless: both on PC0); returns the session
+/// after the run.
+fn full_pin_read_run(c: Config, seamless: bool) -> ActPinSession {
     let mut s = ActPinSession::with_data_strobes(
         c.validate().unwrap(),
         SimDuration(10_000),
@@ -490,32 +522,7 @@ fn full_pin_read(seamless: bool) {
     for (at, drives) in input {
         s.advance(SimTime(at), &drives).unwrap();
     }
-    let snapshots = s.drain_read_pins();
-    for pc in 0..2u8 {
-        for beat in 0..8u64 {
-            let at =
-                SimTime((36 + u64::from(pc) * if seamless { 2 } else { 1 }) * CK + beat * CK / 4);
-            let (_, snapshot) = snapshots
-                .iter()
-                .find(|(p, s)| *p == if seamless { 0 } else { pc } && s.at == at)
-                .unwrap();
-            let sampled = sample_dword(std::array::from_fn(|i| &snapshot.pins[&format!("DQ{i}")]));
-            assert_eq!(sampled.known_mask, u32::MAX);
-            assert_eq!(sampled.value, 100 + u32::from(pc) * 100 + beat as u32);
-        }
-    }
-    if seamless {
-        for (pc, snapshot) in &snapshots {
-            if *pc == 0 && snapshot.at.0 >= 36 * CK && snapshot.at.0 < 40 * CK {
-                assert!((0..32).all(|i| snapshot.pins[&format!("DQ{i}")].value != Logic::Z));
-            }
-        }
-    }
-    assert!(
-        !s.drain_observations()
-            .iter()
-            .any(|o| o.kind == "DataBusContention")
-    );
+    s
 }
 
 #[test]
@@ -1727,3 +1734,126 @@ mod write_input {
         }
     }
 }
+
+mod read_window {
+    //! Table 92 READ output windows on the pins (Figure 31; Table 38
+    //! offsets): a lane carries beat k from its latest valid transition
+    //! (RDQS edge + offset) until the earliest permitted invalid transition,
+    //! max(tQH(min), offset + tQW(min)) after the edge, and is X between
+    //! beats (the guaranteed window, not a claim that a device drives X).
+    //! UI 250 ps: tQH(min) = 0.84 UI = 210 ps, tQW(min) = 192.5 ps.
+    use super::*;
+    use hbm3_model::pins::ResolvedPin;
+    const QH: u64 = 210_000;
+    fn pins(
+        snapshots: &[(u8, hbm3_model::read_pins::ReadPinSnapshot)],
+        pc: u8,
+        at: u64,
+    ) -> BTreeMap<String, ResolvedPin> {
+        snapshots
+            .iter()
+            .find(|(p, s)| *p == pc && s.at == SimTime(at))
+            .unwrap_or_else(|| panic!("no PC{pc} snapshot at {at}"))
+            .1
+            .pins
+            .clone()
+    }
+    fn bit(pins: &BTreeMap<String, ResolvedPin>, lane: usize) -> Logic {
+        pins[&format!("DQ{lane}")].value
+    }
+    #[test]
+    fn each_beat_is_valid_from_its_rdqs_edge_until_tqh_and_unknown_between_beats() {
+        let c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        let mut s = full_pin_read_run(c, false);
+        let snapshots = s.drain_read_pins();
+        for pc in 0..2u8 {
+            for beat in 0..8u64 {
+                let edge = (36 + u64::from(pc)) * CK + beat * CK / 4;
+                let value = 100 + u32::from(pc) * 100 + beat as u32;
+                let valid = pins(&snapshots, pc, edge);
+                let sampled = sample_dword(std::array::from_fn(|i| &valid[&format!("DQ{i}")]));
+                assert_eq!((sampled.value, sampled.known_mask), (value, u32::MAX));
+                // Every snapshot inside the window (the other PC's events
+                // also produce them) holds the beat; at tQH every data lane
+                // leaves it, DBI (read DBI off) stays released.
+                for (_, inside) in snapshots
+                    .iter()
+                    .filter(|(p, s)| *p == pc && s.at.0 > edge && s.at.0 < edge + QH)
+                {
+                    let held = sample_dword(std::array::from_fn(|i| &inside.pins[&format!("DQ{i}")]));
+                    assert_eq!((held.value, held.known_mask), (value, u32::MAX));
+                }
+                let invalid = pins(&snapshots, pc, edge + QH);
+                assert!((0..32).all(|i| bit(&invalid, i) == Logic::X), "PC{pc} beat {beat}");
+                assert_eq!(invalid["DBI0"].value, Logic::Z);
+            }
+            // After the last beat the lanes stay X until the release.
+            let last = (36 + u64::from(pc)) * CK + 7 * CK / 4;
+            assert_eq!(bit(&pins(&snapshots, pc, last + CK / 4), 0), Logic::Z);
+        }
+    }
+    #[test]
+    fn declared_lane_offsets_move_only_their_lanes_windows() {
+        // Group T0 (DQ0..2, DQ8..10, ECC0/1) 20 ps after RDQS, DQ16 (T3)
+        // 10 ps before it; tWDQS2DQ_O 500 ps, tDQSS 0. Beat 1 of PC0 = 101:
+        // DQ0 = 1, DQ3 = 0, DQ5 = 1, DQ16 = 0.
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        let fs = |value: u64| hbm3_model::config::Parameter {
+            value,
+            unit: hbm3_model::config::Unit::Fs,
+            evidence: hbm3_model::config::Evidence {
+                kind: hbm3_model::config::EvidenceKind::Synthetic,
+                document: "mechanism-test".into(),
+                locator: "read lane offset fixture".into(),
+            },
+        };
+        let mut offsets: BTreeMap<String, i64> = hbm3_model::config::READ_DESKEW_GROUPS[0]
+            .iter()
+            .map(|l| (l.to_string(), 20_000))
+            .collect();
+        offsets.insert("DQ16".into(), -10_000);
+        c.pin_timing = Some(hbm3_model::config::PinTimingConfig {
+            dqss_fs: 0,
+            dqss_evidence: fs(0).evidence,
+            read_output: fs(500_000),
+            read_output_min: fs(500_000),
+            read_output_max: fs(500_000),
+            read_lane_offsets: offsets,
+            read_offsets_evidence: Some(fs(0).evidence),
+        });
+        if let Some(pd) = c.power_down.as_mut() {
+            pd.read_tail_cycles.value = 1;
+        }
+        let mut s = full_pin_read_run(c, false);
+        let snapshots = s.drain_read_pins();
+        let edge = 36 * CK + CK / 4 + 500_000;
+        // DQ16 already carries beat 1 10 ps early; T0 and the rest are
+        // still between beats.
+        let early = pins(&snapshots, 0, edge - 10_000);
+        assert_eq!(
+            (bit(&early, 16), bit(&early, 0), bit(&early, 3)),
+            (Logic::Zero, Logic::X, Logic::X)
+        );
+        let on = pins(&snapshots, 0, edge);
+        assert_eq!(
+            (bit(&on, 0), bit(&on, 3), bit(&on, 5)),
+            (Logic::X, Logic::Zero, Logic::One)
+        );
+        let late = pins(&snapshots, 0, edge + 20_000);
+        assert_eq!(bit(&late, 0), Logic::One);
+        let sampled = sample_dword(std::array::from_fn(|i| &late[&format!("DQ{i}")]));
+        assert_eq!((sampled.value, sampled.known_mask), (101, u32::MAX));
+        // Invalid from max(tQH, offset + tQW): 210 ps for the nominal lanes
+        // and DQ16, 20 + 192.5 ps for T0, which outlives tQH.
+        let qh = pins(&snapshots, 0, edge + QH);
+        assert_eq!(
+            (bit(&qh, 3), bit(&qh, 16), bit(&qh, 0)),
+            (Logic::X, Logic::X, Logic::One)
+        );
+        let t0 = pins(&snapshots, 0, edge + 212_500);
+        assert_eq!(bit(&t0, 0), Logic::X);
+    }
+}
+

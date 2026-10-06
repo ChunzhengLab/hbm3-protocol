@@ -472,10 +472,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-14\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-15\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-14\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-15\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

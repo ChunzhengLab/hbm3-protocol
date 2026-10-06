@@ -11,6 +11,8 @@ fn config() -> ReadStrobeConfig {
         output_delay: SimDuration(300),
         data_skew: SimDuration(2),
         release_delay: SimDuration(5),
+        classes: vec![],
+        parity_window: None,
     }
 }
 fn wdqs(high: bool) -> Vec<PinDrive> {

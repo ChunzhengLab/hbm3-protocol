@@ -654,6 +654,14 @@ mod pins {
             assert_eq!(result.is_ok(), ok, "{setup}: {result:?}");
             if ok {
                 assert_eq!(exits(&mut s), vec![SimTime(restart + 5 * t)]);
+                // READ outputs leave their Table 92 windows on the new UI.
+                let read = s.read_contract().unwrap();
+                assert_eq!(read.ck, SimDuration(t));
+                assert_eq!(
+                    read.classes,
+                    hbm3_model::config::read_window_classes(None, t).0
+                );
+                assert_eq!(read.classes, vec![(0, 420_000)]);
             }
         }
     }

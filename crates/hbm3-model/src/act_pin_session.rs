@@ -168,10 +168,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE28\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE29\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE28\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE29\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -252,6 +252,9 @@ impl ActPinSession {
         // Table 93 tDQSS and Table 92 tWDQS2DQ_O; without pin_timing the figures'
         // nominal zero offsets.
         let pin = config.raw().pin_timing.as_ref();
+        // Table 92 tQH/tQW guaranteed windows per Table 38 lane offset.
+        let (classes, windows, parity_window) =
+            crate::config::read_window_classes(pin, config.raw().ck_period_fs);
         let read = crate::read_strobe::ReadStrobeConfig {
             ck: SimDuration(config.raw().ck_period_fs),
             rl: config.raw().read_latency.value,
@@ -259,10 +262,15 @@ impl ActPinSession {
             output_delay: SimDuration(pin.map_or(0, |p| p.read_output.value)),
             data_skew: SimDuration(0),
             release_delay: SimDuration(0),
+            classes,
+            parity_window: Some(parity_window),
         };
         crate::read_strobe::ReadStrobeReceiver::new(SimTime(0), read.clone())?;
         let mut session = Self::with_write_data(config, setup, hold, source)?;
         session.read_config = Some(read);
+        for bus in &mut session.output_buses {
+            bus.set_windows(windows.clone());
+        }
         Ok(session)
     }
     fn build(
@@ -717,6 +725,11 @@ impl ActPinSession {
         }
         if let Some(c) = &mut self.read_config {
             c.ck = SimDuration(period);
+            // The lane classes are fixed; their invalid edges follow the UI.
+            let (classes, _, parity_window) =
+                crate::config::read_window_classes(self.core.config().raw().pin_timing.as_ref(), period);
+            c.classes = classes;
+            c.parity_window = Some(parity_window);
             crate::read_strobe::ReadStrobeReceiver::new(SimTime(0), c.clone())?;
         }
         if let Some(ca) = &mut self.ca_parity {
@@ -987,6 +1000,7 @@ impl ActPinSession {
             i64::try_from(c.output_delay.0 + c.data_skew.0)
                 .ok()
                 .and_then(|v| v.checked_add(c.dqss_fs))
+                .and_then(|v| v.checked_add(c.anchor()))
                 .ok_or("READ output offset overflow")
         })?;
         Ok(move |at: SimTime| {
@@ -1066,6 +1080,10 @@ impl ActPinSession {
     pub fn on_channel(mut self, channel: u8) -> Self {
         self.core.set_channel(channel);
         self
+    }
+    /// The READ output contract now in force (rebound per CK period).
+    pub fn read_contract(&self) -> Option<&crate::read_strobe::ReadStrobeConfig> {
+        self.read_config.as_ref()
     }
     pub fn config(&self) -> &ValidatedConfig {
         self.core.config()
@@ -1976,6 +1994,18 @@ impl ActPinSession {
                             }
                             ReadOutput::Data(i) => {
                                 work.required_data.push((output_id.clone(), i, pc))
+                            }
+                            ReadOutput::DataValid(c) => {
+                                work.actions[pc].push(ReadPinAction::DataValid(c))
+                            }
+                            ReadOutput::DataInvalid(c) => {
+                                work.actions[pc].push(ReadPinAction::DataInvalid(c))
+                            }
+                            ReadOutput::ParityValid => {
+                                work.actions[pc].push(ReadPinAction::ParityValid)
+                            }
+                            ReadOutput::ParityInvalid => {
+                                work.actions[pc].push(ReadPinAction::ParityInvalid)
                             }
                         }
                         self.pin_observations.push(Observation {

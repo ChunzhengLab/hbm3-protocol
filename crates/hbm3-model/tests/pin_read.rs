@@ -336,7 +336,14 @@ fn deleting_any_read_wdqs_edge_fails_at_its_own_deadline() {
             .unwrap()
             .retain(|d| !d.pin.starts_with("WDQS1_"));
         for (at, drives) in input.range(..due) {
+            while let Some(t) = s.next_completion().filter(|t| t.0 < *at) {
+                s.advance(t, &[]).unwrap();
+            }
             s.advance(SimTime(*at), drives).unwrap();
+        }
+        // Earlier beats leave their Table 92 windows on their own first.
+        while let Some(t) = s.next_completion().filter(|t| t.0 < due) {
+            s.advance(t, &[]).unwrap();
         }
         let state = s.inspect_core();
         let read = state

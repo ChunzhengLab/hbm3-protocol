@@ -17,11 +17,17 @@ pub enum ReadPinAction {
     PreconditionOdd,
     PreconditionEven,
     Data(Beat),
+    /// Table 92 window class `c` takes the cached beat (see `set_windows`).
+    DataValid(u8),
+    /// Window class `c` leaves its guaranteed window: driven lanes go X.
+    DataInvalid(u8),
     Release,
     LowPower,
     Wake,
     ParityPrecondition,
     Parity(Logic),
+    ParityValid,
+    ParityInvalid,
     ParityRelease,
     Derr(Logic),
     AlignmentMode(bool),
@@ -53,6 +59,15 @@ pub struct ReadPinBus {
     lane_out: BTreeMap<String, String>,
     #[serde(default)]
     lane_disabled: std::collections::BTreeSet<String>,
+    /// Logical DQ/DBI/ECC lanes of each Table 92 window class; empty: a beat
+    /// drives every lane at once and holds until the next.
+    #[serde(default)]
+    windows: Vec<Vec<String>>,
+    /// The current beat's lane values (and parity), driven class by class.
+    #[serde(default)]
+    pending: BTreeMap<String, Logic>,
+    #[serde(default)]
+    pending_parity: Option<Logic>,
     encoder: crate::dbi::DbiEncoder,
     last_parity: Logic,
     normal_derr: Logic,
@@ -102,7 +117,14 @@ impl ReadPinBus {
             channel_identification: None,
             lane_out: BTreeMap::new(),
             lane_disabled: Default::default(),
+            windows: vec![],
+            pending: BTreeMap::new(),
+            pending_parity: None,
         })
+    }
+    /// Install the Table 92 window classes (logical lanes per class).
+    pub(crate) fn set_windows(&mut self, windows: Vec<Vec<String>>) {
+        self.windows = windows;
     }
     /// Install this PC's lane repair view (logical -> physical, repaired).
     pub(crate) fn set_lane_map(
@@ -169,7 +191,16 @@ impl ReadPinBus {
             device.insert("RDQS_c".into(), Logic::One);
             device.insert("DERR".into(), Logic::Zero);
         }
-        for action in actions {
+        // A window class takes the beat cached at the same instant, whatever
+        // order the session collected the beat and its window events in.
+        let entering = |a: &&ReadPinAction| {
+            matches!(a, ReadPinAction::DataValid(_) | ReadPinAction::ParityValid)
+        };
+        for action in actions
+            .iter()
+            .filter(|a| !entering(a))
+            .chain(actions.iter().filter(entering))
+        {
             match action {
                 ReadPinAction::Boundary(map) => {
                     self.boundary = map.clone();
@@ -182,6 +213,8 @@ impl ReadPinBus {
                     self.interface_undefined = false;
                     self.channel_identification = None;
                     self.encoder = Default::default();
+                    self.pending.clear();
+                    self.pending_parity = None;
                     self.normal_derr = Logic::Zero;
                     device.insert("RDQS_t".into(), Logic::Zero);
                     device.insert("RDQS_c".into(), Logic::One);
@@ -256,11 +289,14 @@ impl ReadPinBus {
                     }
                 }
                 ReadPinAction::Data(beat) => {
+                    // Encoded once per beat (DBI history), then driven at
+                    // once or cached for the window classes.
+                    let mut values = BTreeMap::new();
                     if self.metadata {
                         self.last_metadata = beat.metadata.unwrap_or_default().logic();
                     }
                     for lane in 0..2 {
-                        device.insert(
+                        values.insert(
                             format!("ECC{lane}"),
                             if self.metadata {
                                 self.last_metadata[lane]
@@ -271,13 +307,32 @@ impl ReadPinBus {
                     }
                     let (encoded, dbi) = self.encoder.encode(*beat, self.rdbi);
                     for (byte, value) in dbi.into_iter().enumerate() {
-                        device.insert(
+                        values.insert(
                             format!("DBI{byte}"),
                             if self.rdbi { value } else { Logic::Z },
                         );
                     }
                     for (lane, value) in drive_dword(encoded).into_iter().enumerate() {
-                        device.insert(format!("DQ{lane}"), value);
+                        values.insert(format!("DQ{lane}"), value);
+                    }
+                    if self.windows.is_empty() {
+                        device.extend(values);
+                    } else {
+                        self.pending = values;
+                    }
+                }
+                ReadPinAction::DataValid(class) => {
+                    for lane in self.windows.get(usize::from(*class)).ok_or("unknown READ window class")? {
+                        if let Some(value) = self.pending.get(lane) {
+                            device.insert(lane.clone(), *value);
+                        }
+                    }
+                }
+                ReadPinAction::DataInvalid(class) => {
+                    for lane in self.windows.get(usize::from(*class)).ok_or("unknown READ window class")? {
+                        if self.pending.get(lane).is_some_and(|v| *v != Logic::Z) {
+                            device.insert(lane.clone(), Logic::X);
+                        }
                     }
                 }
                 ReadPinAction::Release | ReadPinAction::LowPower => {
@@ -319,7 +374,21 @@ impl ReadPinBus {
                 }
                 ReadPinAction::Parity(value) => {
                     self.last_parity = *value;
-                    device.insert("DPAR".into(), *value);
+                    if self.windows.is_empty() {
+                        device.insert("DPAR".into(), *value);
+                    } else {
+                        self.pending_parity = Some(*value);
+                    }
+                }
+                ReadPinAction::ParityValid => {
+                    if let Some(value) = self.pending_parity {
+                        device.insert("DPAR".into(), value);
+                    }
+                }
+                ReadPinAction::ParityInvalid => {
+                    if self.pending_parity.is_some() {
+                        device.insert("DPAR".into(), Logic::X);
+                    }
                 }
                 ReadPinAction::ParityRelease => {
                     device.insert("DPAR".into(), Logic::Z);

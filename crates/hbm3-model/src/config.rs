@@ -473,6 +473,27 @@ pub fn read_lane_window(ck: u64, offset: i64) -> (i64, i64) {
     let (qh, qw) = read_data_window(ck);
     (offset, (qh as i64).max(offset + qw as i64))
 }
+/// Table 92 window classes of the READ output pins at `ck`: the logical
+/// DQ/DBI/ECC lanes grouped by declared offset (ascending), each class's
+/// (valid, invalid) window, and DPAR's window. Without `pin_timing` every
+/// lane transitions on its RDQS edge.
+#[allow(clippy::type_complexity)]
+pub fn read_window_classes(
+    pin: Option<&PinTimingConfig>,
+    ck: u64,
+) -> (Vec<(i64, i64)>, Vec<Vec<String>>, (i64, i64)) {
+    let offset = |lane: &str| pin.map_or(0, |p| p.read_offset(lane));
+    let mut classes = std::collections::BTreeMap::<i64, Vec<String>>::new();
+    for lane in (0..32)
+        .map(|i| format!("DQ{i}"))
+        .chain((0..4).map(|i| format!("DBI{i}")))
+        .chain((0..2).map(|i| format!("ECC{i}")))
+    {
+        classes.entry(offset(&lane)).or_default().push(lane);
+    }
+    let windows = classes.keys().map(|&o| read_lane_window(ck, o)).collect();
+    (windows, classes.into_values().collect(), read_lane_window(ck, offset("DPAR")))
+}
 /// Table 93 tDQSS(max) = MIN(200 ps, 0.2 tCK); tDQSS(min) is its negative.
 pub fn dqss_limit_fs(ck_fs: u64) -> u64 {
     (ck_fs / 5).min(200_000)

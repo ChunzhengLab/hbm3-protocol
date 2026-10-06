@@ -14,6 +14,26 @@ pub struct ReadStrobeConfig {
     pub output_delay: SimDuration,
     pub data_skew: SimDuration,
     pub release_delay: SimDuration,
+    /// Table 92 guaranteed data windows (Figure 31): per lane class, sorted
+    /// by offset, the (valid, invalid) times after the RDQS edge; empty keeps
+    /// each beat until the next (component fixtures).
+    #[serde(default)]
+    pub classes: Vec<(i64, i64)>,
+    /// DPAR's own (valid, invalid) window, with `classes`.
+    #[serde(default)]
+    pub parity_window: Option<(i64, i64)>,
+}
+impl ReadStrobeConfig {
+    /// Where core beats are handed to the pins, relative to the RDQS edge:
+    /// the earliest valid transition of any data or parity lane.
+    pub fn anchor(&self) -> i64 {
+        self.classes
+            .iter()
+            .map(|c| c.0)
+            .chain(self.parity_window.map(|w| w.0))
+            .min()
+            .unwrap_or(0)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadOutput {
@@ -21,9 +41,15 @@ pub enum ReadOutput {
     PreconditionOdd,
     PreconditionEven,
     Data(u8),
+    /// The lanes of a window class take the current beat's values.
+    DataValid(u8),
+    /// The lanes of a window class leave the guaranteed window (X).
+    DataInvalid(u8),
     Release,
     ParityPrecondition,
     Parity(u8),
+    ParityValid,
+    ParityInvalid,
     ParityRelease,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +149,13 @@ impl ReadStrobeReceiver {
             || !(4..=90).contains(&config.rl)
             || config.data_skew.0 >= config.ck.0 / 4
             || config.release_delay.0 > config.ck.0 / 4
+            || config.classes.len() > 40
+            || config
+                .classes
+                .iter()
+                .chain(&config.parity_window)
+                .any(|&(valid, invalid)| valid >= invalid || invalid >= config.ck.0 as i64 / 4 + valid)
+            || config.parity_window.is_some() != !config.classes.is_empty()
         {
             return Err("invalid READ strobe contract".into());
         }
@@ -153,6 +186,12 @@ impl ReadStrobeReceiver {
             .and_then(|v| v.checked_add(config.data_skew.0))
             .and_then(|v| v.checked_add(config.release_delay.0))
             .ok_or("READ output time overflow")?;
+        let anchor = config.anchor();
+        let windowed = |at: u64, offset: i64| {
+            at.checked_add_signed(offset)
+                .map(SimTime)
+                .ok_or("READ output window time overflow")
+        };
         let odd = SimTime(first + 4 * ui + config.output_delay.0);
         let release = SimTime(first + 16 * ui + config.output_delay.0 + config.release_delay.0);
         let parity_shift = u64::from(parity_latency.unwrap_or(0)) * 4;
@@ -191,6 +230,15 @@ impl ReadStrobeReceiver {
             match i {
                 4 => push(output_at, ReadOutput::PreconditionOdd),
                 6 => push(output_at, ReadOutput::PreconditionEven),
+                8..=15 if !config.classes.is_empty() => {
+                    let time = windowed(output_at.0, anchor)?;
+                    data.insert(time);
+                    push(time, ReadOutput::Data((i - 8) as u8));
+                    for (class, &(valid, invalid)) in config.classes.iter().enumerate() {
+                        push(windowed(output_at.0, valid)?, ReadOutput::DataValid(class as u8));
+                        push(windowed(output_at.0, invalid)?, ReadOutput::DataInvalid(class as u8));
+                    }
+                }
                 8..=15 => {
                     let time = SimTime(output_at.0 + config.data_skew.0);
                     data.insert(time);
@@ -204,9 +252,17 @@ impl ReadStrobeReceiver {
                     push(precondition, ReadOutput::ParityPrecondition);
                 }
                 if (8 + parity_shift..16 + parity_shift).contains(&i) {
-                    let time = SimTime(output_at.0 + config.data_skew.0);
-                    parity_data.insert(time);
-                    push(time, ReadOutput::Parity((i - 8 - parity_shift) as u8));
+                    if let Some((valid, invalid)) = config.parity_window {
+                        let time = windowed(output_at.0, anchor)?;
+                        parity_data.insert(time);
+                        push(time, ReadOutput::Parity((i - 8 - parity_shift) as u8));
+                        push(windowed(output_at.0, valid)?, ReadOutput::ParityValid);
+                        push(windowed(output_at.0, invalid)?, ReadOutput::ParityInvalid);
+                    } else {
+                        let time = SimTime(output_at.0 + config.data_skew.0);
+                        parity_data.insert(time);
+                        push(time, ReadOutput::Parity((i - 8 - parity_shift) as u8));
+                    }
                 }
                 if i == 16 + parity_shift {
                     push(parity_release, ReadOutput::ParityRelease);
@@ -330,15 +386,22 @@ impl ReadStrobeReceiver {
     }
     fn trigger(&mut self, at: SimTime) {
         for plan in self.triggers.remove(&at).unwrap_or_default() {
+            // Same-instant order: a beat's values are cached before any
+            // class takes them; a class leaving its window precedes another
+            // class entering one; DPAR alike after the data lanes.
             let priority = match plan.event.output {
                 ReadOutput::Rdqs(_) => 0,
                 ReadOutput::PreconditionOdd => 1,
                 ReadOutput::PreconditionEven => 2,
                 ReadOutput::Data(_) => 3,
-                ReadOutput::Release => 4,
-                ReadOutput::ParityPrecondition => 5,
-                ReadOutput::Parity(_) => 6,
-                ReadOutput::ParityRelease => 7,
+                ReadOutput::DataInvalid(c) => 10 + c,
+                ReadOutput::DataValid(c) => 60 + c,
+                ReadOutput::Release => 120,
+                ReadOutput::ParityPrecondition => 121,
+                ReadOutput::Parity(_) => 122,
+                ReadOutput::ParityInvalid => 123,
+                ReadOutput::ParityValid => 124,
+                ReadOutput::ParityRelease => 125,
             };
             self.outputs
                 .entry((plan.event.at, priority))

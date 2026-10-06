@@ -93,7 +93,7 @@ fn vcd_cannot_overwrite_scenario() {
     assert!(String::from_utf8_lossy(&r.stderr).contains("overwrite an input"));
     assert_eq!(before, fs::read(scenario).unwrap());
 }
-/// Nonzero Table 93 offsets from the profile: the controller drives WDQS
+/// Nonzero tDQSS (Table 93) and tWDQS2DQ_O (Table 92) from the profile: the controller drives WDQS
 /// tDQSS = 150 ps late, the device answers tWDQS2DQ_O = 2.3 ns after it, so
 /// the first READ beat (100) leaves the pins at 36 + 0.15 + 2.3 ns. The
 /// logical beats are those of the nominal fixture; the raw input replays to

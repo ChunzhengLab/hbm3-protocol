@@ -195,7 +195,7 @@
       "evidence": {
         "kind": "Synthetic",
         "document": "mechanism-test",
-        "locator": "tWDQS2DQ_O min within Table 93 0.5-2.5 ns"
+        "locator": "tWDQS2DQ_O min within Table 92 0.5-2.5 ns"
       }
     },
     "read_output_max": {
@@ -204,7 +204,7 @@
       "evidence": {
         "kind": "Synthetic",
         "document": "mechanism-test",
-        "locator": "tWDQS2DQ_O max within Table 93 0.5-2.5 ns, range at most 1.5 ns"
+        "locator": "tWDQS2DQ_O max within Table 92 0.5-2.5 ns, range at most 1.5 ns"
       }
     }
   }

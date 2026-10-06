@@ -1,6 +1,6 @@
 //! Physical strobe offsets in the profile (`pin_timing`), checked against
-//! JESD238B.01 Table 93: tDQSS within MAX(-200 ps, -0.2 tCK) ..
-//! MIN(200 ps, 0.2 tCK) at every declared CK period; tWDQS2DQ_O within
+//! JESD238B.01 Tables 92/93: tDQSS (Table 93) within MAX(-200 ps, -0.2 tCK) ..
+//! MIN(200 ps, 0.2 tCK) at every declared CK period; tWDQS2DQ_O (Table 92) within
 //! 0.5..2.5 ns with a range of at most 1.5 ns (notes 33/35); the tRDPDE and
 //! tRDMRS output tail RU((tDQSS(max) + tWDQS2DQ_O(max)) / tCK); and the
 //! note 18 READ-to-WRITE turnaround. Expected bounds are computed here from

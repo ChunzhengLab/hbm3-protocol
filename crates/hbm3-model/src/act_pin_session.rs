@@ -231,7 +231,7 @@ impl ActPinSession {
         hold: SimDuration,
         source: String,
     ) -> Result<Self> {
-        // Table 93 tDQSS and tWDQS2DQ_O; without pin_timing the figures'
+        // Table 93 tDQSS and Table 92 tWDQS2DQ_O; without pin_timing the figures'
         // nominal zero offsets.
         let pin = config.raw().pin_timing.as_ref();
         let read = crate::read_strobe::ReadStrobeConfig {

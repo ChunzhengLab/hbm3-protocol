@@ -904,7 +904,7 @@ fn dense_legal_combinations_agree() {
     assert_same(&config, &dense_trace(), 80 * CK, "dense");
 }
 
-/// Nonzero Table 93 offsets: the controller's tDQSS at both signed limits
+/// Nonzero Table 93 / Table 92 offsets: the controller's tDQSS at both signed limits
 /// MAX(-200 ps, -0.2 tCK) / MIN(200 ps, 0.2 tCK) (and inside), and a device
 /// tWDQS2DQ_O of 2.3 ns, more than two tCK. The logical result equals the
 /// command path, every owed WDQS edge is confirmed, the READ-to-WRITE

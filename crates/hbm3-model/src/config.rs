@@ -247,8 +247,8 @@ pub struct LatencyRange {
     pub write_latency: [u64; 2],
     pub evidence: Evidence,
 }
-/// Physical strobe offsets of the pin path (Table 93 WDQS-to-CK and read
-/// output timings; Figures 31/40). Absent, the pin path uses the nominal
+/// Physical strobe offsets of the pin path (Table 93 tDQSS; Table 92
+/// tWDQS2DQ_O; Figures 31/40). Absent, the pin path uses the nominal
 /// zero offsets of the figures (their notes call these illustrations).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -301,7 +301,7 @@ impl PinTimingConfig {
             || max.value - min.value > 1_500_000
         {
             return Err(
-                "tWDQS2DQ_O must lie in min..=max within 0.5..=2.5 ns, at most 1.5 ns wide (Table 93 notes 33/35)"
+                "tWDQS2DQ_O must lie in min..=max within 0.5..=2.5 ns, at most 1.5 ns wide (Table 92; notes 33/35)"
                     .into(),
             );
         }

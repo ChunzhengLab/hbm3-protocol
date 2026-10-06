@@ -477,6 +477,18 @@ fn an_auto_precharge_cut_short_by_a_ck_stop_is_uncertified_until_a_full_count() 
     let free = build(false);
     assert_eq!(gate(&decide(&free, 100 * NS, act(0))), None);
     assert_eq!(decide(&free, 100 * NS, act(0)).status, DecisionStatus::Allowed);
+    // A functional reset cancels the record with everything else.
+    let mut reset = s.clone();
+    issue(
+        &mut reset,
+        60 * NS,
+        "reset",
+        Command::Initialize {
+            action: hbm3_model::lifecycle::InitAction::FunctionalReset { wrst_low: true },
+        },
+    );
+    reset.run_until(SimTime(60 * NS)).unwrap();
+    assert_eq!(gate(&decide(&reset, 100 * NS, act(0))), None);
     // An AP that started before the stop (RAS 28: start 31 ns) is not cut;
     // its tRP (time, done at 41 ns) runs on across the stop.
     let started = build_with(true, 28);

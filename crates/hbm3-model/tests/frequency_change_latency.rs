@@ -530,3 +530,23 @@ fn tccdr_follows_the_period_and_defaults_to_its_supported_maximum() {
     assert!(!probe(Some(3)));
     assert!(probe(None));
 }
+
+/// Joint: after a self-refresh change to tCK 8 ns, tRREFD's 3 nCK term
+/// (24 ns) outweighs its 8 ns time term: an ACT to another bank activating
+/// 16 ns after REFpb waits; at 24 ns it may go. Same-bank and other-PC
+/// commands keep their own bounds (tRFCpb; none).
+#[test]
+fn trrefd_cycle_term_binds_after_a_change_to_a_slow_tck() {
+    let t = 8 * NS;
+    let (mut s, srx) = change(config(), t);
+    let refpb = align(TCKSRE, t, srx + (10 * t).max(50 * NS));
+    issue(&mut s, refpb, "refpb", Command::RefreshBank { bank: bank() });
+    s.run_until(SimTime(refpb)).unwrap();
+    let other = BankKey { pc: 0, sid: 0, bank: 4 };
+    let rrefd = |d: &CommandDecision| d.timing.violations.iter().any(|v| v.rule == "tRREFD.nCK");
+    // ACT issued one tCK earlier activates on its second rising edge.
+    assert!(rrefd(&decide(&s, refpb + t, Command::Activate { bank: other, row: 1 })));
+    assert!(!rrefd(&decide(&s, refpb + 2 * t, Command::Activate { bank: other, row: 1 })));
+    let pc1 = BankKey { pc: 1, sid: 0, bank: 4 };
+    assert!(!rrefd(&decide(&s, refpb + t, Command::Activate { bank: pc1, row: 1 })));
+}

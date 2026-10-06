@@ -407,7 +407,9 @@ fn aword_setup(ck_runs_on: bool) -> (ActPinSession, Wire, u64) {
         "synthetic pin AWORD parity fixture".into(),
     )
     .unwrap();
-    let mut w = Wire { e: Events::new(), r: 300 * NS };
+    // With CK running, the port edges fall in CK's LOW half (x.75 ns), so
+    // only the stopped-clock requirement can reject the handover.
+    let mut w = Wire { e: Events::new(), r: 300 * NS + if ck_runs_on { 750_000 } else { 0 } };
     for (p, v) in [
         ("CK_t", false), ("CK_c", true), ("RESET_n", true), ("WRST_n", false),
         ("WRCK", false), ("SelectWIR", false), ("CaptureWR", false), ("ShiftWR", false),
@@ -487,3 +489,54 @@ fn aword_misr_cycles_keep_ca_parity_checking_in_power_down() {
     assert_eq!(r.output_from, Some(SimTime(start + NS + tparac)));
     assert!(s.inspect_core().power_down);
 }
+
+/// Section 6.8.2 b (REF:5988): Enable 0->1 and 1->0 need CK stopped
+/// (CK_t LOW, CK_c HIGH) and R0 LOW at the UpdateWR; during the test R0 is
+/// AWORD data and may toggle.
+#[test]
+fn aword_enable_and_disable_need_ck_stopped_and_r0_low() {
+    // R0 HIGH at the enabling UpdateWR.
+    let (mut s, mut w, _) = aword_setup(false);
+    drive(&mut w.e, w.r - 5 * NS, "R0", Logic::One);
+    w.program(0x0d, 4, 8);
+    let end = w.r;
+    let err = run(&mut s, &w.e, end).unwrap_err();
+    assert!(err.contains("AWORD MISR entry"), "{err}");
+    // CK still toggling at the enabling UpdateWR.
+    let (mut s, mut w, _) = aword_setup(true);
+    w.program(0x0d, 4, 8);
+    let end = w.r;
+    let err = run(&mut s, &w.e, end).unwrap_err();
+    assert!(err.contains("AWORD MISR entry"), "{err}");
+    // A proper entry, a cycle with R0 HIGH (data), then R0 left HIGH at the
+    // disabling UpdateWR.
+    let (mut s, mut w, _) = aword_setup(false);
+    w.program(0x0d, 4, 8);
+    let start = (w.r + 60 * NS).div_ceil(NS) * NS;
+    drive(&mut w.e, start - 20_000, "R0", Logic::One);
+    drive(&mut w.e, start, "CK_t", Logic::One);
+    drive(&mut w.e, start, "CK_c", Logic::Zero);
+    drive(&mut w.e, start + NS / 2, "CK_t", Logic::Zero);
+    drive(&mut w.e, start + NS / 2, "CK_c", Logic::One);
+    w.r = start + 20 * NS;
+    w.program(0x0d, 0, 8);
+    let end = w.r;
+    let err = run(&mut s, &w.e, end).unwrap_err();
+    assert!(err.contains("AWORD MISR exit"), "{err}");
+    // The same exit with R0 back LOW passes.
+    let (mut s, mut w, _) = aword_setup(false);
+    w.program(0x0d, 4, 8);
+    let start = (w.r + 60 * NS).div_ceil(NS) * NS;
+    drive(&mut w.e, start - 20_000, "R0", Logic::One);
+    drive(&mut w.e, start, "CK_t", Logic::One);
+    drive(&mut w.e, start, "CK_c", Logic::Zero);
+    drive(&mut w.e, start + NS / 2 - 20_000, "R0", Logic::Zero);
+    drive(&mut w.e, start + NS / 2, "CK_t", Logic::Zero);
+    drive(&mut w.e, start + NS / 2, "CK_c", Logic::One);
+    w.r = start + 20 * NS;
+    w.program(0x0d, 0, 8);
+    let end = w.r;
+    run(&mut s, &w.e, end).unwrap();
+    assert!(!s.loopback().aword_config.enabled);
+}
+

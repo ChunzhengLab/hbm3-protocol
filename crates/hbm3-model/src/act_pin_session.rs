@@ -66,6 +66,9 @@ pub struct ActPinSession {
     mission_until: Option<SimTime>,
     mission_invalidated: Option<SimTime>,
     pending_wsp_faults: Vec<crate::write_strobe::PhysicalWriteFault>,
+    /// The AWORD MISR Enable last seen, to check its 0->1 and 1->0 handover.
+    #[serde(default)]
+    aword_seen: bool,
     hold: SimDuration,
     next_id: u64,
     stopped: bool,
@@ -174,10 +177,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE37\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE38\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE37\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE38\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -459,6 +462,7 @@ impl ActPinSession {
             mission_until: None,
             mission_invalidated: None,
             pending_wsp_faults: vec![],
+            aword_seen: false,
             power: None,
             output_wake: None,
             duty,
@@ -869,6 +873,31 @@ impl ActPinSession {
             }
             let report: crate::ieee1500::PortReport =
                 serde_json::from_str(&observation.detail).map_err(|e| e.to_string())?;
+            // Section 6.8.2 b (REF:5988 steps 2-5): the AWORD MISR modes are
+            // entered and left with CK stopped (CK_t LOW, CK_c HIGH) and R0
+            // LOW. Checked at the UpdateWR that flips Enable, on the levels
+            // the mission receivers held up to it; an asynchronous WRST_n
+            // reset is not such a handover.
+            let aword = self.core.loopback().aword_config.enabled;
+            if aword != self.aword_seen {
+                self.aword_seen = aword;
+                if matches!(
+                    report.event,
+                    crate::ieee1500::PortEvent::Falling { update: true, select_wir: false }
+                ) {
+                    let level = |pin: &str| self.sampler.inspect(pin).map(|p| p.value);
+                    if level("CK_t")? != crate::pins::Logic::Zero
+                        || level("CK_c")? != crate::pins::Logic::One
+                        || level("R0")? != crate::pins::Logic::Zero
+                        || !self.clock.stopped()
+                    {
+                        return Err(format!(
+                            "AWORD MISR {} requires CK stopped (CK_t LOW, CK_c HIGH) and R0 LOW; section 6.8.2 b",
+                            if aword { "entry" } else { "exit" }
+                        ));
+                    }
+                }
+            }
             self.initialization.hbm_reset = report.state.hbm_reset;
             if report.functional_reset.is_some() {
                 self.initialization

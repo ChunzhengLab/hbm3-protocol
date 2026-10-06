@@ -268,3 +268,189 @@ fn ranges_must_name_declared_periods_once_with_legal_codes() {
     }
     config().validate().unwrap();
 }
+
+fn mrs(address: u8, value: u8) -> Command {
+    Command::ModeRegisterSet { address, value }
+}
+fn mode_rule(d: &CommandDecision) -> Option<DecisionStatus> {
+    d.blockers
+        .iter()
+        .find(|b| b.rule.rule == "mode register encoding/range")
+        .map(|b| b.status)
+}
+/// Speed-bin applicability at MRS (Tables 12/13; section 6.5): an MRS that
+/// programs RL or WL is checked against the range declared for the tCK in
+/// force, not only against the code range. At 8 ns: RL 7..=10, WL 4..=8.
+#[test]
+fn mrs_programs_only_latencies_of_the_current_speed_bin() {
+    let mut c = config();
+    let ranges = &mut c.clock_epochs.as_mut().unwrap().latency_ranges;
+    ranges.iter_mut().find(|r| r.period_fs == 8 * NS).unwrap().read_latency = [7, 10];
+    let t = 8 * NS;
+    let (s, srx) = change(c.clone(), t);
+    let at = srx + 10 * t;
+    for (value, status) in [
+        (6, Some(DecisionStatus::NeedsAction)),
+        (7, None),
+        (10, None),
+        (11, Some(DecisionStatus::NeedsAction)),
+    ] {
+        assert_eq!(mode_rule(&decide(&s, at, mrs(2, value))), status, "RL {value}");
+    }
+    // MR1 WL (PL 0): 8 fits, 9 does not.
+    assert_eq!(mode_rule(&decide(&s, at, mrs(1, 8))), None);
+    assert_eq!(
+        mode_rule(&decide(&s, at, mrs(1, 9))),
+        Some(DecisionStatus::NeedsAction)
+    );
+    // At the profile's own 1 ns period (no range declared) any code goes.
+    let base = Simulator::new(c.clone().validate().unwrap());
+    assert_eq!(mode_rule(&decide(&base, 20 * NS, mrs(2, 90))), None);
+    // A period without a declared range: the MRS is Indeterminate, not
+    // rejected as a controller error.
+    c.clock_epochs.as_mut().unwrap().latency_ranges.clear();
+    let (s, srx) = change(c, t);
+    assert_eq!(
+        mode_rule(&decide(&s, srx + 10 * t, mrs(2, 6))),
+        Some(DecisionStatus::Indeterminate)
+    );
+}
+#[test]
+fn the_profile_configuration_must_fit_its_own_declared_speed_bin() {
+    let mut c = config();
+    let own = c.clock_epochs.as_ref().unwrap().latency_ranges[0].clone();
+    let mut range = own.clone();
+    range.period_fs = NS;
+    for (rl, wl, ok) in [([6, 6], [4, 4], true), ([7, 10], [4, 4], false), ([4, 10], [5, 8], false)] {
+        range.read_latency = rl;
+        range.write_latency = wl;
+        let mut c = c.clone();
+        c.clock_epochs.as_mut().unwrap().latency_ranges.push(range.clone());
+        assert_eq!(c.validate().is_ok(), ok, "{rl:?} {wl:?}");
+    }
+    c.clock_epochs.as_mut().unwrap().latency_ranges[0].parity_latency = Some([2, 1]);
+    assert!(c.validate().is_err());
+}
+/// Section 6.4.3 (REF:6054): the supported PL "may be interface speed
+/// specific". With a per-period PL range, a parity-enabled READ/WRITE after
+/// the change needs a supported PL, and MRS may only program one.
+#[test]
+fn parity_latency_follows_the_speed_bin_of_the_current_tck() {
+    let parity: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json")).unwrap();
+    let mut c = config();
+    c.features.push("data_parity".into());
+    c.data_parity = parity.data_parity.clone();
+    c.data_parity.as_mut().unwrap().latency.value = 0;
+    let t = 8 * NS;
+    c.clock_epochs
+        .as_mut()
+        .unwrap()
+        .latency_ranges
+        .iter_mut()
+        .find(|r| r.period_fs == t)
+        .unwrap()
+        .parity_latency = Some([0, 1]);
+    // MR0: RPAR/WPAR on; MR1: WL 4, PL 2, both at the profile's 1 ns.
+    let mut s = Simulator::new(c.validate().unwrap());
+    issue(&mut s, 2 * NS, "mr0", mrs(0, 0x30));
+    issue(&mut s, 30 * NS, "mr1", mrs(1, 2 << 5 | 4));
+    s.run_until(SimTime(60 * NS)).unwrap();
+    let origin = 61 * NS + TCKSRE;
+    issue(&mut s, 61 * NS, "sre", Command::SelfRefreshEnter);
+    s.start_clock_epoch(SimTime(origin), t).unwrap();
+    let srx = origin + 5 * t;
+    issue(&mut s, srx, "srx", Command::SelfRefreshExit);
+    s.run_until(SimTime(srx)).unwrap();
+    let act = srx + 10 * t;
+    issue(&mut s, act, "act", Command::Activate { bank: bank(), row: 3 });
+    s.run_until(SimTime(act + 2 * t)).unwrap();
+    let at = act + 3 * t;
+    let d = decide(&s, at, read());
+    assert_eq!(applicability(&d), Some(DecisionStatus::NeedsAction), "{d:?}");
+    assert!(d.blockers.iter().any(|b| b.detail.contains("PL 2")));
+    // MRS may program PL 1, not PL 2, at 8 ns.
+    assert_eq!(mode_rule(&decide(&s, at, mrs(1, 1 << 5 | 4))), None);
+    assert_eq!(
+        mode_rule(&decide(&s, at, mrs(1, 2 << 5 | 4))),
+        Some(DecisionStatus::NeedsAction)
+    );
+}
+/// A period whose speed-bin row declares RL/WL but no PL range does not
+/// certify the profile's period-independent data_parity range there: a
+/// nonzero PL is Indeterminate at access and at MRS; PL 0 stays programmable.
+#[test]
+fn a_period_without_a_pl_range_leaves_a_nonzero_pl_uncertified() {
+    let parity: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json")).unwrap();
+    let mut c = config();
+    c.features.push("data_parity".into());
+    c.data_parity = parity.data_parity.clone();
+    c.data_parity.as_mut().unwrap().latency.value = 0;
+    let t = 2 * NS;
+    let mut s = Simulator::new(c.validate().unwrap());
+    issue(&mut s, 2 * NS, "mr0", mrs(0, 0x30));
+    issue(&mut s, 30 * NS, "mr1", mrs(1, 2 << 5 | 4));
+    s.run_until(SimTime(60 * NS)).unwrap();
+    let origin = 61 * NS + TCKSRE;
+    issue(&mut s, 61 * NS, "sre", Command::SelfRefreshEnter);
+    s.start_clock_epoch(SimTime(origin), t).unwrap();
+    let srx = origin + 5 * t;
+    issue(&mut s, srx, "srx", Command::SelfRefreshExit);
+    s.run_until(SimTime(srx)).unwrap();
+    let act = align(origin, t, srx + 50 * NS);
+    issue(&mut s, act, "act", Command::Activate { bank: bank(), row: 3 });
+    s.run_until(SimTime(act + 2 * t)).unwrap();
+    let at = align(origin, t, act + t + 10 * NS);
+    assert_eq!(applicability(&decide(&s, at, read())), Some(DecisionStatus::Indeterminate));
+    assert_eq!(
+        mode_rule(&decide(&s, at, mrs(1, 2 << 5 | 4))),
+        Some(DecisionStatus::Indeterminate)
+    );
+    assert_eq!(mode_rule(&decide(&s, at, mrs(1, 4))), None);
+}
+/// Tables 14-16: the vendor's supported MR3 WR / MR4 RAS / MR5 RTP codes
+/// are contiguous ranges; a legal code outside them is unsupported, at MRS
+/// and in the profile's own auto-precharge configuration.
+#[test]
+fn mr3_mr4_mr5_codes_must_be_vendor_supported() {
+    let ap: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
+    let mut c = ap.clone();
+    c.features.push("mrs".into());
+    c.mrs = config().mrs;
+    let support = |wr, ras, rtp| hbm3_model::config::MrSupportConfig {
+        wr: Some(wr),
+        ras: Some(ras),
+        rtp: Some(rtp),
+        evidence: hbm3_model::config::Evidence {
+            kind: hbm3_model::config::EvidenceKind::Synthetic,
+            document: "mechanism-test".into(),
+            locator: "synthetic MR3/MR4/MR5 support ranges; Tables 14-16".into(),
+        },
+    };
+    let a = ap.auto_precharge.clone().unwrap();
+    c.mr_support = Some(support([a.wr_cycles, 40], [a.ras_cycles, 40], [a.rtp_cycles, 8]));
+    let s = Simulator::new(c.clone().validate().unwrap());
+    for (address, value, ok) in [
+        (3, 40, true),
+        (3, 41, false),
+        (4, 40, true),
+        (4, 41, false),
+        (5, a.rtp_cycles as u8, true),
+        (5, 9, false),
+    ] {
+        let status = mode_rule(&decide(&s, 2 * NS, mrs(address, value)));
+        assert_eq!(
+            status,
+            if ok { None } else { Some(DecisionStatus::Unsupported) },
+            "MR{address} {value}"
+        );
+    }
+    let mut bad = c.clone();
+    bad.mr_support = Some(support([a.wr_cycles + 1, 40], [a.ras_cycles, 40], [2, 8]));
+    assert!(bad.validate().is_err());
+    let mut bad = c;
+    bad.mr_support = Some(support([8, 7], [4, 40], [2, 8]));
+    assert!(bad.validate().is_err());
+}

@@ -238,14 +238,48 @@ pub struct ClockEpochConfig {
     #[serde(default)]
     pub latency_ranges: Vec<LatencyRange>,
 }
-/// Inclusive MR2 RL and MR1 WL ranges a device supports at one CK period.
+/// Inclusive MR3 WR / MR4 RAS / MR5 RTP code ranges a device supports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MrSupportConfig {
+    #[serde(default)]
+    pub wr: Option<[u64; 2]>,
+    #[serde(default)]
+    pub ras: Option<[u64; 2]>,
+    #[serde(default)]
+    pub rtp: Option<[u64; 2]>,
+    pub evidence: Evidence,
+}
+impl MrSupportConfig {
+    /// The declared range of MR `address` (3, 4 or 5).
+    pub fn range(&self, address: u8) -> Option<[u64; 2]> {
+        match address {
+            3 => self.wr,
+            4 => self.ras,
+            5 => self.rtp,
+            _ => None,
+        }
+    }
+}
+/// Inclusive MR2 RL and MR1 WL ranges a device supports at one CK period,
+/// and optionally its MR1 PL range there (section 6.4.3, REF:6054: the
+/// supported PL "may be interface speed specific"). Without it the
+/// `data_parity` range is certified only at the profile's own period.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LatencyRange {
     pub period_fs: u64,
     pub read_latency: [u64; 2],
     pub write_latency: [u64; 2],
+    #[serde(default)]
+    pub parity_latency: Option<[u64; 2]>,
     pub evidence: Evidence,
+}
+impl ClockEpochConfig {
+    /// The speed-bin range declared for `period`.
+    pub fn range_at(&self, period: u64) -> Option<&LatencyRange> {
+        self.latency_ranges.iter().find(|r| r.period_fs == period)
+    }
 }
 /// Table 92 command/address input timings (REF:10169–10201) as digital
 /// times: tIS before and tIH after each sampling CK edge, and tCIPW, the
@@ -806,6 +840,11 @@ pub struct Config {
     pub device_identity: Option<crate::device_id::DeviceIdentity>,
     #[serde(default)]
     pub clock_epochs: Option<ClockEpochConfig>,
+    /// Vendor-supported MR3 WR, MR4 RAS and MR5 RTP codes (Tables 14-16:
+    /// "supported min-to-max ranges must be contiguous"), independent of
+    /// tCK. Absent, every legal code is assumed supported.
+    #[serde(default)]
+    pub mr_support: Option<MrSupportConfig>,
     #[serde(default)]
     pub pin_timing: Option<PinTimingConfig>,
     #[serde(default)]
@@ -958,6 +997,9 @@ impl Config {
                     || !(rl_min..=90).contains(&rl_max)
                     || !(4..=19).contains(&wl_min)
                     || !(wl_min..=19).contains(&wl_max)
+                    || range
+                        .parity_latency
+                        .is_some_and(|[min, max]| min > max || max > 4)
                     || range.evidence.document.trim().is_empty()
                     || range.evidence.locator.trim().is_empty()
                     || (self.kind == ProfileKind::Device
@@ -968,6 +1010,45 @@ impl Config {
                             .into(),
                     );
                 }
+            }
+            // The profile's own MR configuration must be one its own speed
+            // bin supports, where that bin is declared (Tables 12/13).
+            let own = self.profile_ck_fs.unwrap_or(self.ck_period_fs);
+            if let Some(range) = epochs.range_at(own) {
+                let pl = self.data_parity.as_ref().map(|p| p.latency.value);
+                if !(range.read_latency[0]..=range.read_latency[1]).contains(&self.read_latency.value)
+                    || !(range.write_latency[0]..=range.write_latency[1])
+                        .contains(&self.write_latency.value)
+                    || range
+                        .parity_latency
+                        .zip(pl)
+                        .is_some_and(|([min, max], pl)| !(min..=max).contains(&pl))
+                {
+                    return Err(format!(
+                        "profile RL/WL/PL outside the speed-bin range declared for its own tCK {own} fs (clock_epochs.latency_ranges)"
+                    ));
+                }
+            }
+        }
+        if let Some(support) = &self.mr_support {
+            let bad = |range: Option<[u64; 2]>, codes: std::ops::RangeInclusive<u64>| {
+                range.is_some_and(|[min, max]| min > max || !codes.contains(&min) || !codes.contains(&max))
+            };
+            if bad(support.wr, 4..=63)
+                || bad(support.ras, 4..=63)
+                || bad(support.rtp, 2..=15)
+                || support.evidence.document.trim().is_empty()
+                || support.evidence.locator.trim().is_empty()
+                || (self.kind == ProfileKind::Device && support.evidence.kind != EvidenceKind::Vendor)
+            {
+                return Err("mr_support: sourced contiguous WR/RAS within 4..=63 and RTP within 2..=15 (Tables 14-16)".into());
+            }
+            if let Some(ap) = &self.auto_precharge
+                && [(3, ap.wr_cycles), (4, ap.ras_cycles), (5, ap.rtp_cycles)]
+                    .into_iter()
+                    .any(|(a, v)| support.range(a).is_some_and(|[min, max]| !(min..=max).contains(&v)))
+            {
+                return Err("auto_precharge MR3/MR4/MR5 codes outside mr_support (Tables 14-16)".into());
             }
         }
         if self.input_mode != InputMode::Command

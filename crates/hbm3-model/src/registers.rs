@@ -31,6 +31,10 @@ pub enum RegisterFailure {
     UnimplementedRegister,
     ReservedEncoding,
     BelowMinimum,
+    /// Outside the speed-bin range declared for the current tCK.
+    OutsideSpeedBin,
+    /// No speed-bin range declared for the current (non-profile) tCK.
+    UndeclaredSpeedBin,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RegisterViolation {
@@ -362,6 +366,36 @@ impl ModeRegisters {
                 detail: detail.into(),
             }))
         };
+        // Tables 14-16: the vendor's supported WR/RAS/RTP codes.
+        let vendor_code = |address: u8, value: u8| {
+            config
+                .raw()
+                .mr_support
+                .as_ref()
+                .and_then(|m| m.range(address))
+                .filter(|[min, max]| !(*min..=*max).contains(&u64::from(value)))
+                .map(|[min, max]| format!("MR{address} {value} outside the supported {min}..={max}"))
+        };
+        // Section 6.5 / Tables 12-13: RL, WL and (where declared) PL must be
+        // codes the device supports at the tCK in force.
+        let speed_bin = |field: &str, code: u64, pick: fn(&crate::config::LatencyRange) -> Option<[u64; 2]>| -> Option<(RegisterFailure, String)> {
+            let ck = config.raw().ck_period_fs;
+            let range = config.raw().clock_epochs.as_ref().and_then(|e| e.range_at(ck));
+            match range {
+                Some(range) => match pick(range) {
+                    Some([min, max]) if !(min..=max).contains(&code) => Some((
+                        RegisterFailure::OutsideSpeedBin,
+                        format!("{field} {code} outside {min}..={max} declared for tCK {ck} fs"),
+                    )),
+                    _ => None,
+                },
+                None if config.raw().profile_ck_fs.is_some_and(|p| p != ck) => Some((
+                    RegisterFailure::UndeclaredSpeedBin,
+                    format!("{field} {code}: no speed-bin range declared for tCK {ck} fs"),
+                )),
+                None => None,
+            }
+        };
         match address {
             0 => {
                 let supported =
@@ -406,15 +440,53 @@ impl ModeRegisters {
                 } else if pl != 0 {
                     return issue(UnsupportedMode, "data parity latency not configured", None);
                 }
+                if let Some((kind, detail)) =
+                    speed_bin("WL", u64::from(value & 31), |r| Some(r.write_latency))
+                {
+                    return issue(kind, &detail, None);
+                }
+                // PL: a per-period range where declared; the data_parity
+                // range is certified only at the profile's own tCK.
+                let ck = config.raw().ck_period_fs;
+                let own = config.raw().profile_ck_fs.unwrap_or(ck) == ck;
+                let declared = config
+                    .raw()
+                    .clock_epochs
+                    .as_ref()
+                    .and_then(|e| e.range_at(ck))
+                    .and_then(|r| r.parity_latency);
+                match declared {
+                    Some([min, max]) if !(min..=max).contains(&pl) => {
+                        return issue(
+                            OutsideSpeedBin,
+                            &format!("PL {pl} outside {min}..={max} declared for tCK {ck} fs"),
+                            None,
+                        );
+                    }
+                    None if !own && pl != 0 => {
+                        return issue(
+                            UndeclaredSpeedBin,
+                            &format!("PL {pl}: no PL range declared for tCK {ck} fs"),
+                            None,
+                        );
+                    }
+                    _ => {}
+                }
             }
             2 => {
                 if !(4..=90).contains(&value) {
                     return issue(ReservedEncoding, "MR2 RL reserved", None);
                 }
+                if let Some((kind, detail)) = speed_bin("RL", u64::from(value), |r| Some(r.read_latency)) {
+                    return issue(kind, &detail, None);
+                }
             }
             3 | 4 => {
                 if !(4..=63).contains(&value) {
                     return issue(ReservedEncoding, "MR3/MR4 reserved encoding", None);
+                }
+                if let Some(detail) = vendor_code(address, value) {
+                    return issue(UnsupportedMode, &detail, None);
                 }
                 let bound = config
                     .timing(if address == 3 {
@@ -434,6 +506,9 @@ impl ModeRegisters {
             5 => {
                 if !(2..=15).contains(&value) {
                     return issue(ReservedEncoding, "MR5 RTP reserved/RFU encoding", None);
+                }
+                if let Some(detail) = vendor_code(address, value) {
+                    return issue(UnsupportedMode, &detail, None);
                 }
                 if u64::from(value)
                     .checked_mul(config.raw().ck_period_fs)

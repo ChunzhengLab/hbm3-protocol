@@ -183,6 +183,8 @@ impl Simulator {
                 out,
                 if unsupported {
                     S::Unsupported
+                } else if v.kind == K::UndeclaredSpeedBin {
+                    S::Indeterminate
                 } else {
                     S::NeedsAction
                 },

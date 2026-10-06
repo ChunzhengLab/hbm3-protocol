@@ -1269,6 +1269,39 @@ impl Simulator {
                         vec![self.source_cause(StateSubject::Mode(register))],
                     );
                 }
+                // Section 6.4.3: PL "may be interface speed specific"; with
+                // data parity on for this direction it must be a supported one.
+                let parity_on = self
+                    .registers
+                    .read(0)?
+                    .is_some_and(|mr0| crate::data_parity::enabled(mr0, !read));
+                let own = self.config.raw().profile_ck_fs.is_none_or(|p| p == ck);
+                let pl = if parity_on { self.registers.parity_latency()? } else { 0 };
+                match range.parity_latency {
+                    Some([min, max]) if parity_on && !(min..=max).contains(&pl) => gate(
+                        out,
+                        S::NeedsAction,
+                        "MR latency applicability",
+                        source,
+                        None,
+                        format!(
+                            "PL {pl} outside the declared {min}..={max} at tCK {ck} fs; reprogram with MRS"
+                        ),
+                        vec![self.source_cause(StateSubject::Mode(1))],
+                    ),
+                    // The data_parity PL range is certified at the profile's
+                    // own tCK only.
+                    None if parity_on && !own && pl != 0 => gate(
+                        out,
+                        S::Indeterminate,
+                        "MR latency applicability",
+                        source,
+                        None,
+                        format!("PL {pl} at tCK {ck} fs: the profile declares no PL range for this period"),
+                        vec![self.source_cause(StateSubject::Mode(1))],
+                    ),
+                    _ => {}
+                }
             }
             None if self.config.raw().profile_ck_fs.is_some_and(|p| p != ck) => gate(
                 out,

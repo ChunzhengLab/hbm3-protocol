@@ -58,3 +58,163 @@ fn ca_input_values_are_validated_against_the_ck_grid() {
     c.ca_input.as_mut().unwrap().periods[0].period_fs = 3_000_000;
     assert!(c.validate().is_err());
 }
+
+mod window {
+    //! tIS/tIH at ±1 fs on every kind of CA sample (REF:10169–10185): a
+    //! level change exactly tIS before or tIH after the edge is in time, one
+    //! fs closer is not. R5/C5 are don't-care bits of RNOP/CNOP (Tables
+    //! 30/31), so only the timing of the change matters.
+    use super::*;
+    use hbm3_model::{
+        pins::{Driver, Logic, PinDrive},
+        types::SimTime,
+    };
+    use std::collections::BTreeMap;
+    const NS: u64 = 1_000_000;
+    const TIS: u64 = 10_000;
+    const TIH: u64 = 10_000;
+    type Events = BTreeMap<u64, Vec<PinDrive>>;
+    fn level(pin: &str, high: bool) -> PinDrive {
+        PinDrive {
+            pin: pin.into(),
+            driver: Driver::Controller,
+            value: if high { Logic::One } else { Logic::Zero },
+        }
+    }
+    /// 1 ns CK from 1 ns, `edges` half cycles; RNOP/CNOP throughout.
+    fn base(edges: u64) -> Events {
+        let mut e = Events::new();
+        let mut first: Vec<_> = (0..10).map(|i| level(&format!("R{i}"), true)).collect();
+        first.extend((0..8).map(|i| level(&format!("C{i}"), true)));
+        first.extend([level("ARFU", false), level("APAR", false)]);
+        first.extend(["CK"].iter().flat_map(|p| {
+            [level(&format!("{p}_t"), false), level(&format!("{p}_c"), true)]
+        }));
+        e.insert(0, first);
+        for k in 0..edges {
+            let at = NS + k * NS / 2;
+            let rising = k % 2 == 0;
+            e.entry(at)
+                .or_default()
+                .extend([level("CK_t", rising), level("CK_c", !rising)]);
+        }
+        e
+    }
+    fn run(events: Events) -> (Result<(), String>, ActPinSession) {
+        let mut s = session(super::config_plain(), TIS, TIH).unwrap();
+        let through = *events.keys().last().unwrap() + 20_000;
+        let mut result = Ok(());
+        for (at, drives) in events {
+            if let Err(e) = s.advance(SimTime(at), &drives) {
+                result = Err(e);
+                break;
+            }
+        }
+        while result.is_ok()
+            && let Some(next) = s.next_completion().filter(|n| n.0 <= through)
+        {
+            result = s.advance(next, &[]);
+        }
+        (result, s)
+    }
+    /// Toggle `pin` (R/C start HIGH, APAR LOW) at `edge(k) + offset`.
+    fn with_change(pin: &str, k: u64, offset: i64) -> Events {
+        let mut e = base(16);
+        let edge = NS + k * NS / 2;
+        e.entry(edge.checked_add_signed(offset).unwrap())
+            .or_default()
+            .push(level(pin, pin == "APAR"));
+        e
+    }
+    #[test]
+    fn setup_and_hold_are_inclusive_on_row_and_column_edges() {
+        // k = 4 is a rising edge, k = 5 a falling one.
+        for (pin, what) in [("R5", "row"), ("C5", "column")] {
+            for k in [4, 5] {
+                let setup = -(TIS as i64);
+                let hold = TIH as i64;
+                for (offset, ok) in [(setup, true), (setup + 1, false), (hold, true), (hold - 1, false)] {
+                    let (result, _) = run(with_change(pin, k, offset));
+                    match (ok, result) {
+                        (true, Ok(())) => {}
+                        (false, Err(e)) => assert!(e.contains(&format!("{what} sample")), "{e}"),
+                        (ok, r) => panic!("{pin} edge {k} offset {offset}: expected ok={ok}, got {r:?}"),
+                    }
+                }
+            }
+        }
+    }
+    /// PDE+CNOP on the first 22 edges (R0, R2 LOW; Table 30), then R0 LOW
+    /// with the other inputs Don't Care (Tables 40/41), then PDX: R0 HIGH
+    /// registered on rising edge `exit`, `lead` before it; RNOP/CNOP after.
+    fn power_down(exit: u64, lead: u64) -> Events {
+        let mut e = base(exit + 20);
+        // Low power also holds both WDQS static LOW/HIGH (Tables 40/41).
+        e.get_mut(&0).unwrap().extend(["WDQS0", "WDQS1"].iter().flat_map(|p| {
+            [level(&format!("{p}_t"), false), level(&format!("{p}_c"), true)]
+        }));
+        let edge = |k: u64| NS + k * NS / 2;
+        let mut entry: Vec<_> = (0..10).map(|i| level(&format!("R{i}"), !matches!(i, 0 | 2))).collect();
+        entry.push(level("APAR", false));
+        e.entry(edge(0) - 100_000).or_default().extend(entry);
+        let mut idle: Vec<_> = (1..10)
+            .map(|i| PinDrive { pin: format!("R{i}"), driver: Driver::Controller, value: Logic::X })
+            .collect();
+        idle.extend((0..8).map(|i| PinDrive { pin: format!("C{i}"), driver: Driver::Controller, value: Logic::X }));
+        e.entry(edge(22) - 100_000).or_default().extend(idle);
+        let mut back: Vec<_> = (1..10).map(|i| level(&format!("R{i}"), true)).collect();
+        back.extend((0..8).map(|i| level(&format!("C{i}"), true)));
+        e.entry(edge(exit) - 100_000).or_default().extend(back);
+        e.entry(edge(exit) - lead).or_default().push(level("R0", true));
+        e
+    }
+    #[test]
+    fn power_down_exit_registers_r0_with_tis() {
+        for (lead, ok) in [(TIS, true), (TIS - 1, false)] {
+            let mut s = ActPinSession::with_data_strobes(
+                super::config_power_down().validate().unwrap(),
+                SimDuration(TIS),
+                SimDuration(TIH),
+                "synthetic".into(),
+            )
+            .unwrap();
+            let events = power_down(60, lead);
+            let through = *events.keys().last().unwrap() + 20_000;
+            let mut result = Ok(());
+            for (at, drives) in events {
+                result = s.advance(SimTime(at), &drives);
+                if result.is_err() {
+                    break;
+                }
+            }
+            while result.is_ok()
+                && let Some(next) = s.next_completion().filter(|n| n.0 <= through)
+            {
+                result = s.advance(next, &[]);
+            }
+            assert_eq!(result.is_ok(), ok, "lead {lead}: {result:?}");
+            assert_eq!(!s.inspect_core().power_down, ok);
+        }
+    }
+    #[test]
+    fn apar_window_faults_are_reported_not_decoded() {
+        // Without CA parity support APAR is monitored for a valid level
+        // (Tables 30/31 note 2): a window fault is reported, commands go on.
+        for (offset, invalid) in [(-(TIS as i64), false), (1 - TIS as i64, true)] {
+            let (result, mut s) = run(with_change("APAR", 4, offset));
+            result.unwrap();
+            let reports = s.drain_ca_reports();
+            assert_eq!(
+                reports.iter().any(|r| r.invalid_apar && r.cycle == SimTime(NS + 2 * NS)),
+                invalid,
+                "{offset}: {reports:?}"
+            );
+        }
+    }
+}
+fn config_power_down() -> Config {
+    serde_json::from_str(include_str!("../../../profiles/synthetic-power-down.json")).unwrap()
+}
+fn config_plain() -> Config {
+    serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap()
+}

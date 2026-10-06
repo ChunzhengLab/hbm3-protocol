@@ -26,7 +26,7 @@ fn sim() -> Simulator {
     c.refresh = Some(RefreshConfig {
         rfc_ab: param(40 * CK),
         rfc_pb: param(10 * CK),
-        rrefd: param(4 * CK),
+        rrefd: param(8 * CK),
     });
     Simulator::new(c.validate().unwrap())
 }
@@ -365,7 +365,7 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
     for b in 0..16 {
         assert_eq!(round(&s).1, Some(0));
         step(&mut s, at, b);
-        at += 5;
+        at += 10; // tRREFD 8 ns between banks
     }
     assert_eq!(round(&s), (0, Some(1)));
     // Counts 17–32 at n + 1: 0100, 0111, 1011, 0110, …, 1100, 0001.
@@ -373,14 +373,14 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
     for b in [4, 7, 11, 6, 0, 2, 3, 5, 8, 9, 10, 13, 14, 15, 12, 1] {
         assert_eq!(round(&s).1, Some(1));
         step(&mut s, at, b);
-        at += 5;
+        at += 10; // tRREFD 8 ns between banks
     }
     assert_eq!(round(&s), (0, Some(2)));
     // Counts 33–35 at n + 2: 0010, 1001, 0000; the set is incomplete.
     at += 10;
     for b in [2, 9, 0] {
         step(&mut s, at, b);
-        at += 5;
+        at += 10; // tRREFD 8 ns between banks
     }
     assert_eq!(round(&s), ((1 << 2) | (1 << 9) | 1, Some(2)));
     // Count 36: REFab at n + 2, bank count to 0, counter then n + 3.
@@ -393,7 +393,7 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
     at += 45;
     for b in [10, 5, 2] {
         step(&mut s, at, b);
-        at += 5;
+        at += 10; // tRREFD 8 ns between banks
     }
     assert_eq!(round(&s), ((1 << 10) | (1 << 5) | (1 << 2), Some(3)));
     // Declared accounting policy: every accepted REF serves each target bank
@@ -422,4 +422,34 @@ fn refab_advances_only_its_pc_and_self_refresh_makes_the_counter_unknown() {
     s.run_until(SimTime(101 * CK)).unwrap();
     let r = s.inspect().refresh_rounds;
     assert!(!r.is_empty() && r.iter().all(|r| r.generation.is_none() && r.mask == 0));
+}
+
+/// Table 93 tRREFD = MAX(3 x tCK, 8 ns) (REF:11663): the profile's time
+/// term is at least 8 ns; the 3 nCK term binds above tCK = 8/3 ns. At a
+/// 4 ns CK an ACT to another bank activating (its second rising edge) 8 ns
+/// after REFpb meets 8 ns but not 3 tCK = 12 ns.
+#[test]
+fn trrefd_takes_the_later_of_three_ck_and_eight_ns() {
+    let config = |rrefd: u64, ck: u64| {
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        c.features = vec!["refresh".into()];
+        c.ck_period_fs = ck;
+        c.refresh = Some(RefreshConfig {
+            rfc_ab: param(40 * CK),
+            rfc_pb: param(10 * CK),
+            rrefd: param(rrefd),
+        });
+        c
+    };
+    assert!(config(8 * CK - 1, CK).validate().is_err());
+    let run = |act: u64| {
+        let mut s = Simulator::new(config(8 * CK, 4 * CK).validate().unwrap());
+        issue(&mut s, 0, "r", Command::RefreshBank { bank: bank(0, 0, 0) });
+        issue(&mut s, act, "a", Command::Activate { bank: bank(0, 0, 4), row: 0 });
+        s.run_until(SimTime((act + 4) * CK))
+    };
+    let err = run(4).unwrap_err();
+    assert!(err.contains("tRREFD.nCK"), "{err}");
+    run(8).unwrap();
 }

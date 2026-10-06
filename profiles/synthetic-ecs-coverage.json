@@ -386,7 +386,7 @@
       }
     },
     "rrefd": {
-      "value": 4000000,
+      "value": 8000000,
       "unit": "Fs",
       "evidence": {
         "kind": "Synthetic",

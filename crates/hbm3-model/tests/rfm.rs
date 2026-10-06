@@ -311,7 +311,9 @@ fn completed_refpb_round_barrier_is_per_sid_for_refpb_and_rfm() {
     c.timings
         .insert(hbm3_model::config::Timing::CcdReadSid, ccdr);
     for management in [false, true] {
-        for (sid, at, allowed) in [(0, 304, false), (0, 310, true), (1, 304, true)] {
+        // tRREFD 8 ns from the last REFpb (300) for the fresh SID, still
+        // before the completed SID's tRFCpb barrier (310).
+        for (sid, at, allowed) in [(0, 304, false), (0, 310, true), (1, 308, true)] {
             let mut s = Simulator::new(c.clone().validate().unwrap());
             for n in 0..16 {
                 issue(
@@ -434,9 +436,11 @@ fn rfm_periods_use_activation_reference_and_preserve_cross_bank_permission() {
             .unwrap();
         assert_eq!(q.decision.status, expected, "ns={ns}");
     }
+    // Another bank: tRREFD 8 ns to the ACT's activation (second rising)
+    // edge, so issued at 6 ns it waits, at 7 ns it may go.
     assert_eq!(
         s.evaluate(
-            SimTime(2 * CK),
+            SimTime(6 * CK),
             &input(
                 "act",
                 Command::Activate {
@@ -452,7 +456,7 @@ fn rfm_periods_use_activation_reference_and_preserve_cross_bank_permission() {
     );
     assert_eq!(
         s.evaluate(
-            SimTime(3 * CK),
+            SimTime(7 * CK),
             &input(
                 "act",
                 Command::Activate {
@@ -815,7 +819,9 @@ fn arfm_cannot_start_without_alternate_parameters_or_select_unknown_capability()
 fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
     // Table 35 note 1 REF:3321 and REF:3355: RFMpb is scheduled like REFpb,
     // which counts toward tFAW; RFMab like REFab, which needs every bank of
-    // its PC idle. Project contract (JEDEC-REVIEW R.1). tFAW 16 ns.
+    // its PC idle. Project contract (JEDEC-REVIEW R.1). tFAW 32 ns here:
+    // with tRREFD 8 ns (Table 93) an ACT cannot follow the REFpb/RFMpb to
+    // another bank closely enough for three ACTs and it to share 16 ns.
     let status = |s: &Simulator, ns: u64, command: Command| {
         s.evaluate(SimTime(ns * CK), &input("probe", command))
             .unwrap()
@@ -833,24 +839,27 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
         None,
     ] {
         let rfm = third.is_some();
-        let mut s = Simulator::new(config().validate().unwrap());
+        let mut c = config();
+        c.timings.get_mut(&hbm3_model::config::Timing::Faw).unwrap().value = 32 * CK;
+        let mut s = Simulator::new(c.validate().unwrap());
         issue(&mut s, 100, "a1", act(0, 0));
         issue(&mut s, 104, "a2", act(0, 4));
         if let Some(command) = third {
             issue(&mut s, 108, "third", command);
         }
-        issue(&mut s, 112, "a3", act(0, 12));
-        s.run_until(SimTime(113 * CK)).unwrap();
-        // With RFMpb/REFpb, four events in [100, 116): the next ACT waits.
-        let fifth = status(&s, 115, act(0, 1));
+        issue(&mut s, 115, "a3", act(0, 12));
+        s.run_until(SimTime(116 * CK)).unwrap();
+        // With RFMpb/REFpb, four events from 101 (a1's activation edge): the
+        // next ACT may activate only once 101 leaves the 32 ns window.
+        let fifth = status(&s, 131, act(0, 1));
         if rfm {
             assert_eq!(fifth, DecisionStatus::BlockedUntil);
-            assert_eq!(status(&s, 116, act(0, 1)), DecisionStatus::Allowed);
+            assert_eq!(status(&s, 132, act(0, 1)), DecisionStatus::Allowed);
         } else {
             assert_eq!(fifth, DecisionStatus::Allowed);
         }
         // tFAW is per PC.
-        assert_eq!(status(&s, 115, act(1, 1)), DecisionStatus::Allowed);
+        assert_eq!(status(&s, 131, act(1, 1)), DecisionStatus::Allowed);
     }
     // RFMab: any active bank of the target PC blocks; the other PC does not.
     let mut s = Simulator::new(config().validate().unwrap());

@@ -454,3 +454,79 @@ fn mr3_mr4_mr5_codes_must_be_vendor_supported() {
     bad.mr_support = Some(support([8, 7], [4, 40], [2, 8]));
     assert!(bad.validate().is_err());
 }
+
+/// Table 93 note 17: tCCDR is vendor specific and frequency dependent,
+/// within tCCDS + 1..=tCCDS + 2 nCK (read as such, JEDEC-REVIEW).
+#[test]
+fn tccdr_must_lie_within_tccds_plus_one_to_two() {
+    use hbm3_model::config::Timing;
+    let sid = |v: u64| {
+        let mut c = config();
+        c.density_code = hbm3_model::act::Catalog::embedded()
+            .unwrap()
+            .profiles
+            .iter()
+            .find(|p| p.sid_bits > 0)
+            .unwrap()
+            .density_code
+            .clone();
+        let mut p = c.timings[&Timing::CcdShort].clone();
+        p.value = v;
+        c.timings.insert(Timing::CcdReadSid, p);
+        c
+    };
+    for (v, ok) in [(2, false), (3, true), (4, true), (5, false)] {
+        assert_eq!(sid(v).validate().is_ok(), ok, "{v}");
+    }
+    for (v, ok) in [(3, true), (5, false)] {
+        let mut c = sid(3);
+        c.clock_epochs.as_mut().unwrap().latency_ranges[0].ccdr = Some(v);
+        assert_eq!(c.validate().is_ok(), ok, "range {v}");
+    }
+}
+/// After a frequency change the cross-SID READ gap is the tCCDR declared for
+/// the new period, or, undeclared, the supported maximum tCCDS + 2.
+#[test]
+fn tccdr_follows_the_period_and_defaults_to_its_supported_maximum() {
+    use hbm3_model::config::Timing;
+    let probe = |declared: Option<u64>| {
+        let mut c = config();
+        c.density_code = hbm3_model::act::Catalog::embedded()
+            .unwrap()
+            .profiles
+            .iter()
+            .find(|p| p.sid_bits > 0)
+            .unwrap()
+            .density_code
+            .clone();
+        let mut p = c.timings[&Timing::CcdShort].clone();
+        p.value = 3;
+        c.timings.insert(Timing::CcdReadSid, p);
+        let t = 2 * NS;
+        c.clock_epochs
+            .as_mut()
+            .unwrap()
+            .latency_ranges
+            .iter_mut()
+            .find(|r| r.period_fs == t)
+            .unwrap()
+            .ccdr = declared;
+        let (mut s, srx) = change(c, t);
+        let act = align(TCKSRE, t, srx + (10 * t).max(50 * NS));
+        let other = BankKey { pc: 0, sid: 1, bank: 4 };
+        issue(&mut s, act, "act0", Command::Activate { bank: bank(), row: 3 });
+        issue(&mut s, act + 2 * t, "act1", Command::Activate { bank: other, row: 3 });
+        let read = align(TCKSRE, t, act + 3 * t + 10 * NS);
+        issue(&mut s, read, "rd0", Command::Read { bank: bank(), column: 0 });
+        s.run_until(SimTime(read + t)).unwrap();
+        let candidate = CommandInput {
+            id: "rd1".into(),
+            command: Command::Read { bank: other, column: 0 },
+        };
+        let q = s.evaluate_timing_constraints(SimTime(read + 3 * t), &candidate).unwrap();
+        q.assessment.violations.iter().any(|v| v.rule == "CcdReadSid")
+    };
+    // Declared 3 at 2 ns: 3 tCK later is legal; undeclared: 4 applies.
+    assert!(!probe(Some(3)));
+    assert!(probe(None));
+}

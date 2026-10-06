@@ -239,7 +239,12 @@ fn channel_capture_obeys_all_sixteen_density_geometries() {
         c.density_code = format!("{density:04b}");
         c.timings.insert(
             hbm3_model::config::Timing::CcdReadSid,
-            c.timings[&hbm3_model::config::Timing::CcdShort].clone(),
+            {
+                // Table 93 note 17: tCCDS + 1 nCK.
+                let mut p = c.timings[&hbm3_model::config::Timing::CcdShort].clone();
+                p.value += 1;
+                p
+            },
         );
         let mut s = Simulator::new(c.validate().unwrap());
         let count = match density % 4 {

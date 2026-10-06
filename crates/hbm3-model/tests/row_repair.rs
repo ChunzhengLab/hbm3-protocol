@@ -1262,7 +1262,12 @@ fn self_rep_table_131_progress_and_table_132_results_at_maximum() {
         config.density_code = "0010".into();
         config.timings.insert(
             Timing::CcdReadSid,
-            config.timings[&Timing::CcdShort].clone(),
+            {
+                // Table 93 note 17: tCCDS + 1 nCK.
+                let mut p = config.timings[&Timing::CcdShort].clone();
+                p.value += 1;
+                p
+            },
         );
         let mut c = Core::new(config);
         c.load(0x1c1a);
@@ -2721,7 +2726,12 @@ fn row_sid_pc_bank_bit_positions_and_capacity_order_are_independent() {
     config.density_code = "0011".into();
     config.timings.insert(
         Timing::CcdReadSid,
-        config.timings[&Timing::CcdShort].clone(),
+        {
+                // Table 93 note 17: tCCDS + 1 nCK.
+                let mut p = config.timings[&Timing::CcdShort].clone();
+                p.value += 1;
+                p
+            },
     );
     for op in [7, 8] {
         let mut c = Core::new(config.clone());
@@ -3481,7 +3491,12 @@ fn unshared_override_is_dont_care_and_shared_soft_conflict_is_sid_scoped() {
         config.density_code = "0011".into();
         config.timings.insert(
             Timing::CcdReadSid,
-            config.timings[&Timing::CcdShort].clone(),
+            {
+                // Table 93 note 17: tCCDS + 1 nCK.
+                let mut p = config.timings[&Timing::CcdShort].clone();
+                p.value += 1;
+                p
+            },
         );
         config
             .device_identity
@@ -4030,7 +4045,12 @@ fn table66_self_rep_covers_each_stack_height_with_two_instructions_per_sid() {
             if code != "0000" {
                 config.timings.insert(
                     Timing::CcdReadSid,
-                    config.timings[&Timing::CcdShort].clone(),
+                    {
+                // Table 93 note 17: tCCDS + 1 nCK.
+                let mut p = config.timings[&Timing::CcdShort].clone();
+                p.value += 1;
+                p
+            },
                 );
             }
             let present = sids.contains(&sid);

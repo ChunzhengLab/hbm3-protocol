@@ -249,14 +249,49 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                 rules.push(configured(c, t, from, to, relation)?);
             }
             // SID-free validated profiles need not provide the vendor tCCDR.
-            if c.raw().timings.contains_key(&Timing::CcdReadSid) {
-                rules.push(configured(
-                    c,
-                    Timing::CcdReadSid,
+            if let Some(declared) = c.raw().timings.get(&Timing::CcdReadSid) {
+                // Table 93 note 17: tCCDR depends on the frequency. The profile
+                // value holds at its own tCK, a per-period value where declared;
+                // elsewhere the supported maximum tCCDS + 2 (conservative).
+                let ck = c.raw().ck_period_fs;
+                let parameter = if c.raw().profile_ck_fs.is_none_or(|p| p == ck) {
+                    declared.clone()
+                } else if let Some((value, evidence)) = c
+                    .raw()
+                    .clock_epochs
+                    .as_ref()
+                    .and_then(|e| e.range_at(ck))
+                    .and_then(|r| r.ccdr.map(|v| (v, r.evidence.clone())))
+                {
+                    crate::config::Parameter {
+                        value,
+                        unit: crate::config::Unit::CkCycles,
+                        evidence,
+                    }
+                } else {
+                    crate::config::Parameter {
+                        value: c.raw().timings[&Timing::CcdShort].value + 2,
+                        unit: crate::config::Unit::CkCycles,
+                        evidence: crate::config::Evidence {
+                            kind: crate::config::EvidenceKind::Jedec,
+                            document: "JESD238B.01".into(),
+                            locator: "Table 93 note 17 (REF:11879): supported maximum tCCDS + 2 nCK; no tCCDR declared for this period".into(),
+                        },
+                    }
+                };
+                rules.push(interval(
+                    "CcdReadSid",
+                    "JESD238B.01 Table 93 / Figure 18; Table 5 scope",
                     K::ReadStart,
                     K::ReadStart,
                     R::DifferentSidOutsideDwordLoopback,
-                )?);
+                    parameter.value.checked_mul(ck).ok_or("tCCDR overflow")?,
+                    Binding {
+                        field: "timings.CcdReadSid",
+                        parameter: &parameter,
+                        ck,
+                    },
+                ));
             }
             rules.push(faw(c, vec![K::Activate])?);
         }
@@ -363,7 +398,31 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     },
                 ));
             }
+            // Table 93 tRREFD = MAX(3 x tCK, 8 ns): the profile holds the time
+            // term (at least 8 ns); the 3 nCK term counts real edges.
+            let three = crate::config::Parameter {
+                value: 3,
+                unit: crate::config::Unit::CkCycles,
+                evidence: crate::config::Evidence {
+                    kind: crate::config::EvidenceKind::Jedec,
+                    document: "JESD238B.01".into(),
+                    locator: "Table 93 tRREFD MAX(3 x tCK, 8 ns) (REF:11663)".into(),
+                },
+            };
             for to in [K::Activate, K::RefreshBank] {
+                rules.push(interval(
+                    "tRREFD.nCK",
+                    "JESD238B.01 section 6.3.2.6; Table 93",
+                    K::RefreshBank,
+                    to,
+                    R::DifferentBank,
+                    3 * c.raw().ck_period_fs,
+                    Binding {
+                        field: "tRREFD.nCK",
+                        parameter: &three,
+                        ck: c.raw().ck_period_fs,
+                    },
+                ));
                 rules.push(interval(
                     "tRREFD",
                     "JESD238B.01 section 6.3.2.6",

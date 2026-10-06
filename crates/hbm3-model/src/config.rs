@@ -273,6 +273,10 @@ pub struct LatencyRange {
     pub write_latency: [u64; 2],
     #[serde(default)]
     pub parity_latency: Option<[u64; 2]>,
+    /// tCCDR at this period, nCK (Table 93 note 17: vendor specific and
+    /// frequency dependent, within tCCDS + 1..=tCCDS + 2).
+    #[serde(default)]
+    pub ccdr: Option<u64>,
     pub evidence: Evidence,
 }
 impl ClockEpochConfig {
@@ -1000,6 +1004,10 @@ impl Config {
                     || range
                         .parity_latency
                         .is_some_and(|[min, max]| min > max || max > 4)
+                    || range.ccdr.is_some_and(|v| {
+                        let ccds = self.timings.get(&Timing::CcdShort).map_or(2, |p| p.value);
+                        !(ccds + 1..=ccds + 2).contains(&v)
+                    })
                     || range.evidence.document.trim().is_empty()
                     || range.evidence.locator.trim().is_empty()
                     || (self.kind == ProfileKind::Device
@@ -1292,6 +1300,14 @@ impl Config {
                 return Err(format!("{t:?} below Table 93 minimum"));
             }
         }
+        // Table 93 note 17: "a range of tCCDS + 1 to 2nCK is supported", read
+        // as tCCDS + 1..=tCCDS + 2 (JEDEC-REVIEW).
+        if let Some(ccdr) = self.timings.get(&Timing::CcdReadSid) {
+            let ccds = self.timings[&Timing::CcdShort].value;
+            if !(ccds + 1..=ccds + 2).contains(&ccdr.value) {
+                return Err("CcdReadSid outside tCCDS + 1..=tCCDS + 2 nCK (Table 93 note 17)".into());
+            }
+        }
         self.read_latency
             .value
             .checked_mul(ck)
@@ -1534,6 +1550,11 @@ impl Config {
                 if p.unit != Unit::Fs {
                     return Err("refresh recovery parameters require fs".into());
                 }
+            }
+            // Table 93 tRREFD = MAX(3 x tCK, 8 ns) (REF:11663): the time term
+            // is a floor; the 3 nCK term is its own cycle-counted rule.
+            if refresh.rrefd.value < 8_000_000 {
+                return Err("refresh.rrefd below the Table 93 tRREFD time term 8 ns".into());
             }
         }
         if let Some(accounting) = &self.refresh_accounting {

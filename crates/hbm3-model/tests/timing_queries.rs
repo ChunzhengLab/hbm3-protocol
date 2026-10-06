@@ -228,7 +228,8 @@ fn refresh_bounds_keep_same_bank_different_bank_and_other_pc_distinct() {
     s.run_until(SimTime(100 * CK)).unwrap();
     for (target, at, expected_rule, expected_start) in [
         (bank(0, 0, 0), 108, Some("tRFCpb"), Some(109)),
-        (bank(0, 0, 4), 102, Some("tRREFD"), Some(103)),
+        // tRREFD 8 ns to the ACT's activation (second rising) edge.
+        (bank(0, 0, 4), 102, Some("tRREFD"), Some(107)),
         (bank(1, 0, 0), 100, None, None),
     ] {
         let q = s
@@ -278,8 +279,9 @@ fn cross_sid_read_uses_vendor_ccdr_instead_of_ccds_or_ccdl() {
         .unwrap()
         .density_code
         .clone();
+    // Table 93 note 17: tCCDS + 2 nCK, the supported maximum.
     let mut ccdr = c.timings[&Timing::CcdShort].clone();
-    ccdr.value = 12;
+    ccdr.value = 4;
     c.timings.insert(Timing::CcdReadSid, ccdr);
     let mut s = Simulator::new(c.validate().unwrap());
     activate(&mut s, 70 * CK, "act0", bank(0, 0, 0));
@@ -303,20 +305,21 @@ fn cross_sid_read_uses_vendor_ccdr_instead_of_ccds_or_ccdl() {
             column: 0,
         },
     );
+    // 3 nCK after the first READ: tCCDS (2) would allow it, tCCDR (4) not.
     let q = s
-        .evaluate_timing_constraints(SimTime(106 * CK), &candidate)
+        .evaluate_timing_constraints(SimTime(103 * CK), &candidate)
         .unwrap();
-    assert_eq!(q.assessment.violations.len(), 1);
+    assert_eq!(q.assessment.violations.len(), 1, "{:?}", q.assessment.violations);
     assert_eq!(q.assessment.violations[0].rule, "CcdReadSid");
-    assert_eq!(q.conditional_earliest_start, Some(SimTime(112 * CK)));
+    assert_eq!(q.conditional_earliest_start, Some(SimTime(104 * CK)));
     assert!(
-        s.evaluate_timing_constraints(SimTime(112 * CK), &candidate)
+        s.evaluate_timing_constraints(SimTime(104 * CK), &candidate)
             .unwrap()
             .assessment
             .violations
             .is_empty()
     );
-    issue(&mut s, 112 * CK, candidate);
+    issue(&mut s, 104 * CK, candidate);
     s.run_until(SimTime(130 * CK)).unwrap();
     assert_eq!(
         s.drain_observations()

@@ -1695,3 +1695,81 @@ fn tccdr_applies_to_array_reads_but_not_to_dword_loopback_reads() {
     assert!(violated(&s, first + 3 * NS, read(1)));
     assert!(!violated(&s, first + 4 * NS, read(1)));
 }
+
+/// Section 6.8.2 h (REF:6054): in DWORD Register, MISR and LFSR Compare
+/// modes the WRITE parity logic stays active over the received lanes; in
+/// Preset and LFSR modes the write data is ignored (Table 19) and the
+/// result is not defined (X). WPAR on, PL 0, WDBI off, MD off: the parity
+/// covers DQ only (Table 43), ECC enters the MISR alone.
+#[test]
+fn loopback_write_parity_is_evaluated_only_in_modes_that_use_the_data() {
+    use hbm3_model::data_parity::WriteParityInput;
+    let expected_of = |mode: u8, flip: bool| -> Vec<String> {
+        let mut c = cfg(Some("SecondHalf"));
+        let parity: Config = serde_json::from_str(include_str!(
+            "../../../profiles/synthetic-data-parity.json"
+        ))
+        .unwrap();
+        c.features.push("data_parity".into());
+        c.data_parity = parity.data_parity.clone();
+        c.data_parity.as_mut().unwrap().latency.value = 0;
+        let mut core = Core::new(c);
+        core.mrs(0, 0x21); // WPAR, RDBI; WDBI off.
+        core.mrs(7, 1);
+        core.mrs(7, 1 | (mode << 3));
+        let at = (core.t + 20 * NS).div_ceil(NS) * NS;
+        core.send(at, Command::PowerDownEnter);
+        core.wait(at + 30 * NS);
+        core.s.drain_observations();
+        let at = (core.t + 40 * NS).div_ceil(NS) * NS;
+        core.send(at, Command::Write { bank: bank(0), column: 3 });
+        for i in 0..8u8 {
+            let value = 0x0101_0101u32 * u32::from(i + 1);
+            let t = at + 4 * NS + u64::from(i) * NS / 4;
+            let mut b = batch(t, Command::RowNop);
+            b.commands.clear();
+            b.writes.push(WriteInput {
+                transfer: format!("l4-{at}"),
+                index: i,
+                // ECC carries one set bit: with MD off it enters the MISR
+                // but not the parity (Table 43).
+                beat: Beat {
+                    value,
+                    known_mask: u32::MAX,
+                    metadata: Some(Metadata { value: 1, known_mask: 3 }),
+                },
+                raw: Some(RawLanes::default()),
+            });
+            let odd = value.count_ones() % 2 == 1;
+            b.parities.push(WriteParityInput {
+                transfer: format!("l4-{at}"),
+                index: i,
+                value: bit(odd ^ (flip && i == 0)),
+                dbi: None,
+            });
+            core.s.enqueue_batch(b).unwrap();
+        }
+        core.wait(at + 20 * NS);
+        core.s
+            .drain_observations()
+            .into_iter()
+            .filter(|o| o.kind == "WriteParityChecked")
+            .map(|o| {
+                let v: serde_json::Value = serde_json::from_str(&o.detail).unwrap();
+                format!("{}/{}", v[1].as_str().unwrap_or("?"), v[2].as_str().unwrap_or("?"))
+            })
+            .collect()
+    };
+    // MISR mode (3): expected parity known and equal to the sent value.
+    let misr = expected_of(3, false);
+    assert_eq!(misr.len(), 8);
+    assert!(misr.iter().all(|e| e == "One/One" || e == "Zero/Zero"), "{misr:?}");
+    // A flipped parity bit is a known mismatch.
+    let flipped = expected_of(3, true);
+    let parts: Vec<&str> = flipped[0].split('/').collect();
+    assert_ne!(parts[0], parts[1]);
+    assert!(!parts[0].contains('X'));
+    // LFSR mode (1): write data ignored, the result is not defined.
+    let lfsr = expected_of(1, false);
+    assert!(lfsr.iter().all(|e| e.starts_with("X/")), "{lfsr:?}");
+}

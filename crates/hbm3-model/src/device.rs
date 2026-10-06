@@ -3274,6 +3274,27 @@ impl Simulator {
                     .mode
                     .clone();
                 if loopback {
+                    // Section 6.8.2 h (REF:6054): in Register, MISR and LFSR
+                    // Compare modes the WRITE parity logic stays active over
+                    // the received (raw) lanes; elsewhere the write data, and
+                    // with it the parity result, is not defined (X).
+                    use crate::loopback::DwordMode;
+                    if write
+                        && mode.mr7 & 2 == 0
+                        && matches!(
+                            DwordMode::from_mr7(mode.mr7),
+                            Some(DwordMode::Register | DwordMode::Misr | DwordMode::Compare)
+                        )
+                        && let Some(mut beat) = supplied
+                    {
+                        // Table 43: ECC counts only with MD on; SEV never
+                        // (the MISR still takes every raw lane).
+                        if mode.mr9.is_none_or(|m| m & 1 == 0) {
+                            beat.metadata = None;
+                        }
+                        self.contracts
+                            .capture_parity_data(&operation, index, beat, None);
+                    }
                     return self
                         .commit_loopback_beat(&operation, index, write, supplied, address.pc, &mode)
                         .map_err(Failure::internal);

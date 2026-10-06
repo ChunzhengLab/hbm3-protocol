@@ -605,3 +605,43 @@ fn cnop_falling_edge_allows_valid_low_bits_during_entry_exit_and_recovery() {
         assert!(!s.inspect_core().power_down && !s.inspect_core().self_refresh);
     }
 }
+
+/// Section 6.1 (REF:1798): the WDQS divider is initialized to its
+/// predefined state after power-down or self-refresh exit. One WDQS1 rising
+/// edge before PDE flips PC1's divider (predefined 1); it stays flipped
+/// through the low-power state and is 1 again once PDX/SRX registers. PC0
+/// (predefined 0, never toggled) is unchanged.
+#[test]
+fn power_down_and_self_refresh_exit_reset_the_wdqs_divider() {
+    let align: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-wdqs-alignment.json"))
+            .unwrap();
+    for sr in [false, true] {
+        let mut c = config();
+        let mut a = align.wdqs_alignment.clone().unwrap();
+        a.divider_initial[1].value = 1;
+        c.wdqs_alignment = Some(a);
+        if !c.features.iter().any(|f| f == "mrs") {
+            c.features.push("mrs".into());
+            c.mrs = align.mrs.clone();
+        }
+        let mut s = session(c);
+        let mut e = wave(sr, 76, Some((13, 71)));
+        e.entry(4 * CK + CK / 4)
+            .or_default()
+            .extend([bit("WDQS1_t", true), bit("WDQS1_c", false)]);
+        e.entry(4 * CK + 3 * CK / 4)
+            .or_default()
+            .extend([bit("WDQS1_t", false), bit("WDQS1_c", true)]);
+        let divided = |s: &ActPinSession| {
+            let v = s.alignment().unwrap();
+            (v.detectors[0].divided, v.detectors[1].divided)
+        };
+        run(&mut s, e.clone(), 5 * CK).unwrap();
+        assert_eq!(divided(&s), (Some(false), Some(false)), "sr {sr}");
+        run(&mut s, e.clone().split_off(&(5 * CK + 1)), 76 * CK - 1).unwrap();
+        assert_eq!(divided(&s), (Some(false), Some(false)), "sr {sr}: before exit");
+        run(&mut s, e.split_off(&(76 * CK)), 90 * CK).unwrap();
+        assert_eq!(divided(&s), (Some(false), Some(true)), "sr {sr}: after exit");
+    }
+}

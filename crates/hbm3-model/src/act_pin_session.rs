@@ -168,10 +168,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE32\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE33\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE32\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE33\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -2749,6 +2749,11 @@ impl ActPinSession {
                                 self.output_wake =
                                     Some(record.start.checked_add(SimDuration(recovery))?);
                                 self.clock.wake();
+                                // Section 6.1: the WDQS divider restarts in its
+                                // predefined state after PDX/SRX.
+                                if let Some(alignment) = &mut self.alignment {
+                                    alignment.reset_divider(record.start)?;
+                                }
                             }
                             _ => {}
                         }

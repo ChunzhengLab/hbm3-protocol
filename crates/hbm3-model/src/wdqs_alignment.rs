@@ -65,6 +65,8 @@ enum Event {
         sample: Box<PhaseSample>,
         generation: u64,
     },
+    /// PDX/SRX: the divider returns to its predefined state (section 6.1).
+    ResetDivider,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Alignment {
@@ -102,6 +104,27 @@ impl Alignment {
             generation: 0,
             frontier: None,
         }
+    }
+    /// Section 6.1 (REF:1798): after power-down or self-refresh exit the
+    /// WDQS divider is in its predefined state. WDQS is static through the
+    /// low-power state, so the reset applies at the registered exit or, if
+    /// the detector's frontier has passed it, at once.
+    pub(crate) fn reset_divider(&mut self, at: SimTime) -> Result<()> {
+        if self.frontier.is_some_and(|f| at <= f) {
+            self.apply_reset();
+            Ok(())
+        } else {
+            self.enqueue(at, 0, Event::ResetDivider)
+        }
+    }
+    fn apply_reset(&mut self) {
+        for (pc, d) in self.view.detectors.iter_mut().enumerate() {
+            d.divided = Some(self.config.divider_initial[pc].value != 0);
+            d.last_rising = None;
+        }
+        // No detector result can be pending: training mode admits no
+        // PDE/SRE (section 6.1.1 command set).
+        self.last_toggle = [None; 2];
     }
     pub(crate) fn view(&self) -> &AlignmentView {
         &self.view
@@ -281,6 +304,7 @@ impl Alignment {
                 {
                     outputs.push(Output::Sample(sample))
                 }
+                Event::ResetDivider => self.apply_reset(),
                 _ => {}
             }
         }

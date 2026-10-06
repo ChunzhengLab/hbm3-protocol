@@ -540,3 +540,152 @@ fn aword_enable_and_disable_need_ck_stopped_and_r0_low() {
     assert!(!s.loopback().aword_config.enabled);
 }
 
+
+/// Events in (from, to] with the session's own wakeups in between.
+fn run_span(s: &mut ActPinSession, e: &Events, from: u64, to: u64) -> Result<(), String> {
+    for (at, drives) in e.range(from + 1..=to) {
+        while let Some(t) = s.next_completion().filter(|t| t.0 < *at) {
+            s.advance(t, &[])?;
+        }
+        s.advance(SimTime(*at), drives)?;
+    }
+    while let Some(t) = s.next_completion().filter(|t| t.0 <= to) {
+        s.advance(t, &[])?;
+    }
+    Ok(())
+}
+/// A snapshot between two latched loopback beats (beat 3 latched, beat 4
+/// not) resumes to the same MISR as the continuous run.
+#[test]
+fn a_snapshot_inside_a_loopback_burst_resumes_like_the_continuous_run() {
+    let (e, end) = events();
+    let cut = (WR + 4) * NS + 3 * UI + LATCH + 1;
+    let mut continuous = session();
+    run(&mut continuous, &e, end).unwrap();
+    let mut split = session();
+    run(&mut split, &e, cut).unwrap();
+    let bytes = split.snapshot_bytes("loopback").unwrap();
+    let mut restored = ActPinSession::from_snapshot_bytes(&bytes, "loopback").unwrap();
+    run_span(&mut restored, &e, cut, end).unwrap();
+    assert_eq!(restored.loopback().dword, continuous.loopback().dword);
+    assert_eq!(
+        restored.snapshot_bytes("end").unwrap(),
+        continuous.snapshot_bytes("end").unwrap()
+    );
+}
+/// Both PCs run loopback WRITEs (PC1 one tCK later, its own WDQS1 train and
+/// DQ32-63/DBI4-7/ECC2-3/SEV2-3): each PC's MISR bytes match the oracle.
+#[test]
+fn loopback_writes_on_both_pcs_feed_their_own_misr_bytes() {
+    let (mut e, end) = events();
+    // PC1 WRITE (Table 31 PC bit) one cycle later.
+    let at = (WR + 1) * NS;
+    let pc1: [[bool; 8]; 2] = [
+        [true, false, false, false, true, false, false, false],
+        [false, false, false, true, true, false, false, false],
+    ];
+    for (half, bits) in [(at, pc1[0]), (at + NS / 2, pc1[1])] {
+        for (i, b) in bits.iter().enumerate() {
+            drive(&mut e, half - 20_000, format!("C{i}"), bit(*b));
+        }
+    }
+    let first = (WR + 4) * NS;
+    for edge in 0..16u64 {
+        let t = first + edge * UI;
+        drive(&mut e, t, "WDQS1_t", bit(edge % 2 == 0));
+        drive(&mut e, t, "WDQS1_c", bit(edge % 2 != 0));
+        if (4..12).contains(&edge) {
+            let (b, raw) = beat(edge - 4 + 8);
+            let d = t + LATCH - 125_000;
+            for i in 0..32 {
+                drive(&mut e, d, format!("DQ{}", 32 + i), bit(b.value >> i & 1 != 0));
+            }
+            for i in 0..4 {
+                drive(&mut e, d, format!("DBI{}", 4 + i), bit(raw.dbi >> i & 1 != 0));
+            }
+            let md = b.metadata.unwrap().value;
+            for i in 0..2 {
+                drive(&mut e, d, format!("ECC{}", 2 + i), bit(md >> i & 1 != 0));
+                drive(&mut e, d, format!("SEV{}", 2 + i), bit(raw.sev >> i & 1 != 0));
+            }
+        }
+    }
+    let mut s = session();
+    run(&mut s, &e, end).unwrap();
+    // Oracle with the PC1 WRITE added.
+    let mut c = Simulator::new(cfg().validate().unwrap());
+    let send = |s: &mut Simulator, at: u64, id: &str, command: Command| {
+        s.enqueue_batch(InputBatch {
+            at: SimTime(at),
+            commands: vec![CommandInput { id: id.into(), command }],
+            writes: vec![],
+            parities: vec![],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+        })
+        .unwrap();
+    };
+    send(&mut c, 10 * NS, "mr0", Command::ModeRegisterSet { address: 0, value: 3 });
+    send(&mut c, 25 * NS, "mr7a", Command::ModeRegisterSet { address: 7, value: 1 });
+    send(&mut c, 40 * NS, "mr7b", Command::ModeRegisterSet { address: 7, value: 1 | (3 << 3) });
+    send(&mut c, PDE * NS, "pde", Command::PowerDownEnter);
+    send(&mut c, WR * NS, "w0", Command::Write { bank: BankKey { pc: 0, sid: 0, bank: 0 }, column: 3 });
+    send(&mut c, (WR + 1) * NS, "w1", Command::Write { bank: BankKey { pc: 1, sid: 0, bank: 0 }, column: 3 });
+    let mut writes = BTreeMap::<u64, Vec<WriteInput>>::new();
+    for (transfer, offset, base) in [("w0", WR + 4, 0u64), ("w1", WR + 5, 8)] {
+        for k in 0..8u64 {
+            let (b, raw) = beat(base + k);
+            writes.entry(offset * NS + k * UI).or_default().push(WriteInput {
+                transfer: transfer.into(),
+                index: k as u8,
+                beat: b,
+                raw: Some(raw),
+            });
+        }
+    }
+    for (at, writes) in writes {
+        c.enqueue_batch(InputBatch {
+            at: SimTime(at),
+            commands: vec![],
+            writes,
+            parities: vec![],
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+        })
+        .unwrap();
+    }
+    c.run_until(SimTime((WR + 20) * NS)).unwrap();
+    assert_eq!(s.loopback().dword, c.loopback().dword);
+    // Both halves changed from the PC0-only run.
+    let single = command_level();
+    assert_eq!(s.loopback().dword[..4], single.loopback().dword[..4]);
+    assert_ne!(s.loopback().dword[4..], single.loopback().dword[4..]);
+}
+/// RESET_n during the burst (after beat 3's latch) forgets the MISR
+/// (REF:6020; tests/loopback.rs wrapper_reset_disables_aword_both_resets_forget_misrs)
+/// and the later WDQS edges and data do not bring an update back.
+#[test]
+fn reset_inside_a_loopback_burst_forgets_the_misr_without_revival() {
+    let (mut e, end) = events();
+    let reset = (WR + 4) * NS + 3 * UI + LATCH + 1;
+    drive(&mut e, reset, "RESET_n", Logic::Zero);
+    drive(&mut e, reset, "CK_t", Logic::X);
+    drive(&mut e, reset, "CK_c", Logic::X);
+    let mut e2 = Events::new();
+    for (at, ds) in e {
+        let keep: Vec<PinDrive> = if at > reset {
+            ds.into_iter().filter(|d| d.pin.starts_with("WDQS") || d.pin.starts_with("DQ")).collect()
+        } else {
+            ds
+        };
+        if !keep.is_empty() {
+            e2.insert(at, keep);
+        }
+    }
+    let mut s = session();
+    run(&mut s, &e2, end).unwrap();
+    let updated = s.loopback().dword_updated;
+    assert!(updated.is_none_or(|t| t.0 <= reset), "{updated:?}");
+    // MR7 Enable is gone with the reset (unknown until programmed again).
+    assert!(s.inspect_core().mode_registers[7].is_none_or(|v| v & 1 == 0));
+}

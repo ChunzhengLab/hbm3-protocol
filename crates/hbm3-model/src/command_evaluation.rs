@@ -488,6 +488,7 @@ impl Simulator {
         self.assess_bus(issued, !forecast, &mut out)?;
         self.assess_power(issued, &mut out)?;
         self.assess_latency_applicability(issued, automatic, &mut out)?;
+        self.assess_ap_across_stop(issued, &mut out);
         out.timing = self.assess_intervals(
             issued,
             &self.history,
@@ -1223,6 +1224,34 @@ impl Simulator {
     /// Undeclared applicability is Indeterminate; a known misfit needs MRS.
     /// `automatic`: the column command carries AP (queries normalize
     /// RDA/WRA to READ/WRITE and pass AP separately).
+    /// A bank whose auto precharge a CK stop cut short (see `execute_clock_stop`)
+    /// is not certified idle until the conservative bound after the restart.
+    fn assess_ap_across_stop(&self, issued: &Issued, out: &mut CommandDecision) {
+        let affected = |bank: &BankKey| match issued.command {
+            Command::Activate { bank: b, .. }
+            | Command::RefreshBank { bank: b }
+            | Command::RefreshManagementBank { bank: b } => b == *bank,
+            Command::RefreshAll { pc } | Command::RefreshManagementAll { pc } => pc == bank.pc,
+            Command::SelfRefreshEnter => true,
+            _ => false,
+        };
+        for (bank, (_, certain)) in &self.ap_across_stop {
+            if affected(bank) && certain.is_none_or(|t| issued.start < t) {
+                gate(
+                    out,
+                    S::Indeterminate,
+                    "auto precharge across a CK stop",
+                    "JESD238B.01 Table 93 notes 7/19; design decision #6",
+                    None,
+                    format!(
+                        "{bank:?}: the CK stop cut its MR4 RAS count short; completion certain only {}",
+                        certain.map_or("after CK restarts".into(), |t| format!("from {t} fs"))
+                    ),
+                    vec![],
+                );
+            }
+        }
+    }
     pub(super) fn assess_latency_applicability(
         &self,
         issued: &Issued,

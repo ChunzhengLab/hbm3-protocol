@@ -414,3 +414,71 @@ fn pin_stop_and_same_grid_restart_match_command_level_runs() {
     c.run_until(SimTime(through)).unwrap();
     assert_eq!(c.inspect().clock_runs, expected);
 }
+
+/// Table 93 notes 7/19 with design decision #6: a legal CK stop after PDE
+/// (tCKPDE) can cut short the MR4 RAS count of an auto precharge that has
+/// not started (RDA at 13 ns, RAS 63 from activation at 3 ns: start 66 ns;
+/// CK stops at 34 ns). Whether the device counts on without CK is not
+/// defined, so the bank is not certified idle until a full RAS count plus
+/// tRP after CK restarts (50 + 63 + 10 ns = 123 ns): commands that rely on
+/// it are Indeterminate before, not host errors; other banks are free.
+#[test]
+fn an_auto_precharge_cut_short_by_a_ck_stop_is_uncertified_until_a_full_count() {
+    let ap: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
+    let mut c = config(2 * NS);
+    c.features.push("auto_precharge".into());
+    c.auto_precharge = ap.auto_precharge.clone();
+    c.auto_precharge.as_mut().unwrap().ras_cycles = 63;
+    let gate = |d: &CommandDecision| {
+        d.blockers
+            .iter()
+            .find(|b| b.rule.rule == "auto precharge across a CK stop")
+            .map(|b| b.status)
+    };
+    let build_with = |stop: bool, ras: u64| {
+        let mut c = c.clone();
+        c.auto_precharge.as_mut().unwrap().ras_cycles = ras;
+        let mut s = Simulator::new(c.validate().unwrap());
+        issue(&mut s, 2 * NS, "act", Command::Activate { bank: bank(0, 0), row: 1 });
+        issue(&mut s, 13 * NS, "rda", Command::ReadAuto { bank: bank(0, 0), column: 0 });
+        issue(&mut s, 23 * NS, "pde", Command::PowerDownEnter);
+        if stop {
+            s.stop_clock(SimTime(34 * NS)).unwrap();
+            s.start_clock_epoch(SimTime(50 * NS), NS).unwrap();
+        }
+        let pdx = 56 * NS;
+        issue(&mut s, pdx, "pdx", Command::PowerDownExit);
+        s.run_until(SimTime(pdx)).unwrap();
+        s
+    };
+    let build = |stop: bool| build_with(stop, 63);
+    let act = |b: u8| Command::Activate { bank: bank(0, b), row: 2 };
+    let s = build(true);
+    assert_eq!(gate(&decide(&s, 100 * NS, act(0))), Some(DecisionStatus::Indeterminate));
+    assert_eq!(gate(&decide(&s, 122 * NS, act(0))), Some(DecisionStatus::Indeterminate));
+    assert_eq!(gate(&decide(&s, 123 * NS, act(0))), None);
+    assert_eq!(gate(&decide(&s, 100 * NS, act(1))), None);
+    assert_eq!(
+        gate(&decide(&s, 100 * NS, Command::RefreshAll { pc: 0 })),
+        Some(DecisionStatus::Indeterminate)
+    );
+    assert_eq!(gate(&decide(&s, 100 * NS, Command::RefreshAll { pc: 1 })), None);
+    // Executing it stops as Indeterminate, not as a host violation.
+    let mut run = s.clone();
+    issue(&mut run, 100 * NS, "act2", act(0));
+    let err = run.run_until(SimTime(102 * NS)).unwrap_err();
+    assert!(err.contains("CK stop"), "{err}");
+    // A snapshot keeps the window.
+    let restored =
+        Simulator::from_snapshot_bytes(&s.snapshot_bytes("ap").unwrap(), "ap").unwrap();
+    assert_eq!(gate(&decide(&restored, 122 * NS, act(0))), Some(DecisionStatus::Indeterminate));
+    // Without the stop the AP completes as planned (66 + 10 ns).
+    let free = build(false);
+    assert_eq!(gate(&decide(&free, 100 * NS, act(0))), None);
+    assert_eq!(decide(&free, 100 * NS, act(0)).status, DecisionStatus::Allowed);
+    // An AP that started before the stop (RAS 28: start 31 ns) is not cut;
+    // its tRP (time, done at 41 ns) runs on across the stop.
+    let started = build_with(true, 28);
+    assert_eq!(gate(&decide(&started, 60 * NS, act(0))), None);
+}

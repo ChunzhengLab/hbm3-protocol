@@ -470,6 +470,11 @@ pub struct Simulator {
     #[serde(default)]
     wosc: crate::wosc::WoscState,
     duration_bounds: crate::duration_bounds::DurationBounds,
+    /// Auto precharges whose MR4 RAS count a CK stop cut short (Table 93
+    /// note 19; design decision #6): bank -> (operation, certain-done time
+    /// once CK has restarted).
+    #[serde(default)]
+    ap_across_stop: BTreeMap<BankKey, (String, Option<u64>)>,
     /// An instruction other than BYPASS/DEVICE_ID was loaded since the last
     /// reset (all-channel CHANNEL_DISABLE, section 13.5.16).
     #[serde(default)]
@@ -645,6 +650,7 @@ impl Simulator {
             boundary_views: BTreeMap::new(),
             wosc: Default::default(),
             duration_bounds: Default::default(),
+            ap_across_stop: BTreeMap::new(),
             non_bypass_loaded: false,
             da_locked: false,
             device_repair_lock: None,
@@ -833,10 +839,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-31\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-32\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-31\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-32\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1646,6 +1652,18 @@ impl Simulator {
         }
         self.config = self.config.with_clock_epoch(origin, period_fs)?;
         self.clock_edges.restart(origin, period_fs)?;
+        let rp = self.config.timing(Timing::Rp)?.0;
+        for (operation, certain) in self.ap_across_stop.values_mut() {
+            if certain.is_none() {
+                let ras = self.contracts.get(operation)?.mode.ras_cycles;
+                *certain = Some(
+                    ras.checked_mul(period_fs)
+                        .and_then(|d| d.checked_add(origin))
+                        .and_then(|d| d.checked_add(rp))
+                        .ok_or("AP certainty overflow")?,
+                );
+            }
+        }
         self.clock_epoch = self
             .clock_epoch
             .checked_add(1)
@@ -1690,6 +1708,24 @@ impl Simulator {
             });
         }
         self.clock_edges.stop(end)?;
+        // An auto precharge not yet started has an MR4 RAS count the stop
+        // cuts short (note 19); whether the device counts on without CK is
+        // not defined (decision #6), so its completion is not certified until
+        // a full RAS count plus tRP after CK restarts.
+        let cut: Vec<(BankKey, String)> = self
+            .contracts
+            .plans()
+            .filter(|p| p.cancellation.is_none())
+            .filter_map(|p| {
+                let close = p.scheduled_close.as_ref()?;
+                let start = p.fact(close.start);
+                (start.status == crate::contracts::Status::Planned && start.at.0 >= end)
+                    .then(|| (close.bank, p.id.clone()))
+            })
+            .collect();
+        for (bank, operation) in cut {
+            self.ap_across_stop.insert(bank, (operation, None));
+        }
         self.observe(
             "ClockStopped",
             "CK",
@@ -3646,6 +3682,7 @@ impl Simulator {
         self.refresh_rounds = Default::default();
         self.refresh_accounting = None;
         self.duration_bounds.cancel_all();
+        self.ap_across_stop.clear();
         self.raa.clear();
         self.self_refresh_entered = None;
         self.self_refresh_exited = None;
@@ -3887,6 +3924,7 @@ impl Simulator {
             }
             self.refresh_accounting = None;
             self.duration_bounds.cancel_all();
+            self.ap_across_stop.clear();
             self.raa.clear();
         }
         if let Some(deadline) = self.test_port.channel_id_output.deadline

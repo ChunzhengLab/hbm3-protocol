@@ -453,7 +453,10 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             let parameters = parity_rule.parameters.clone();
             plan.add_fact(
                 FactKey::WriteParityDisableReady,
-                add(add(end, pl_delay)?, p.report_delay.value)?,
+                add(
+                    add(end, pl_delay)?,
+                    crate::config::parity_delay_at(p.report_delay_cycles, p.report_delay.value, ck)?,
+                )?,
                 vec![Dependency::Fact(FactKey::ParityEnd)],
                 rule("WPAR.disable", "JESD238B.01 section 6.4.2").with_parameters(parameters),
             );
@@ -617,7 +620,11 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     if let Some(p) = &config.raw().data_parity {
         let (at, mut parameters) = if input.write {
             let recovery = add(timing(Timing::Wr)?, timing(Timing::Rp)?)?.div_ceil(ck);
-            let parity_recovery = add(plan.mode.pl_cycles, p.report_delay.value.div_ceil(ck))?;
+            // RU(tPARDQ / tCK) with tPARDQ = n nCK + analog (note 26).
+            let parity_recovery = add(
+                plan.mode.pl_cycles,
+                add(p.report_delay_cycles, p.report_delay.value.div_ceil(ck))?,
+            )?;
             (
                 add(end, cycles(recovery.max(parity_recovery).max(6), ck)?)?,
                 vec![

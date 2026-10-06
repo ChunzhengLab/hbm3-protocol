@@ -142,14 +142,15 @@ fn interval(
 }
 
 pub(crate) fn ca_disable_rule(c: &ValidatedConfig) -> Option<Rule> {
-    let parameter = &c.raw().ca_parity.as_ref()?.report_delay;
+    let ca = c.raw().ca_parity.as_ref()?;
+    let parameter = &ca.report_delay;
     Some(interval(
         "CAPAR disable after access (tPARAC)",
         "JESD238B.01 section 6.4.1; Table 93 note 25",
         K::CaAccess,
         K::CaParityDisable,
         R::SameChannel,
-        parameter.value,
+        crate::config::parity_delay_at(ca.report_delay_cycles, parameter.value, c.raw().ck_period_fs).ok()?,
         Binding {
             field: "ca_parity.report_delay",
             parameter,

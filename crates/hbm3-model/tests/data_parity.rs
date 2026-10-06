@@ -42,7 +42,9 @@ fn command(s: &mut Simulator, ck: u64, id: &str, op: Command) {
     .unwrap();
 }
 fn setup(pl: u64, dbi: bool) -> Simulator {
-    let mut c = config(pl);
+    setup_with(config(pl), dbi)
+}
+fn setup_with(mut c: Config, dbi: bool) -> Simulator {
     if dbi {
         c.features.extend(["write_dbi".into(), "read_dbi".into()]);
     }
@@ -908,3 +910,34 @@ fn self_refresh_exit_resets_read_dbi_history() {
     assert_ne!(carried, fresh, "the history must matter for this burst");
     assert_eq!(parity[8..], fresh[..]);
 }
+
+/// Table 93 note 26: tPARDQ may be n nCK plus an analog delay. With 1 nCK +
+/// 0.5 ns at tCK 1 ns, group 0's DERR rises 1.5 ns after ParityStart (28 ns
+/// at PL 0), and the WPAR disable bound (end + PL + tPARDQ) and tWRMRS
+/// (RU(tPARDQ/tCK) = 1 + 1 nCK) use the same composite delay.
+#[test]
+fn tpardq_cycles_and_analog_part_bind_derr_and_the_wpar_disable_bound() {
+    let mut c = config(0);
+    let p = c.data_parity.as_mut().unwrap();
+    p.report_delay.value = 500_000;
+    p.report_delay_cycles = 1;
+    let mut s = setup_with(c, false);
+    supply(&mut s, 0, &[1], false, None);
+    let high = 28 * CK + 1_500_000;
+    s.run_until(SimTime(high - 1)).unwrap();
+    assert_eq!(s.inspect().derr[0], Logic::Zero);
+    s.run_until(SimTime(high)).unwrap();
+    assert_eq!(s.inspect().derr[0], Logic::One);
+    s.run_until(SimTime(high + CK - 1)).unwrap();
+    assert_eq!(s.inspect().derr[0], Logic::One);
+    s.run_until(SimTime(high + CK)).unwrap();
+    assert_eq!(s.inspect().derr[0], Logic::Zero);
+    let state = s.inspect();
+    let w = &state.operations[0];
+    // DataEnd 30 ns (WL 4 + BL/4 after 24 ns), PL 0, tPARDQ 1.5 ns.
+    assert_eq!(
+        w.fact(FactKey::WriteParityDisableReady).at,
+        SimTime(30 * CK + 1_500_000)
+    );
+}
+

@@ -41,6 +41,9 @@ pub struct CaParityOutput {
 pub struct CaParity {
     ck_fs: u64,
     report_delay: Parameter,
+    /// The n nCK part of tPARAC, bound to the CK of the reported cycle.
+    #[serde(default)]
+    report_cycles: u64,
     enabled: bool,
     suspended: bool,
     mode_update: Option<(SimTime, bool)>,
@@ -73,6 +76,14 @@ impl CaParity {
         self.ck_fs = ck_fs;
         Ok(())
     }
+    /// tPARAC as n nCK + the analog `report_delay` (Table 93 note 25).
+    pub fn with_report_cycles(mut self, cycles: u64) -> Self {
+        self.report_cycles = cycles;
+        self
+    }
+    fn delay(&self) -> Result<u64> {
+        crate::config::parity_delay_at(self.report_cycles, self.report_delay.value, self.ck_fs)
+    }
     pub fn new(ck_fs: u64, report_delay: Parameter, enabled: bool) -> Result<Self> {
         if ck_fs == 0 || !ck_fs.is_multiple_of(2) {
             return Err("CA parity requires integer half CK".into());
@@ -80,6 +91,7 @@ impl CaParity {
         Ok(Self {
             ck_fs,
             report_delay,
+            report_cycles: 0,
             enabled,
             suspended: false,
             mode_update: None,
@@ -275,7 +287,7 @@ impl CaParity {
         }
         let from = cycle
             .0
-            .checked_add(self.report_delay.value)
+            .checked_add(self.delay()?)
             .ok_or("AERR delay overflow")?;
         let until = from.checked_add(self.ck_fs).ok_or("AERR pulse overflow")?;
         let pulse = value != Logic::Zero;
@@ -311,7 +323,7 @@ impl CaParity {
         self.rising
             .as_ref()
             .filter(|(_, enabled)| *enabled)
-            .and_then(|(frame, _)| frame.at.0.checked_add(self.report_delay.value).map(SimTime))
+            .and_then(|(frame, _)| frame.at.0.checked_add(self.delay().ok()?).map(SimTime))
     }
     pub fn next_output(&self) -> Option<SimTime> {
         self.pulses

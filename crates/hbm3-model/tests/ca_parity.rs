@@ -633,3 +633,24 @@ fn apar_validity_is_monitored_without_ca_parity_support() {
         assert_eq!(reads, 16, "commands execute either way");
     }
 }
+
+/// Table 93 note 25: tPARAC may be n nCK plus an analog delay, the nCK part
+/// at the CK of the reported cycle: 2 nCK + 125 ps is 2.125 ns at tCK 1 ns
+/// and 4.125 ns at tCK 2 ns; the AERR pulse is 1 nCK of the same CK.
+#[test]
+fn tparac_cycles_follow_the_tck_of_the_reported_cycle() {
+    for ck in [CK, 2 * CK] {
+        let mut ca = CaParity::new(ck, parameter(CK / 8), true)
+            .unwrap()
+            .with_report_cycles(2);
+        ca.drain_outputs();
+        assert!(ca.push(frame(ck, Edge::Rising, &[0], None)).unwrap().is_none());
+        let report = ca
+            .push(frame(ck + ck / 2, Edge::Falling, &[], None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.output_from, Some(SimTime(ck + 2 * ck + CK / 8)), "ck {ck}");
+        assert_eq!(report.output_until, Some(SimTime(ck + 3 * ck + CK / 8)), "ck {ck}");
+    }
+}
+

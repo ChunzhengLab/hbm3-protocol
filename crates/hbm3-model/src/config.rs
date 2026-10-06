@@ -711,8 +711,19 @@ pub struct PowerDownConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaParityConfig {
-    /// Combined digital/analog tPARAC delay in fs (Table 93 note 25).
+    /// The analog part of tPARAC in fs (Table 93 note 25).
     pub report_delay: Parameter,
+    /// The n nCK part of tPARAC (note 25: "a combination of n clock cycles
+    /// and an analog delay"); its source is `report_delay`'s.
+    #[serde(default)]
+    pub report_delay_cycles: u64,
+}
+/// tPARAC/tPARDQ at `ck`: n nCK + the analog part (Table 93 notes 25/26).
+pub fn parity_delay_at(cycles: u64, analog_fs: u64, ck: u64) -> Result<u64> {
+    cycles
+        .checked_mul(ck)
+        .and_then(|d| d.checked_add(analog_fs))
+        .ok_or_else(|| "parity report delay overflow".into())
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -722,8 +733,11 @@ pub struct DataParityConfig {
     pub latency_max: Parameter,
     /// Rounded tDQSS(max) + tWDQS2DQ_O(max) tail, Table 93 tRDMRS.
     pub read_tail_cycles: Parameter,
-    /// Combined digital/analog tPARDQ, Table 93 note 26.
+    /// The analog part of tPARDQ in fs (Table 93 note 26).
     pub report_delay: Parameter,
+    /// The n nCK part of tPARDQ (note 26); its source is `report_delay`'s.
+    #[serde(default)]
+    pub report_delay_cycles: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

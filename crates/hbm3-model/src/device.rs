@@ -833,10 +833,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-30\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-31\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-30\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-31\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -4869,20 +4869,17 @@ impl Simulator {
             if plan.is_write() {
                 self.read_dbi[usize::from(plan.address.pc)] = Default::default();
                 if plan.mode.mr0 & 0x20 != 0 {
-                    let delay = self
-                        .config
-                        .raw()
-                        .data_parity
-                        .as_ref()
-                        .unwrap()
-                        .report_delay
-                        .value;
+                    // tPARDQ (n nCK + analog, note 26) and the 1 nCK DERR
+                    // pulse bind the WRITE's own tCK.
+                    let p = self.config.raw().data_parity.as_ref().unwrap();
+                    let ck = plan.mode.ck_fs;
+                    let delay = crate::config::parity_delay_at(p.report_delay_cycles, p.report_delay.value, ck)?;
                     for group in 0..2 {
                         let start = Self::add(
                             plan.fact(FactKey::ParityStart).at.0,
-                            Self::add(u64::from(group) * self.ck(), delay)?,
+                            Self::add(u64::from(group) * ck, delay)?,
                         )?;
-                        let end = Self::add(start, self.ck())?;
+                        let end = Self::add(start, ck)?;
                         self.derr_windows
                             .insert((plan.id.clone(), group), (start, end));
                         self.schedule(start, Region::Audit, Event::DerrBoundary)?;

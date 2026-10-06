@@ -347,7 +347,8 @@ impl CaInputConfig {
 /// device's internal WDQS-to-latch delay (tWDQS2DQ_I, 150–900 ps);
 /// `lane_offsets` are fixed per-lane latch offsets (signed fs, by DWORD-local
 /// pin name, applied to both PCs), limited by Table 92 tDQ2DQtra_I within a
-/// Table 39 de-skew group and tDQ2DQter_I across the DWORD. tDIVW (0.30 UI)
+/// Table 39 de-skew group and tDQ2DQter_I across the DWORD, each lane's
+/// own delay staying within the tWDQS2DQ_I range. tDIVW (0.30 UI)
 /// and tDIPW (0.55 UI) are the standard's own values, the data UI being
 /// tCK/4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,11 +406,17 @@ impl WriteInputConfig {
         };
         if WRITE_DESKEW_GROUPS.iter().any(|g| spread(g) > WRITE_SKEW_INTRA_FS)
             || spread(&all) > WRITE_SKEW_INTER_FS
-            || self.lane_offsets.values().any(|o| self.wdqs2dq_i.value as i64 + o <= 0)
         {
             return Err(
                 "write_input.lane_offsets exceed Table 92 tDQ2DQtra_I (10 ps within a Table 39 group) or tDQ2DQter_I (40 ps across the DWORD)".into(),
             );
+        }
+        // Each lane's own latch delay is a tWDQS2DQ_I and keeps its range.
+        if all
+            .iter()
+            .any(|l| !(150_000..=900_000).contains(&(self.wdqs2dq_i.value as i64 + self.offset(l))))
+        {
+            return Err("write_input.lane_offsets move a lane's latch outside tWDQS2DQ_I 150..=900 ps (Table 92)".into());
         }
         Ok(())
     }

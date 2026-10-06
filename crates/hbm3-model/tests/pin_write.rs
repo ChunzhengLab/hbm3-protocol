@@ -1079,9 +1079,30 @@ fn physical_write_samples_bind_hold_confirmation_to_the_same_beat_obligation() {
                     assert_eq!(beat.status, Status::Planned);
                     assert!(sample.window.at.0 <= at);
                     assert!(at < sample.window.hold_until.0);
-                    // Host wakeup comes by the declared common hold deadline
-                    // (a delayed latch may come first).
-                    assert!(s.next_completion().is_some_and(|t| t <= sample.window.hold_until));
+                    // Host wakeup comes no later than this beat's own latch
+                    // while it is pending, then its declared common hold
+                    // deadline (another holding beat's latch or hold, or a CA
+                    // sample's confirmation, may come first).
+                    let own = if at < sample.window.at.0 + LATCH {
+                        SimTime(sample.window.at.0 + LATCH)
+                    } else {
+                        sample.window.hold_until
+                    };
+                    let earliest = state
+                        .physical_samples
+                        .iter()
+                        .filter(|o| matches!(o.state, PhysicalSampleState::Holding))
+                        .map(|o| {
+                            if at < o.window.at.0 + LATCH {
+                                SimTime(o.window.at.0 + LATCH)
+                            } else {
+                                o.window.hold_until
+                            }
+                        })
+                        .min()
+                        .unwrap();
+                    assert!(earliest <= own);
+                    assert!(s.next_completion().is_some_and(|t| t <= earliest), "at {at}");
                 }
                 PhysicalSampleState::WaitingForEdge => {
                     assert!(at < sample.window.at.0);
@@ -1399,9 +1420,14 @@ mod write_input {
     const HALF_DIVW: u64 = 37_500; // ceil(0.30 x 250 ps) / 2
     const DIPW: u64 = 137_500; // 0.55 x 250 ps
     fn session_with(latch: u64) -> ActPinSession {
+        session_with_offsets(latch, &[])
+    }
+    fn session_with_offsets(latch: u64, offsets: &[(&str, i64)]) -> ActPinSession {
         let mut c: Config =
             serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
-        c.write_input.as_mut().unwrap().wdqs2dq_i.value = latch;
+        let input = c.write_input.as_mut().unwrap();
+        input.wdqs2dq_i.value = latch;
+        input.lane_offsets = offsets.iter().map(|(l, o)| (l.to_string(), *o)).collect();
         ActPinSession::with_write_data(
             c.validate().unwrap(),
             SimDuration(10_000),
@@ -1484,7 +1510,13 @@ mod write_input {
         e
     }
     fn beat0(changes: &[(u64, bool)]) -> (Result<(), String>, BurstAddress, ActPinSession) {
-        let mut s = session_with(150_000);
+        beat0_offsets(changes, &[])
+    }
+    fn beat0_offsets(
+        changes: &[(u64, bool)],
+        offsets: &[(&str, i64)],
+    ) -> (Result<(), String>, BurstAddress, ActPinSession) {
+        let mut s = session_with_offsets(150_000, offsets);
         let result = run(&mut s, dq2(changes));
         (result, address(0), s)
     }
@@ -1524,5 +1556,68 @@ mod write_input {
                 assert_eq!(s.read_memory(a)[0].known_mask, !4);
             }
         }
+    }
+    fn validates(offsets: &[(&str, i64)]) -> Result<(), String> {
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+        c.write_input.as_mut().unwrap().lane_offsets =
+            offsets.iter().map(|(l, o)| (l.to_string(), *o)).collect();
+        c.validate().map(|_| ())
+    }
+    #[test]
+    fn lane_offsets_are_limited_per_table_39_group_and_across_the_dword() {
+        // Table 92 tDQ2DQtra_I within a Table 39 group (T0: DQ0..2, DQ8..10,
+        // ECC0/1), inclusive at 10 ps.
+        assert!(validates(&[("DQ0", 10_000)]).is_ok());
+        assert!(validates(&[("ECC1", 10_000), ("DQ8", 5_000)]).is_ok());
+        let err = validates(&[("DQ0", 10_001)]).unwrap_err();
+        assert!(err.contains("tDQ2DQtra_I"), "{err}");
+        // Each group within 10 ps of itself, 40 ps apart across the DWORD
+        // (tDQ2DQter_I): group T3 moved as a whole.
+        let t3 = ["DQ16", "DQ17", "DQ18", "DQ24", "DQ25", "DQ26"];
+        let whole = |o: i64| t3.iter().map(|l| (*l, o)).collect::<Vec<_>>();
+        assert!(validates(&whole(40_000)).is_ok());
+        let err = validates(&whole(40_001)).unwrap_err();
+        assert!(err.contains("tDQ2DQter_I"), "{err}");
+        // Two groups each within limits but 40 ps + 1 fs apart.
+        let mut two = whole(20_001);
+        two.extend(["DQ3", "DQ4", "DQ11", "DQ12", "RD0", "DPAR"].map(|l| (l, -20_000)));
+        assert!(validates(&two).is_err());
+        // A lane's own delay stays a tWDQS2DQ_I (synthetic D = 150 ps).
+        let all = |o: i64| {
+            hbm3_model::config::WRITE_DESKEW_GROUPS
+                .iter()
+                .flat_map(|g| g.iter().map(move |l| (*l, o)))
+                .collect::<Vec<_>>()
+        };
+        assert!(validates(&all(0)).is_ok());
+        let err = validates(&all(-1)).unwrap_err();
+        assert!(err.contains("tWDQS2DQ_I"), "{err}");
+        // Only Table 39 pins carry offsets (DWORD-local names).
+        assert!(validates(&[("DQ32", 0)]).is_err());
+        assert!(validates(&[("DPAR0", 0)]).is_err());
+    }
+    #[test]
+    fn a_legal_lane_offset_moves_only_that_lanes_window() {
+        // The same DQ2 fall at the hold boundary of the nominal latch: legal
+        // with no offset, a hold failure once DQ2 latches 10 ps later
+        // (tDQ2DQtra_I, inclusive), and legal again at the moved boundary.
+        let latch = 17 * CK + 150_000;
+        let fall = latch + HALF_DIVW;
+        let (result, a, s) = beat0_offsets(&[(fall, false)], &[]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(s.read_memory(a)[0].known_mask, u32::MAX);
+        let (result, a, s) = beat0_offsets(&[(fall, false)], &[("DQ2", 10_000)]);
+        assert!(result.is_err());
+        let state = s.inspect_core();
+        let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
+        let fault = plan.obligations[0].failure.as_ref().unwrap();
+        assert!(fault.sampling.iter().all(|r| r.pin == "DQ2"), "{fault:?}");
+        // Only DQ2 of beat 0 is unknown.
+        assert_eq!(s.read_memory(a)[0].known_mask, !4);
+        // At the moved boundary the fall is legal again.
+        let (result, a, s) = beat0_offsets(&[(fall + 10_000, false)], &[("DQ2", 10_000)]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(s.read_memory(a)[0].known_mask, u32::MAX);
     }
 }

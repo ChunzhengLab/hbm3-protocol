@@ -356,6 +356,23 @@ impl Simulator {
             out.finish();
             return Ok((out, PreparedCommand::default()));
         }
+        // An interrupted lane repair left the AWORD/DWORD routing unknown:
+        // which bump carries each CA bit is not certified (section 6.7).
+        if let Some(reset) = &self.lane_repair.routing_unknown
+            && !matches!(issued.command, Command::RowNop | Command::ColumnNop)
+        {
+            gate(
+                &mut out,
+                S::Indeterminate,
+                "lane routing after WRST_n interruption",
+                "JESD238B.01 sections 6.7/13.5.15; Table 134 notes 17/18",
+                None,
+                "an interrupted lane repair left the I/O lane routing unknown",
+                vec![Cause::Fact(reset.clone())],
+            );
+            out.finish();
+            return Ok((out, PreparedCommand::default()));
+        }
         // The channel stays in bank idle while SOFT_REPAIR (selected),
         // HARD_REPAIR (every channel) or SELF_REP (selected) is loaded.
         let repair_loaded = match self.test_port.instruction {

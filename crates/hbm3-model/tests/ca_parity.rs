@@ -545,3 +545,73 @@ fn parity_configuration_is_explicit_and_zero_delay_is_not_a_missing_parameter() 
     c.ca_parity.as_mut().unwrap().report_delay.unit = hbm3_model::config::Unit::CkCycles;
     assert!(c.validate().unwrap_err().contains("fs delay"));
 }
+
+/// Tables 30/31 note 2: APAR must be driven valid even with CA parity
+/// disabled — also when the profile does not support CA parity at all. The
+/// monitor reports an invalid APAR (commands still execute; no AERR exists
+/// to drive), stays silent for valid APAR, and cannot be enabled.
+#[test]
+fn apar_validity_is_monitored_without_ca_parity_support() {
+    let mut ca = CaParity::monitor(CK).unwrap();
+    assert!(cycle(&mut ca, CK, &[0], &[]).is_none()); // Valid APAR, odd sum: unchecked.
+    ca.push(frame(2 * CK, Edge::Rising, &[], Some(19))).unwrap();
+    let r = ca
+        .push(frame(2 * CK + CK / 2, Edge::Falling, &[], None))
+        .unwrap()
+        .unwrap();
+    assert!(r.invalid_apar && !r.checked && r.commands_execute);
+    assert_eq!(r.output_from, None);
+    assert!(ca.drain_outputs().is_empty());
+    assert!(ca.mode_change(SimTime(3 * CK), true, 10 * CK).is_err());
+    // Pin level, profile without ca_parity: pin-rw.jsonl drives APAR LOW
+    // with every CA drive and is clean; the same stimulus without APAR (and
+    // ARFU) leaves them undriven and is reported. Either way the real
+    // commands execute.
+    let batches: Vec<Batch> = include_str!("../../../scenarios/pin-rw.jsonl")
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let plain: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+    for drive_apar in [false, true] {
+        let mut s = ActPinSession::with_data_strobes(
+            plain.clone().validate().unwrap(),
+            SimDuration(HOLD),
+            SimDuration(HOLD),
+            "synthetic input window; Tables 30/31 note 2".into(),
+        )
+        .unwrap();
+        for b in &batches {
+            let mut b = Batch {
+                at: b.at,
+                drives: b.drives.clone(),
+            };
+            if !drive_apar {
+                b.drives.retain(|d| d.pin != "APAR" && d.pin != "ARFU");
+            }
+            advance(&mut s, &b);
+        }
+        advance(
+            &mut s,
+            &Batch {
+                at: SimTime(41 * CK + HOLD),
+                drives: vec![],
+            },
+        );
+        let reports = s.drain_ca_reports();
+        if drive_apar {
+            assert!(reports.is_empty(), "{reports:?}");
+        } else {
+            assert!(!reports.is_empty());
+            assert!(reports.iter().all(|r| r.invalid_apar && !r.checked));
+        }
+        assert!(s.drain_ca_outputs().is_empty());
+        let reads = s
+            .drain_observations()
+            .into_iter()
+            .filter(|o| o.kind == "ReadBeatProduced")
+            .count();
+        assert_eq!(reads, 16, "commands execute either way");
+    }
+}

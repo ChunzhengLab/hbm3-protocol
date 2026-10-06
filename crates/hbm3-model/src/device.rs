@@ -825,10 +825,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-24\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-25\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-24\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-25\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1536,6 +1536,7 @@ impl Simulator {
         self.row_repair.hard = old.hard.clone();
         self.row_repair.capacity = old.capacity.clone();
         self.row_repair.capacity_unknown = old.capacity_unknown.clone();
+        self.row_repair.hard_unknown = old.hard_unknown.clone();
     }
     /// Bump levels from `at` on; a CaptureWR reads the view at its own
     /// protocol time, not the pin layer's later confirmation time.
@@ -1575,9 +1576,10 @@ impl Simulator {
     }
     /// Power cycle (a re-created channel): fused repairs persist (6.7);
     /// `hard` is the stored image after `LaneRepairState::settle`.
-    pub(crate) fn restore_hard_lanes(&mut self, hard: crate::lane_repair::LaneVector) {
-        self.lane_repair.hard = hard;
-        self.lane_repair.set_shadow(hard);
+    pub(crate) fn restore_hard_lanes(&mut self, old: &crate::lane_repair::LaneRepairState) {
+        self.lane_repair.hard = old.hard;
+        self.lane_repair.hard_unknown = old.hard_unknown.clone();
+        self.lane_repair.reload_shadow();
     }
     pub fn refresh_band(&self) -> Option<crate::thermal::RefreshBand> {
         self.refresh_band
@@ -3514,8 +3516,7 @@ impl Simulator {
             self.lane_repair.settle(SimTime(self.now));
             self.lane_repair.pending = None;
             self.lane_repair.reset_required = false;
-            let hard = self.lane_repair.hard;
-            self.lane_repair.set_shadow(hard);
+            self.lane_repair.reload_shadow();
             // Soft row repairs revert and unlock; the original rows were not
             // refreshed while mapped out (section 13.5.5). Hard and self
             // repair in progress were rejected in preparation.
@@ -3658,6 +3659,7 @@ impl Simulator {
         self.lifecycle = prepared.lifecycle;
         let mut report = prepared.report;
         let reset_started = prepared.reset_started;
+        let interrupted = prepared.interrupted;
         if let Some(lanes) = prepared.lanes {
             let started = lanes.pending != self.lane_repair.pending && lanes.pending.is_some();
             self.lane_repair = lanes;
@@ -3766,8 +3768,7 @@ impl Simulator {
             // HBM_RESET is a functional reset (13.5.3) and reloads the
             // shadow; a hard repair's reset must still be RESET_n (Table 133
             // note 4 names it), so `reset_required` stays.
-            let hard = self.lane_repair.hard;
-            self.lane_repair.set_shadow(hard);
+            self.lane_repair.reload_shadow();
             // A RESET reverts soft row repairs (section 13.5.5); a locked
             // one is released only by RESET_n or a power cycle (design
             // decision #20). The reset requirement of Table 133 note 4 stays.
@@ -3777,6 +3778,11 @@ impl Simulator {
             self.row_repair.soft = kept;
             for soft in reverted {
                 self.invalidate_row_group(soft.group, "SOFT_REPAIR reverted by HBM_RESET", &input.id);
+            }
+            // A soft mapping left unknown by WRST_n may revert now, or (if
+            // locked) not; it stays unknown until RESET_n.
+            for group in self.row_repair.soft_unknown.clone() {
+                self.invalidate_row_group(group, "unknown SOFT_REPAIR at HBM_RESET", &input.id);
             }
             self.observe_reset_started(&input.id, crate::lifecycle::ResetSource::HbmReset)?;
         }
@@ -3865,6 +3871,69 @@ impl Simulator {
             None,
             None,
         );
+        // Reported after the reset and its consequences committed: a stop
+        // keeps the reset state, never the old WIR.
+        for interruption in interrupted {
+            self.report_repair_interruption(&input.id, interruption)?;
+        }
+        Ok(())
+    }
+    /// An asynchronous WRST_n LOW cut a repair's minimum time or a running
+    /// self repair short. The reset already executed; host policy decides
+    /// whether to stop (StrictStop) or continue with the unknowns.
+    fn report_repair_interruption(
+        &mut self,
+        reset: &str,
+        interruption: crate::response::RepairInterruption,
+    ) -> Result<()> {
+        use crate::response::InterruptedRepair as R;
+        let strict = self.config.raw().violation_policy == ViolationPolicy::StrictStop;
+        let host_action = if strict {
+            HostAction::Stop
+        } else {
+            HostAction::Continue
+        };
+        self.stopped |= strict;
+        let (rule, source) = match interruption.repair {
+            R::SoftRow => ("tSREP", "JESD238B.01 Table 134 note 9"),
+            R::HardRow => ("tHREP", "JESD238B.01 Table 134 note 10"),
+            R::SoftLane => ("tSLREP", "JESD238B.01 section 13.5.15; Table 134 note 17"),
+            R::HardLane => ("tHLREP", "JESD238B.01 section 13.5.15; Table 134 note 18"),
+            R::SelfRepair => ("SELF_REP kept in WIR", "JESD238B.01 section 6.12; Table 67"),
+        };
+        let message = format!(
+            "WRST_n LOW at {} fs interrupted {:?} before {} fs; {}",
+            self.now, interruption.repair, interruption.cancelled_until.0, interruption.detail
+        );
+        self.record_diagnostic(Diagnostic {
+            schema: DIAGNOSTIC_SCHEMA.into(),
+            id: 0,
+            at: SimTime(self.now),
+            kind: DiagnosticKind::ExternalObligationFailed,
+            causes: vec![
+                Cause::Fact(interruption.origin.clone()),
+                Cause::Fact(crate::contracts::FactRef {
+                    operation: reset.into(),
+                    fact: FactKey::TestPortAction,
+                }),
+            ],
+            rules: vec![
+                crate::contracts::RuleRef::new(rule, source),
+                crate::contracts::RuleRef::new("WRST_n asynchronous reset", "JESD238B.01 Table 106"),
+                crate::contracts::RuleRef::new(
+                    "model.repair.interrupted",
+                    "SPEC section 10: the reset executes; the repair's outcome is unknown and never completes",
+                ),
+            ],
+            evidence_complete: true,
+            evidence_limit: None,
+            timing: vec![],
+            decision: None,
+            consequence: DeviceConsequence::RepairInterrupted(interruption),
+            host_action,
+            message: message.clone(),
+        })?;
+        self.observe("Violation", "", message, None, None);
         Ok(())
     }
     fn accept_input(&mut self, batch: InputBatch) -> ExecutionResult<()> {
@@ -4962,6 +5031,7 @@ impl Simulator {
             &current.command,
             self.next_rising(current.start)?,
             &self.affected_banks(&current.command)?,
+            crate::loopback::enabled(current.mr7),
         )?;
         if events.is_empty() {
             return Ok(crate::timing::Assessment::default());
@@ -4975,6 +5045,7 @@ impl Simulator {
                     &i.command,
                     self.next_rising(i.start)?,
                     &self.affected_banks(&i.command)?,
+                    crate::loopback::enabled(i.mr7),
                 )
             })
             .collect::<Result<Vec<_>>>()?
@@ -5026,6 +5097,7 @@ impl Simulator {
             pc: 0,
             sid: 0,
             bank: 0,
+            dword_loopback: false,
         };
         let references: Vec<_> = history
             .iter()

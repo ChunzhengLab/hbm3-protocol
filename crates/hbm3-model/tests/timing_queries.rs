@@ -412,6 +412,7 @@ fn shared_operator_uses_time_order_and_handles_future_peer_references_without_wr
         pc: 0,
         sid: 0,
         bank: 0,
+        dword_loopback: false,
     };
     let event = |id: &str, at, kind| TimingEvent {
         id: id.into(),

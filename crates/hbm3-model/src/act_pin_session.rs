@@ -168,10 +168,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE25\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE26\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE25\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE26\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -327,12 +327,10 @@ impl ActPinSession {
                 ("ARFU".into(), Direction::Input),
                 ("APAR".into(), Direction::Input),
             ]);
-            if config.raw().ca_parity.is_some() {
-                lanes.extend(["ARFU".into(), "APAR".into()]);
-            } else if config.raw().loopback.is_some() {
-                // ARFU is an AWORD MISR lane (Table 117).
-                lanes.push("ARFU".into());
-            }
+            // ARFU and APAR must be valid with every command (Tables 30/31
+            // note 2; REF:1991) whether or not CA parity is supported.
+            // ARFU is also an AWORD MISR lane (Table 117).
+            lanes.extend(["ARFU".into(), "APAR".into()]);
         }
         let sampler = ClockedSampler::new(
             PinBus::new(definitions)?,
@@ -372,7 +370,10 @@ impl ActPinSession {
                 )
             })
             .transpose()?;
-        if !preinitialized && let Some(ca) = &mut ca_parity {
+        if ca_parity.is_none() && columns {
+            ca_parity = Some(crate::ca_parity::CaParity::monitor(config.raw().ck_period_fs)?);
+        }
+        if !preinitialized && let Some(ca) = ca_parity.as_mut().filter(|ca| !ca.monitor_only()) {
             ca.power_up_undefined();
         }
         let duty = config
@@ -985,7 +986,10 @@ impl ActPinSession {
             .map_or_else(Vec::new, |ca| ca.drain_outputs())
     }
     pub fn aerr(&self) -> Option<crate::pins::Logic> {
-        self.ca_parity.as_ref().map(|ca| ca.level())
+        self.ca_parity
+            .as_ref()
+            .filter(|ca| !ca.monitor_only())
+            .map(|ca| ca.level())
     }
     pub fn pending_ca_reports(&self) -> Vec<&crate::ca_parity::CaParityReport> {
         self.ca_parity

@@ -246,7 +246,13 @@ impl Core {
         }
     }
     fn init() -> Self {
-        let mut c = Self::ready();
+        Self::init_with(config(false))
+    }
+    fn init_with(config: Config) -> Self {
+        let mut c = Self {
+            sim: Simulator::new(config.validate().unwrap()),
+            now: 0,
+        };
         c.action(InitAction::FunctionalReset { wrst_low: true });
         c.now = 10 * NS;
         c.action(InitAction::ClockStatic);
@@ -327,7 +333,28 @@ fn soft_delay_invalidation_boundaries_and_capture_shadow() {
                 update(true)
             };
             let boundary = (at + SL).checked_add_signed(delta).unwrap();
-            if delta < 0 {
+            if delta < 0 && reset {
+                // WRST_n is asynchronous (Table 106): the port resets and
+                // the routing is no longer certified; StrictStop stops.
+                c.sim
+                    .enqueue_batch(InputBatch {
+                        at: SimTime(boundary),
+                        commands: vec![CommandInput {
+                            id: "wrst".into(),
+                            command: Command::TestPort { event },
+                        }],
+                        writes: vec![],
+                        parities: vec![],
+                        ecc_reads: vec![],
+                        ecs_cycles: vec![],
+                    })
+                    .unwrap();
+                assert!(c.sim.run_until(SimTime(boundary)).is_err());
+                assert!(c.sim.inspect().test_port.reset_asserted);
+                assert!(c.sim.lane_repair().pending.is_none());
+                assert!(c.sim.lane_repair().routing_unknown.is_some());
+                assert!(c.sim.lane_repair().hard_unknown.is_none());
+            } else if delta < 0 {
                 c.reject(
                     boundary,
                     Command::TestPort { event },
@@ -1985,5 +2012,63 @@ fn row_only_session_soft_repairs_without_inventing_column_or_data_pins() {
             error.contains("CK not started before initial PDX drive"),
             "physical {physical}: {error}"
         );
+    }
+}
+#[test]
+fn wrst_cuts_lane_repair_routing_unknown_hard_fuses_survive_resets() {
+    // Table 106: WRST_n is asynchronous; Table 134 notes 17/18: tSLREP and
+    // tHLREP run until the instruction is invalidated. The cut repair's
+    // routing is unknown: no mission command is certified until a chip
+    // reset reloads known fuses, which never happens after a cut hard store.
+    use hbm3_model::response::{DeviceConsequence, InterruptedRepair};
+    for (code, delay, kind) in [
+        (0x12, SL, InterruptedRepair::SoftLane),
+        (0x13, HL, InterruptedRepair::HardLane),
+    ] {
+        let mut config = config(false);
+        config.violation_policy = hbm3_model::config::ViolationPolicy::RejectAndContinue;
+        let mut c = Core::init_with(config);
+        let u = c.program(code, vector(&[(5, 0)]));
+        c.now = u + delay - 1;
+        issue(&mut c.sim, c.now, Command::TestPort { event: PortEvent::Reset }).unwrap();
+        let d = c.sim.diagnostics().last().unwrap();
+        let DeviceConsequence::RepairInterrupted(i) = &d.consequence else {
+            panic!("{d:?}")
+        };
+        let hard = kind == InterruptedRepair::HardLane;
+        assert_eq!((i.repair, i.persistent), (kind, hard));
+        c.now = u + delay + 1;
+        c.sim.run_until(SimTime(c.now)).unwrap();
+        let lanes = c.sim.lane_repair();
+        assert!(lanes.pending.is_none());
+        // No revival: the hard vector never joins the fuse image.
+        assert_eq!(lanes.hard, LaneVector::default());
+        assert!(lanes.routing_unknown.is_some());
+        assert_eq!(lanes.hard_unknown.is_some(), hard);
+        let gated = |s: &Simulator, at: u64| {
+            s.evaluate(
+                SimTime(at),
+                &CommandInput {
+                    id: "probe".into(),
+                    command: Command::ModeRegisterSet { address: 0, value: 0 },
+                },
+            )
+            .unwrap()
+            .decision
+            .blockers
+            .iter()
+            .any(|b| {
+                b.status == DecisionStatus::Indeterminate
+                    && b.rule.rule == "lane routing after WRST_n interruption"
+            })
+        };
+        // A cut hard store is also a destructive access that needs a
+        // functional reset first (Table 133), which takes precedence.
+        if !hard {
+            assert!(gated(&c.sim, c.now + 1));
+        }
+        c.action(InitAction::FunctionalReset { wrst_low: true });
+        assert_eq!(c.sim.lane_repair().routing_unknown.is_some(), hard);
+        assert_eq!(gated(&c.sim, c.now + 1), hard);
     }
 }

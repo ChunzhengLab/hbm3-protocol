@@ -30,6 +30,10 @@ pub struct Scope {
     pub pc: u8,
     pub sid: u8,
     pub bank: u8,
+    /// A READ/WRITE issued with DWORD loopback enabled (MR7 OP0): it is a
+    /// DWORD MISR operation, not an array access (section 6.8.2).
+    #[serde(default)]
+    pub dword_loopback: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Relation {
@@ -42,6 +46,9 @@ pub enum Relation {
     DifferentGroup,
     DifferentGroupSameSid,
     DifferentSid,
+    /// Different SID, where neither command is a DWORD MISR operation:
+    /// tCCDR does not apply with DWORD loopback enabled (Table 93 note 17).
+    DifferentSidOutsideDwordLoopback,
 }
 impl Scope {
     fn matches(self, other: Self, relation: Relation) -> bool {
@@ -68,6 +75,9 @@ impl Scope {
                 self.sid == other.sid && self.bank / 4 != other.bank / 4
             }
             Relation::DifferentSid => self.sid != other.sid,
+            Relation::DifferentSidOutsideDwordLoopback => {
+                self.sid != other.sid && !self.dword_loopback && !other.dword_loopback
+            }
         }
     }
 }

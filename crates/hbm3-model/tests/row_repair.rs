@@ -629,7 +629,18 @@ fn repair_invalidation_timing_minus_one_exact_plus_one_fs() {
                 } else {
                     update(true)
                 };
-                if delta < 0 {
+                if delta < 0 && reset {
+                    // WRST_n is asynchronous (Table 106 L12684): it resets
+                    // the port, and the repair's outcome is unknown.
+                    c.s.enqueue_batch(batch(at, Command::TestPort { event })).unwrap();
+                    assert!(c.s.run_until(SimTime(at)).is_err());
+                    assert!(c.s.inspect().test_port.reset_asserted);
+                    let rows = c.s.row_repair();
+                    assert!(rows.pending.is_none());
+                    let unknown = if op == 8 { &rows.hard_unknown } else { &rows.soft_unknown };
+                    assert_eq!(unknown.len(), 1);
+                    assert!(rows.hard.is_empty() && rows.soft.is_empty());
+                } else if delta < 0 {
                     c.reject(
                         at,
                         Command::TestPort { event },
@@ -639,6 +650,8 @@ fn repair_invalidation_timing_minus_one_exact_plus_one_fs() {
                 } else {
                     c.send(at, Command::TestPort { event });
                     assert!(c.s.row_repair().pending.is_none());
+                    let rows = c.s.row_repair();
+                    assert!(rows.hard_unknown.is_empty() && rows.soft_unknown.is_empty());
                 }
             }
         }
@@ -1340,24 +1353,31 @@ fn self_running_rejects_unload_ambiguous_cancel_and_reserved_rate() {
             status,
             "",
         );
-        for reset in [false, true] {
-            let mut c = base.fork();
-            if !reset {
-                c.prepare_load(0);
-            }
-            c.reject(
-                c.t + 1,
-                Command::TestPort {
-                    event: if reset {
-                        PortEvent::Reset
-                    } else {
-                        update(true)
-                    },
-                },
-                DecisionStatus::NeedsAction,
-                "SELF_REP kept in WIR",
-            );
-        }
+        let mut c = base.fork();
+        c.prepare_load(0);
+        c.reject(
+            c.t + 1,
+            Command::TestPort {
+                event: update(true),
+            },
+            DecisionStatus::NeedsAction,
+            "SELF_REP kept in WIR",
+        );
+        // WRST_n is asynchronous (Table 106 L12684): it executes, the run
+        // is interrupted with unknown progress and result, and stops.
+        let mut c = base.fork();
+        c.s.enqueue_batch(batch(
+            c.t + 1,
+            Command::TestPort {
+                event: PortEvent::Reset,
+            },
+        ))
+        .unwrap();
+        assert!(c.s.run_until(SimTime(c.t + 1)).is_err());
+        let rows = c.s.row_repair();
+        assert!(matches!(rows.self_repair.run, SelfRepairRun::Interrupted { .. }));
+        assert_eq!(rows.self_repair.results[0], None);
+        assert_eq!(rows.progress_bits(), [Logic::X; 2]);
     }
     let mut c = Core::fresh();
     c.load(0x1c1a);
@@ -3681,4 +3701,264 @@ fn finish_reset_initialization(c: &mut Core) {
         },
     );
     assert_eq!(c.s.initialization_state(), InitState::Ready);
+}
+fn continuing(mut config: Config) -> Config {
+    config.violation_policy = hbm3_model::config::ViolationPolicy::RejectAndContinue;
+    config
+}
+fn probe(s: &Simulator, at: u64, command: Command) -> hbm3_model::decision::CommandDecision {
+    s.evaluate(
+        SimTime(at),
+        &CommandInput {
+            id: "probe".into(),
+            command,
+        },
+    )
+    .unwrap()
+    .decision
+}
+fn has_blocker(d: &hbm3_model::decision::CommandDecision, status: DecisionStatus, rule: &str) -> bool {
+    d.blockers
+        .iter()
+        .any(|b| b.status == status && b.rule.rule.contains(rule))
+}
+fn interruption(s: &Simulator) -> (hbm3_model::response::RepairInterruption, hbm3_model::response::HostAction) {
+    let d = s.diagnostics().last().unwrap();
+    let hbm3_model::response::DeviceConsequence::RepairInterrupted(i) = &d.consequence else {
+        panic!("{d:?}")
+    };
+    (i.clone(), d.host_action)
+}
+#[test]
+fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
+    // Table 106 L12684: WRST_n is asynchronous. Table 134 note 10 L16483:
+    // tHREP runs from UpdateWR until the instruction is invalidated. The
+    // fuse outcome of an early WRST_n is the model's unknown: neither stored
+    // nor declared absent, and never completed later.
+    use hbm3_model::response::{HostAction, InterruptedRepair};
+    let mut finals = vec![];
+    for strict in [true, false] {
+        let mut c = Core::new(if strict { cfg() } else { continuing(cfg()) });
+        let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
+        let at = u + H - 1;
+        let before = c.s.snapshot_bytes(SNAP).unwrap();
+        let inputs = c.inputs.clone();
+        let reset = batch(at, Command::TestPort { event: PortEvent::Reset });
+        c.s.enqueue_batch(reset.clone()).unwrap();
+        assert_eq!(c.s.run_until(SimTime(at)).is_err(), strict);
+        c.t = at;
+        let (i, action) = interruption(&c.s);
+        assert_eq!(
+            (i.repair, i.persistent, i.cancelled_until),
+            (InterruptedRepair::HardRow, true, SimTime(u + H))
+        );
+        assert_eq!(action, if strict { HostAction::Stop } else { HostAction::Continue });
+        // The reset executed under either policy.
+        assert!(c.s.inspect().test_port.reset_asserted);
+        assert_eq!(c.s.inspect().test_port.instruction, Instruction::Bypass);
+        finals.push(c.s.row_repair().clone());
+        if strict {
+            continue;
+        }
+        // Restoring before the reset and replaying it equals continuous
+        // execution; so does restoring after it.
+        let mut r = Simulator::from_snapshot_bytes(&before, SNAP).unwrap();
+        r.enqueue_batch(reset.clone()).unwrap();
+        r.run_until(SimTime(at)).unwrap();
+        assert_eq!(r.row_repair(), c.s.row_repair());
+        assert_eq!(r.diagnostics(), c.s.diagnostics());
+        let mut r = Simulator::from_snapshot_bytes(&c.s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
+        // No revival past the old deadline.
+        for s in [&mut c.s, &mut r] {
+            s.run_until(SimTime(u + H + NS)).unwrap();
+        }
+        c.t = u + H + NS;
+        assert_eq!(r.row_repair(), c.s.row_repair());
+        let rows = c.s.row_repair();
+        assert!(rows.hard.is_empty() && rows.pending.is_none());
+        assert_eq!(rows.hard_unknown.len(), 1);
+        assert!(rows.capacity_unknown.contains(&bank()));
+        assert_eq!(rows.hs_rep_cap_bits(1)[0..2], [Logic::X; 2]);
+        // A further repair in the bank is not certified.
+        c.port(PortEvent::ReleaseReset);
+        c.query_capacity(0);
+        c.load(8);
+        c.shift(&bits(row_word(bank(), 0x140, false, false), 26));
+        assert!(has_blocker(
+            &probe(&c.s, c.t + 1, Command::TestPort { event: update(false) }),
+            DecisionStatus::Indeterminate,
+            "repair state after WRST_n interruption"
+        ));
+        // RESET_n ends the reset requirement, not the fuse uncertainty.
+        c.send(
+            c.t + 1,
+            Command::Initialize {
+                action: InitAction::FunctionalReset { wrst_low: false },
+            },
+        );
+        let rows = c.s.row_repair();
+        assert!(rows.reset_required.is_none());
+        assert_eq!(rows.hard_unknown.len(), 1);
+        assert!(rows.capacity_unknown.contains(&bank()));
+        // A power cycle keeps it too (section 13.5.6 L14159).
+        let mut stack = Stack::new(BTreeMap::from([(0, continuing(cfg()))])).unwrap();
+        for b in &inputs {
+            stack
+                .enqueue(StackBatch {
+                    at: b.at,
+                    stack: vec![],
+                    channels: BTreeMap::from([(0, b.clone())]),
+                })
+                .unwrap();
+        }
+        stack_step(&mut stack, at, None, BTreeMap::from([(0, reset)])).unwrap();
+        stack_step(&mut stack, u + H + NS, Some(StackEvent::PowerOff), BTreeMap::new()).unwrap();
+        let rows = stack.channel(0).unwrap().row_repair();
+        assert!(rows.hard.is_empty());
+        assert_eq!(rows.hard_unknown.len(), 1);
+        assert!(rows.capacity_unknown.contains(&bank()));
+    }
+    assert_eq!(finals[0], finals[1]);
+}
+#[test]
+fn wrst_cuts_soft_repair_mapping_and_data_unknown_until_reset_n() {
+    // Table 134 note 9 L16483 (tSREP); section 13.5.5: RESET_n reverts soft
+    // repairs. The interrupted mapping is unknown, so is the group's data.
+    use hbm3_model::response::{HostAction, InterruptedRepair};
+    let mut c = Core::new(continuing(cfg()));
+    c.store(0x121);
+    let u = c.program(7, row_word(bank(), 0x120, false, false), 26);
+    c.send(u + S - 1, Command::TestPort { event: PortEvent::Reset });
+    let (i, action) = interruption(&c.s);
+    assert_eq!((i.repair, i.persistent, action), (InterruptedRepair::SoftRow, false, HostAction::Continue));
+    c.port(PortEvent::ReleaseReset);
+    c.wait(u + S + NS);
+    let rows = c.s.row_repair().clone();
+    assert!(rows.soft.is_empty() && rows.pending.is_none());
+    assert_eq!(rows.soft_unknown.len(), 1);
+    assert!(rows.soft_unknown[0].contains(bank(), 0x121));
+    c.read(0x121, false);
+    // Unknown mapping cannot be locked, undone or extended.
+    c.load(7);
+    c.shift(&bits(row_word(bank(), 0x120, false, true), 26));
+    assert!(has_blocker(
+        &probe(&c.s, c.t + 1, Command::TestPort { event: update(false) }),
+        DecisionStatus::Indeterminate,
+        "repair state after WRST_n interruption"
+    ));
+    // RESET_n reverts whatever was mapped and clears the unknown.
+    c.port(rising(false, false, None));
+    c.send(
+        c.t + 1,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: false },
+        },
+    );
+    assert!(c.s.row_repair().soft_unknown.is_empty());
+    let u = c.program(7, row_word(bank(), 0x120, false, false), 26);
+    c.wait(u + S);
+    assert_eq!(c.s.row_repair().soft.len(), 1);
+}
+#[test]
+fn wrst_cuts_self_repair_progress_and_result_unknown_never_complete() {
+    // Section 6.12 L7228: SELF_REP stays in the WIR while it runs; Table 67
+    // maximum time. Interrupted: SR_PROGRESS and the SID's result unknown,
+    // shared resources unknown at once, and no later completion.
+    use hbm3_model::response::InterruptedRepair;
+    let mut config = continuing(cfg());
+    config.device_identity.as_mut().unwrap().shared_repair_resources = Some(true);
+    let mut c = Core::new(config);
+    let u = c.program(0x1c1a, self_word(3, 0, 0, false), 9);
+    assert!(c.s.row_repair().capacity_unknown.is_empty());
+    c.send(u + HEAL / 2, Command::TestPort { event: PortEvent::Reset });
+    let (i, _) = interruption(&c.s);
+    assert_eq!((i.repair, i.cancelled_until), (InterruptedRepair::SelfRepair, SimTime(u + HEAL)));
+    c.wait(u + HEAL + NS);
+    let rows = c.s.row_repair();
+    assert!(matches!(rows.self_repair.run, SelfRepairRun::Interrupted { .. }));
+    assert_eq!(rows.progress_bits(), [Logic::X; 2]);
+    assert_eq!(rows.self_repair.results[0], None);
+    assert!(rows.self_repair.capacity_unknown_on_completion.is_empty());
+    assert!(rows.capacity_unknown.contains(&bank()));
+    assert!(rows.reset_required.is_some());
+    // RESET_n restarts the progress fields; resource uncertainty stays.
+    c.send(
+        c.t + 1,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: true },
+        },
+    );
+    let rows = c.s.row_repair();
+    assert_eq!(rows.self_repair.run, SelfRepairRun::NotRunning);
+    assert!(rows.capacity_unknown.contains(&bank()));
+    // Repair-only without a prior self-test starts with a known 00b result
+    // (section 6.12 L7240); interrupting it leaves the result unknown too.
+    let mut c = Core::new(continuing(cfg()));
+    let u = c.program(0x1c1a, self_word(2, 0, 0, false), 9);
+    assert_eq!(c.s.row_repair().self_repair.results[0], Some(0));
+    c.send(u + REPAIR / 2, Command::TestPort { event: PortEvent::Reset });
+    assert_eq!(c.s.row_repair().self_repair.results[0], None);
+}
+#[test]
+fn physical_wrst_low_during_tsrep_resets_without_wrck_and_is_not_rolled_back() {
+    // Table 106 L12684: WRST_n LOW resets the wrapper asynchronously, with
+    // no WRCK edge. StrictStop stops after the reset, which stays committed.
+    let mut w = Wire::new();
+    w.load(0x19);
+    w.cycle(false, None, true, false);
+    w.cycle(false, Some(Logic::Zero), false, false);
+    w.cycle(false, Some(Logic::Zero), false, false);
+    w.load(7);
+    for b in bits(row_word(bank(), 0x125, false, false), 26) {
+        w.cycle(false, Some(b), false, false);
+    }
+    let u = w.cycle(false, None, false, true);
+    let cut = u + S / 2;
+    let mut s = WspPinSession::new(cfg().validate().unwrap()).unwrap();
+    run_pins(&mut s, &w.e, 0, u);
+    s.advance(
+        SimTime(cut),
+        &[PinDrive {
+            pin: "WRST_n".into(),
+            driver: Driver::Controller,
+            value: Logic::Zero,
+        }],
+    )
+    .unwrap();
+    // The sampled reset reaches the core at its pin time; the stop surfaces
+    // on the session's next step.
+    let t = s.next_completion().unwrap();
+    assert!(s.advance(t, &[]).is_err());
+    assert!(s.stopped());
+    let core = s.inspect_core();
+    assert!(core.test_port.reset_asserted);
+    assert_eq!(core.test_port.instruction, Instruction::Bypass);
+    let d = core.diagnostics.last().unwrap();
+    assert!(
+        matches!(&d.consequence, hbm3_model::response::DeviceConsequence::RepairInterrupted(i)
+            if i.repair == hbm3_model::response::InterruptedRepair::SoftRow && d.at == SimTime(cut)),
+        "{d:?}"
+    );
+}
+#[test]
+fn shared_wrst_cutting_hard_repair_is_not_withdrawn_by_the_stack() {
+    // Table 106 L12684: the shared WRST_n resets every wrapper; a stop
+    // under StrictStop cannot withdraw the step and restore the old WIR.
+    let mut c = Core::fresh();
+    let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
+    let mut stack = replay(&c);
+    let at = u + H - 1;
+    assert!(
+        stack_step(
+            &mut stack,
+            at,
+            Some(StackEvent::Port(PortEvent::Reset)),
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    let channel = stack.channel(0).unwrap();
+    assert!(channel.inspect().test_port.reset_asserted);
+    assert!(channel.row_repair().pending.is_none());
+    assert_eq!(channel.row_repair().hard_unknown.len(), 1);
 }

@@ -887,7 +887,7 @@ impl Stack {
             if let Some(old) = self.channels.get(&channel) {
                 let mut lanes = old.lane_repair().clone();
                 lanes.settle(SimTime(at));
-                sim.restore_hard_lanes(lanes.hard);
+                sim.restore_hard_lanes(&lanes);
                 let mut rows = old.row_repair().clone();
                 rows.settle(SimTime(at));
                 sim.restore_hard_rows(&rows);
@@ -1074,7 +1074,14 @@ impl Stack {
         // A device-wide restriction is not any one channel's input: the
         // whole step is withdrawn, so the outcome does not depend on how the
         // inputs were batched.
-        let mut withdraw = broadcast;
+        // An asynchronous WRST_n that cut a repair already executed in its
+        // channel; its stop cannot withdraw the reset (Table 106).
+        let executed = failures.iter().all(|(_, _, d)| {
+            d.as_ref().is_some_and(|d| {
+                matches!(d.consequence, DeviceConsequence::RepairInterrupted(_))
+            })
+        });
+        let mut withdraw = broadcast && !executed;
         // Other failures in the step do not mask it.
         if let Some((channel, error)) = DeviceState::hard_repair_conflict(&self.cores()) {
             failures.push((channel, error, None));
@@ -1179,10 +1186,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-13\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-14\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-13\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-14\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

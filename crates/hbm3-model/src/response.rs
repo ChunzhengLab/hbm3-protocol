@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.35";
+pub const DIAGNOSTIC_SCHEMA: &str = "hbm3-diagnostic-0.36";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportPolicy {
@@ -140,6 +140,30 @@ pub enum DeviceConsequence {
         invalid_apar: bool,
         output: Option<(SimTime, SimTime)>,
     },
+    /// WRST_n LOW reset the wrapper before a repair's minimum time or a
+    /// running self repair ended. The reset executed; the repair's outcome is
+    /// unknown and its completion never happens.
+    RepairInterrupted(RepairInterruption),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InterruptedRepair {
+    SoftRow,
+    HardRow,
+    SoftLane,
+    HardLane,
+    SelfRepair,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairInterruption {
+    pub repair: InterruptedRepair,
+    /// The UpdateWR that started the repair.
+    pub origin: FactRef,
+    /// The completion that no longer happens.
+    pub cancelled_until: SimTime,
+    /// The uncertainty survives an external RESET_n and a power cycle
+    /// (fuses); otherwise a chip reset reverts it.
+    pub persistent: bool,
+    pub detail: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {

@@ -59,6 +59,11 @@ pub struct CaParity {
     /// AERR is undefined until this time after a reset assertion.
     #[serde(default)]
     undefined_until: Option<SimTime>,
+    /// No CA parity support is configured: the checker can never be enabled
+    /// and drives no AERR, but the host's APAR valid-level obligation
+    /// (Tables 30/31 note 2) is still sampled and reported.
+    #[serde(default)]
+    monitor_only: bool,
 }
 impl CaParity {
     pub(crate) fn set_ck(&mut self, ck_fs: u64) -> Result<()> {
@@ -91,7 +96,27 @@ impl CaParity {
             check_off: None,
             last_cycle: None,
             undefined_until: None,
+            monitor_only: false,
         })
+    }
+    /// APAR valid-level monitor for a channel without CA parity support.
+    pub fn monitor(ck_fs: u64) -> Result<Self> {
+        let mut monitor = Self::new(
+            ck_fs,
+            Parameter {
+                value: 0,
+                unit: crate::config::Unit::Fs,
+                evidence: crate::config::Evidence {
+                    kind: crate::config::EvidenceKind::Synthetic,
+                    document: "not configured".into(),
+                    locator: "CA parity unsupported; APAR valid-level monitor only".into(),
+                },
+            },
+            false,
+        )?;
+        monitor.monitor_only = true;
+        monitor.outputs.clear();
+        Ok(monitor)
     }
     /// Before power-up reset the output has no defined level (section 4.1).
     pub(crate) fn power_up_undefined(&mut self) {
@@ -116,6 +141,9 @@ impl CaParity {
     /// Earliest permitted deterministic enable; disable checks continue through
     /// tMOD. This selects one allowed implementation of the transition window.
     pub fn mode_change(&mut self, start: SimTime, enabled: bool, tmod_fs: u64) -> Result<()> {
+        if self.monitor_only && enabled {
+            return Err("CAPAR enable without configured CA parity support".into());
+        }
         let requested = self.mode_update.map_or(self.enabled, |(_, value)| value);
         if requested == enabled {
             return Ok(());
@@ -136,6 +164,9 @@ impl CaParity {
         enabled: bool,
         update_delay_fs: u64,
     ) -> Result<()> {
+        if self.monitor_only && enabled {
+            return Err("CAPAR enable without configured CA parity support".into());
+        }
         let requested = self.mode_update.map_or(self.enabled, |(_, value)| value);
         if requested != enabled {
             self.mode_update = Some((
@@ -354,7 +385,12 @@ impl CaParity {
         self.pending.values().collect()
     }
     pub fn drain_outputs(&mut self) -> Vec<CaParityOutput> {
-        std::mem::take(&mut self.outputs)
+        let outputs = std::mem::take(&mut self.outputs);
+        // Without CA parity support the device drives no modeled AERR.
+        if self.monitor_only { vec![] } else { outputs }
+    }
+    pub fn monitor_only(&self) -> bool {
+        self.monitor_only
     }
     /// End of tCPDED: stop sampling. Suspension preserves MR0 and its
     /// transition. A final active rising edge remains evidence even when

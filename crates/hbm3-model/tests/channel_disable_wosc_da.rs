@@ -470,6 +470,28 @@ fn broadcast_disable_requires_capability_and_clean_history() {
         DecisionStatus::Unsupported,
         "all-channel CHANNEL_DISABLE",
     );
+    // A single-channel CHANNEL_DISABLE is also "another instruction"
+    // (L15582); only the all-channel form itself does not count, so loading
+    // it again stays eligible (project reading).
+    let mut c = Core::fresh();
+    c.load(0x1f14);
+    c.load(0);
+    c.program(0x1f14, 1);
+    assert!(c.s.channel_disabled());
+    for prior in [0x16, 0x0014] {
+        let mut c = Core::fresh();
+        c.load(prior);
+        c.load(0);
+        c.prepare_wir(0x1f14);
+        c.reject(
+            c.t + 1,
+            Command::TestPort {
+                event: update(true),
+            },
+            DecisionStatus::NeedsAction,
+            "history",
+        );
+    }
     let mut c = Core::fresh();
     c.load(0x16);
     c.load(0);

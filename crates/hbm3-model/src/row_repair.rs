@@ -104,6 +104,9 @@ pub struct PendingRowRepair {
     pub kind: RowRepairKind,
     /// The hard group to store once `until` has elapsed; None for soft.
     pub hard: Option<RowGroup>,
+    /// The soft group this UpdateWR allocated, undid or locked; its
+    /// mapping is unknown if WRST_n interrupts tSREP.
+    pub soft: Option<RowGroup>,
     pub at: SimTime,
     /// Table 134 notes 9/10: the instruction may not be invalidated before.
     pub until: SimTime,
@@ -127,6 +130,13 @@ pub enum SelfRepairRun {
     /// must wait tSELF_CANCEL.
     Cancelled {
         until: SimTime,
+    },
+    /// WRST_n went LOW while it ran (section 6.12 keeps SELF_REP in the
+    /// WIR); how far the vendor's phases got is unknown, so SR_PROGRESS is
+    /// XX and the run never completes.
+    Interrupted {
+        at: SimTime,
+        origin: FactRef,
     },
 }
 /// Table 132 per SID: Some(0) = not run since INIT or no fails; None = only
@@ -182,8 +192,63 @@ pub struct RowRepairState {
     /// loaded; banks must stay idle from then on while it stays loaded.
     #[serde(default)]
     pub loaded_at: Option<SimTime>,
+    /// Soft groups whose mapping is unknown after WRST_n interrupted tSREP;
+    /// reverted (and cleared) by RESET_n or a power cycle.
+    pub soft_unknown: Vec<RowGroup>,
+    /// Groups whose fuses are unknown after WRST_n interrupted tHREP; they
+    /// persist like `hard` (section 13.5.6).
+    pub hard_unknown: Vec<RowGroup>,
 }
 impl RowRepairState {
+    /// Whether an interrupted repair left `bank`'s repair state unknown.
+    pub fn repair_unknown(&self, bank: BankKey) -> bool {
+        self.soft_unknown
+            .iter()
+            .chain(&self.hard_unknown)
+            .any(|g| g.bank == bank)
+    }
+    /// WRST_n LOW at `at` invalidates the instruction (Table 134 notes 9/10,
+    /// section 6.12) before the repair or self repair it started finished.
+    /// The port reset happens; the repair's outcome is unknown and is never
+    /// completed later. Returns the interrupted repairs and the groups whose
+    /// data becomes unknown. Model policy: the standard does not define the
+    /// device after such a violation, so nothing is guessed either way.
+    pub(crate) fn interrupt(&mut self, at: SimTime) -> Interrupted {
+        let mut out = Interrupted::default();
+        if let Some(pending) = self.pending.take_if(|p| at < p.until) {
+            match (pending.hard, pending.soft) {
+                (Some(group), _) => {
+                    // Neither stored nor known to be absent: the bank's
+                    // reported resources are unknown too.
+                    self.capacity_unknown.insert(group.bank);
+                    self.hard_unknown.push(group);
+                    out.groups.push(group);
+                }
+                (None, Some(group)) => {
+                    self.soft.retain(|s| s.group != group);
+                    self.soft_unknown.push(group);
+                    out.groups.push(group);
+                }
+                (None, None) => {}
+            }
+            out.repairs.push(pending);
+        }
+        if let SelfRepairRun::Running {
+            sid, until, ref origin, ..
+        } = self.self_repair.run
+            && at < until
+        {
+            out.self_repair = Some((origin.clone(), until));
+            self.self_repair.results[usize::from(sid)] = None;
+            self.capacity_unknown
+                .extend(std::mem::take(&mut self.self_repair.capacity_unknown_on_completion));
+            self.self_repair.run = SelfRepairRun::Interrupted {
+                at,
+                origin: origin.clone(),
+            };
+        }
+        out
+    }
     /// Resources a soft repair may still allocate in `bank` (the report
     /// minus soft use, which the report does not track; section 13.5.5).
     pub fn soft_available(&self, bank: BankKey) -> Option<u8> {
@@ -278,7 +343,7 @@ impl RowRepairState {
         match self.self_repair.run {
             SelfRepairRun::NotRunning | SelfRepairRun::Cancelled { .. } => [Logic::Zero; 2],
             SelfRepairRun::Complete => [Logic::One; 2],
-            SelfRepairRun::Running { .. } => [Logic::X; 2],
+            SelfRepairRun::Running { .. } | SelfRepairRun::Interrupted { .. } => [Logic::X; 2],
         }
     }
     /// Table 132; unsupported SIDs report 00 (note 1).
@@ -301,6 +366,8 @@ impl RowRepairState {
     /// A chip reset or power cycle reverts soft repairs (and unlocks them)
     /// and ends the post-repair reset requirement (section 13.5.5, Table 133
     /// note 4). Self repair results restart from "not run since INIT".
+    /// Soft groups of unknown mapping revert as well; hard fuse uncertainty
+    /// stays.
     pub(crate) fn chip_reset(&mut self) -> Vec<RowGroup> {
         self.reset_required = None;
         self.pending = None;
@@ -309,6 +376,15 @@ impl RowRepairState {
         std::mem::take(&mut self.soft)
             .into_iter()
             .map(|s| s.group)
+            .chain(std::mem::take(&mut self.soft_unknown))
             .collect()
     }
+}
+/// What one WRST_n LOW interrupted.
+#[derive(Debug, Default)]
+pub(crate) struct Interrupted {
+    pub repairs: Vec<PendingRowRepair>,
+    /// The running self repair's start and its maximum completion time.
+    pub self_repair: Option<(FactRef, SimTime)>,
+    pub groups: Vec<RowGroup>,
 }

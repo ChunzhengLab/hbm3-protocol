@@ -12,6 +12,8 @@ pub(super) struct PreparedPort {
     pub modes: Option<PreparedCommand>,
     pub lanes: Option<crate::lane_repair::LaneRepairState>,
     pub rows: Option<super::row_repair_port::PreparedRows>,
+    /// Repairs an asynchronous WRST_n LOW interrupted (lanes, rows, self).
+    pub interrupted: Vec<crate::response::RepairInterruption>,
     pub loopback: Option<super::loopback_port::PreparedLoopback>,
     pub misc: super::misc_port::PreparedMisc,
     pub report: PortReport,
@@ -231,10 +233,18 @@ impl Simulator {
                 detail: "boundary scan after normal operation has begun is not modeled".into(),
             });
         }
+        let mut interrupted: Vec<_> = if matches!(event, PortEvent::Reset) {
+            self.wrst_cut_lanes(at).into_iter().collect()
+        } else {
+            vec![]
+        };
         let lanes =
             self.prepare_wrapper_lanes(at, &before_port, &port, event, &reference, &mut decision)?;
-        let rows =
+        let mut rows =
             self.prepare_wrapper_rows(at, &before_port, &port, event, &reference, &mut decision)?;
+        if let Some(rows) = &mut rows {
+            interrupted.append(&mut rows.interrupted);
+        }
         let loopback = self.prepare_wrapper_loopback(at, &before_port, &port, event, &mut decision)?;
         let misc = self.prepare_wrapper_misc(at, &before_port, &port, event, &mut decision)?;
         if misc.disable {
@@ -298,6 +308,7 @@ impl Simulator {
                 modes,
                 lanes,
                 rows,
+                interrupted,
                 loopback,
                 misc,
                 report,

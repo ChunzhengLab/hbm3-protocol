@@ -56,6 +56,10 @@ def generate(name, dqss, until):
         for prefix, bits in (("R", row), ("C", column)):
             for lane, bit in enumerate(bits):
                 drive(at - 20_000, f"{prefix}{lane}", bit)
+        # Tables 30/31 note 2: APAR (and ARFU, REF:1991) stay valid even with
+        # CA parity disabled.
+        drive(at - 20_000, "ARFU", False)
+        drive(at - 20_000, "APAR", False)
         drive(at, "CK_t", half % 2 == 0)
         drive(at, "CK_c", half % 2 != 0)
     for pc in range(2):

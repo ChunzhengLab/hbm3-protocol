@@ -55,10 +55,17 @@ impl Simulator {
                 "only BYPASS or DEVICE_ID may precede the all-channel CHANNEL_DISABLE".into(),
             );
         }
+        // Any other loaded instruction, including a single-channel
+        // CHANNEL_DISABLE, ends the eligibility. The all-channel form itself
+        // does not (reloading it adds no other instruction; project reading).
         if load
             && !matches!(
                 after.instruction,
-                Instruction::Bypass | Instruction::DeviceId { .. } | Instruction::ChannelDisable { .. }
+                Instruction::Bypass
+                    | Instruction::DeviceId { .. }
+                    | Instruction::ChannelDisable {
+                        channel_select: 0x1f
+                    }
             )
         {
             prepared.non_bypass_loaded = true;

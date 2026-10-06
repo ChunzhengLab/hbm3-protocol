@@ -255,6 +255,13 @@ pub struct LaneRepairState {
     pub reset_required: bool,
     /// Bumped whenever `shadow` changes, so pin routing can re-resolve.
     pub version: u64,
+    /// The WRST_n reset that interrupted a lane repair: the shadow no longer
+    /// certifies the routing. A chip reset reloads it from `hard`, which
+    /// keeps it unknown only if `hard_unknown` is set.
+    pub routing_unknown: Option<FactRef>,
+    /// The WRST_n reset that interrupted tHLREP: the fuse image is unknown
+    /// and stays so across resets and power cycles (section 6.7).
+    pub hard_unknown: Option<FactRef>,
 }
 impl LaneRepairState {
     pub fn mapping(&self) -> LaneMapping {
@@ -274,6 +281,24 @@ impl LaneRepairState {
         {
             self.hard = self.hard.merged(&pending.vector);
         }
+    }
+    /// WRST_n LOW at `at` before tSLREP/tHLREP elapsed (Table 134 notes
+    /// 17/18; Table 106): the reset executes, the repair never completes and
+    /// its routing (and, for hard, its fuses) is unknown. Model policy; the
+    /// standard does not define the device after the violation.
+    pub(crate) fn interrupt(&mut self, at: SimTime, reset: &FactRef) -> Option<PendingRepair> {
+        let pending = self.pending.take_if(|p| at < p.until)?;
+        self.routing_unknown = Some(reset.clone());
+        if pending.kind == RepairKind::Hard {
+            self.hard_unknown = Some(reset.clone());
+        }
+        Some(pending)
+    }
+    /// A chip reset copies the fuse image into the shadow (section 13.5.15).
+    pub(crate) fn reload_shadow(&mut self) {
+        let hard = self.hard;
+        self.set_shadow(hard);
+        self.routing_unknown = self.hard_unknown.clone();
     }
     pub(crate) fn set_shadow(&mut self, shadow: LaneVector) {
         if self.shadow != shadow {

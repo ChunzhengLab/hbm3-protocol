@@ -21,6 +21,7 @@ pub(crate) fn events(
     command: &Command,
     activation: u64,
     targets: &[BankKey],
+    dword_loopback: bool,
 ) -> Result<Vec<TimingEvent>> {
     let kind = match command {
         Command::Activate { .. } => K::Activate,
@@ -76,6 +77,7 @@ pub(crate) fn events(
                 pc: b.pc,
                 sid: b.sid,
                 bank: b.bank,
+                dword_loopback: dword_loopback && matches!(kind, K::ReadStart | K::WriteStart),
             },
         })
         .collect())
@@ -253,7 +255,7 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                     Timing::CcdReadSid,
                     K::ReadStart,
                     K::ReadStart,
-                    R::DifferentSid,
+                    R::DifferentSidOutsideDwordLoopback,
                 )?);
             }
             rules.push(faw(c, vec![K::Activate])?);

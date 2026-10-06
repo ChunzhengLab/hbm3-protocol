@@ -1628,3 +1628,70 @@ fn missing_final_write_ui_cannot_leave_register_misr_fully_known() {
         assert_ne!(w.known, MASK40);
     }
 }
+
+/// Table 93 note 17: tCCDR does not apply to DWORD MISR operations when DWORD
+/// loopback is enabled in MR7. Loopback READs to different SIDs are spaced by
+/// tCCDS only; the same pair as array READs still needs tCCDR.
+#[test]
+fn tccdr_applies_to_array_reads_but_not_to_dword_loopback_reads() {
+    let mut config = cfg(Some("SecondHalf"));
+    config.density_code = "0010".into(); // Table 4: 8-High, SID bit.
+    let mut ccdr = config.timings[&hbm3_model::config::Timing::CcdShort].clone();
+    ccdr.value = 4; // tCCDS (2 nCK) + 2 nCK, within note 17's range.
+    config
+        .timings
+        .insert(hbm3_model::config::Timing::CcdReadSid, ccdr);
+    let sid = |sid: u8| BankKey {
+        pc: 0,
+        sid,
+        bank: 0,
+    };
+    let read = |sid_: u8| Command::Read {
+        bank: sid(sid_),
+        column: 27,
+    };
+    let violated = |s: &Simulator, at: u64, cmd: Command| {
+        s.evaluate(
+            SimTime(at),
+            &CommandInput {
+                id: "probe".into(),
+                command: cmd,
+            },
+        )
+        .unwrap()
+        .decision
+        .timing
+        .violations
+        .iter()
+        .any(|v| v.rule == "CcdReadSid")
+    };
+    // DWORD loopback (LFSR, read direction) in power-down: no ACT needed.
+    let mut c = Core::new(config.clone());
+    c.dword(1, false);
+    let first = (c.t + 40 * NS).div_ceil(NS) * NS;
+    c.send(first, read(0));
+    c.wait(first + NS);
+    assert!(!violated(&c.s, first + 2 * NS, read(1)));
+    c.send(first + 2 * NS, read(1));
+    c.wait(first + 20 * NS);
+    let beats = c
+        .s
+        .drain_observations()
+        .into_iter()
+        .filter(|o| o.kind == "LoopbackReadBeat")
+        .count();
+    assert_eq!(beats, 16, "both loopback READs execute at tCCDS");
+    // Array READs to two SIDs: tCCDS is too early, tCCDR is enough.
+    let mut s = Simulator::new(config.validate().unwrap());
+    for (n, at) in [(0u8, 2 * NS), (1, 4 * NS)] {
+        s.enqueue_batch(batch(at, Command::Activate { bank: sid(n), row: 1 }))
+            .unwrap();
+    }
+    let first = 30 * NS;
+    s.enqueue_batch(batch(first, read(0))).unwrap();
+    // The READ decodes on its second edge.
+    s.run_until(SimTime(first + NS)).unwrap();
+    assert!(violated(&s, first + 2 * NS, read(1)));
+    assert!(violated(&s, first + 3 * NS, read(1)));
+    assert!(!violated(&s, first + 4 * NS, read(1)));
+}

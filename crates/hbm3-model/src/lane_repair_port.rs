@@ -8,8 +8,30 @@ use crate::{
     decision::{Blocker, CommandDecision, DecisionStatus as S, Evidence},
     ieee1500::{Instruction, PortEvent, PortState},
     lane_repair::{LaneRepairState, LaneVector, PendingRepair, RepairKind},
+    response::{InterruptedRepair, RepairInterruption},
 };
 impl Simulator {
+    /// The lane repair a WRST_n LOW at `at` interrupts (Table 134 notes
+    /// 17/18; Table 106), as reported after the reset commits.
+    pub(super) fn wrst_cut_lanes(&self, at: u64) -> Option<RepairInterruption> {
+        let p = self.lane_repair.pending.as_ref().filter(|p| SimTime(at) < p.until)?;
+        let hard = p.kind == RepairKind::Hard;
+        Some(RepairInterruption {
+            repair: if hard {
+                InterruptedRepair::HardLane
+            } else {
+                InterruptedRepair::SoftLane
+            },
+            origin: p.origin.clone(),
+            cancelled_until: p.until,
+            persistent: hard,
+            detail: if hard {
+                "lane fuses unknown; routing unknown after every chip reset".into()
+            } else {
+                "lane routing unknown until a chip reset reloads the fuses".into()
+            },
+        })
+    }
     /// The channel's lane repair state after one port event, or None when
     /// lane repair is not configured. Violations are added to `out`.
     pub(super) fn prepare_wrapper_lanes(
@@ -38,16 +60,23 @@ impl Simulator {
             })
         };
         // Table 134 notes 17/18: tSLREP/tHLREP run from the loading UpdateWR
-        // until the instruction is invalidated (a new WIR or WRST_n).
+        // until the instruction is invalidated (a new WIR or WRST_n). An
+        // early WRST_n (asynchronous, Table 106) executes; a WIR load is
+        // refused.
+        if matches!(event, PortEvent::Reset) {
+            // A repair whose minimum time ends exactly now has completed.
+            next.settle(SimTime(at));
+            next.interrupt(SimTime(at), reference);
+            return Ok(Some(next));
+        }
         if let Some(pending) = &self.lane_repair.pending
             && SimTime(at) < pending.until
             && matches!(
                 event,
-                PortEvent::Reset
-                    | PortEvent::Falling {
-                        select_wir: true,
-                        update: true
-                    }
+                PortEvent::Falling {
+                    select_wir: true,
+                    update: true
+                }
             )
         {
             block(
@@ -171,6 +200,15 @@ impl Simulator {
                         _ => [8, 9],
                     }
                 };
+                if next.hard_unknown.is_some() {
+                    block(
+                        S::Indeterminate,
+                        "lane fuses after WRST_n interruption",
+                        "JESD238B.01 section 13.5.15; Table 134 note 18; Table 106",
+                        None,
+                        "an interrupted hard lane repair left the fuse image unknown".into(),
+                    );
+                }
                 if (0..10).any(|f| vector.0[f] != 0xf && paired(f).iter().any(|g| next.hard.0[*g] != 0xf)) {
                     block(
                         S::Unsupported,

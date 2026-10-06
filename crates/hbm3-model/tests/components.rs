@@ -119,6 +119,7 @@ fn event(id: &str, t: u64, kind: EventKind, pc: u8) -> TimingEvent {
             pc,
             sid: 0,
             bank: 0,
+            dword_loopback: false,
         },
     }
 }

@@ -29,7 +29,7 @@ fn pin_cli_replays_deterministically_and_exports_vcd() {
     assert_eq!(rows[0]["input_mode"], "pins");
     assert_eq!(
         rows[0]["provenance"]["input_sha256"],
-        "aae25f635926494490cd05d5e46dc27ec7cfe6e8fdf85cbf699f8d111a22e9bf"
+        "f1f4479c65fd6b3c9cd9f7a4ac9a4aa5f1c2140aa6f4e48d4c66cc307ad6eca6"
     );
     assert_eq!(rows.last().unwrap()["success"], true);
     assert_eq!(rows.last().unwrap()["confirmed_until"], 41_000_000u64);

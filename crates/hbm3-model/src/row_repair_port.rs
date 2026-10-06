@@ -8,6 +8,7 @@ use crate::{
     contracts::{FactRef, RuleRef, Scope},
     decision::{Blocker, CommandDecision, DecisionStatus as S, Evidence},
     ieee1500::{DestructiveAccess, Instruction, PortEvent, PortState},
+    response::{InterruptedRepair, RepairInterruption},
     row_repair::{
         PendingRowRepair, RepairVector, RowGroup, RowRepairKind, RowRepairState, SelfRepairRun,
         SoftRepair,
@@ -17,6 +18,8 @@ use crate::{
 pub(super) struct PreparedRows {
     pub state: RowRepairState,
     pub invalidate: Vec<(RowGroup, &'static str)>,
+    /// Repairs WRST_n LOW interrupted; reported after the reset commits.
+    pub interrupted: Vec<RepairInterruption>,
 }
 impl Simulator {
     /// A bank that is not in the idle state at protocol time `at`: open
@@ -113,11 +116,54 @@ impl Simulator {
                 update: true
             }
         );
-        let invalidates = loads || matches!(event, PortEvent::Reset);
         // Table 134 notes 9/10: tSREP/tHREP run until the instruction is
-        // invalidated (a new WIR or WRST_n).
+        // invalidated (a new WIR or WRST_n). WRST_n is asynchronous (Table
+        // 106): it cannot be refused, so an early one executes and leaves
+        // the repair's outcome unknown; a new WIR load is refused.
+        if matches!(event, PortEvent::Reset) {
+            // A repair whose minimum time ends exactly now has completed.
+            next.settle(SimTime(at));
+            let cut = next.interrupt(SimTime(at));
+            invalidate.extend(cut.groups.iter().map(|g| (*g, "repair interrupted by WRST_n")));
+            let mut interrupted: Vec<_> = cut
+                .repairs
+                .into_iter()
+                .map(|p| {
+                    let hard = p.kind == RowRepairKind::Hard;
+                    RepairInterruption {
+                        repair: if hard {
+                            InterruptedRepair::HardRow
+                        } else {
+                            InterruptedRepair::SoftRow
+                        },
+                        origin: p.origin,
+                        cancelled_until: p.until,
+                        persistent: hard,
+                        detail: match (p.hard, p.soft) {
+                            (Some(g), _) => format!("fuses of {g:?} unknown; bank resources unknown"),
+                            (None, Some(g)) => format!("soft mapping of {g:?} unknown until RESET_n"),
+                            (None, None) => "no repair mapping was changed".into(),
+                        },
+                    }
+                })
+                .collect();
+            if let Some((origin, until)) = cut.self_repair {
+                interrupted.push(RepairInterruption {
+                    repair: InterruptedRepair::SelfRepair,
+                    origin,
+                    cancelled_until: until,
+                    persistent: true,
+                    detail: "SR_PROGRESS and the SID's result unknown; repaired rows and shared resources unknown".into(),
+                });
+            }
+            return Ok(Some(PreparedRows {
+                state: next,
+                invalidate,
+                interrupted,
+            }));
+        }
         if let Some(pending) = &self.row_repair.pending
-            && invalidates
+            && loads
             && SimTime(at) < pending.until
         {
             block(
@@ -133,7 +179,7 @@ impl Simulator {
         }
         // Section 6.12: SELF_REP must be kept in the WIR while it runs.
         if let Some(until) = self.row_repair.self_repair_running(SimTime(at))
-            && invalidates
+            && loads
         {
             block(
                 S::NeedsAction,
@@ -162,6 +208,7 @@ impl Simulator {
             return Ok(Some(PreparedRows {
                 state: next,
                 invalidate,
+                interrupted: vec![],
             }));
         }
         let selected = after.selected();
@@ -224,6 +271,7 @@ impl Simulator {
             return Ok(Some(PreparedRows {
                 state: next,
                 invalidate,
+                interrupted: vec![],
             }));
         }
         match after.instruction {
@@ -240,6 +288,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 };
                 if !vector.start {
@@ -247,6 +296,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 }
                 if let Some(pending) = &next.pending {
@@ -294,6 +344,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 }
                 // Table 120 PPR_RA: the vendor's repair granularity.
@@ -314,6 +365,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 };
                 let group = RowGroup {
@@ -321,6 +373,23 @@ impl Simulator {
                     row: vector.row & !u32::from(ignored),
                     ignored,
                 };
+                // An interrupted repair left this bank's mapping or fuses
+                // unknown; no later repair there is certified until the
+                // soft part reverts (RESET_n) — the fuse part never does.
+                if next.repair_unknown(vector.target) {
+                    block(
+                        S::Indeterminate,
+                        "repair state after WRST_n interruption",
+                        "JESD238B.01 Table 134 notes 9/10; Table 106",
+                        None,
+                        format!("{:?}: an interrupted repair left the bank's repair state unknown", vector.target),
+                    );
+                    return Ok(Some(PreparedRows {
+                        state: next,
+                        invalidate,
+                        interrupted: vec![],
+                    }));
+                }
                 let delay = if hard {
                     &config.hard_delay
                 } else {
@@ -399,6 +468,7 @@ impl Simulator {
                     next.pending = Some(PendingRowRepair {
                         kind: RowRepairKind::Hard,
                         hard: Some(group),
+                        soft: None,
                         at: SimTime(at),
                         until,
                         origin: reference.clone(),
@@ -406,6 +476,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 }
                 if vector.undo && vector.lock {
@@ -430,6 +501,7 @@ impl Simulator {
                         return Ok(Some(PreparedRows {
                             state: next,
                             invalidate,
+                            interrupted: vec![],
                         }));
                     };
                     if vector.lock {
@@ -474,6 +546,7 @@ impl Simulator {
                 next.pending = Some(PendingRowRepair {
                     kind: RowRepairKind::Soft,
                     hard: None,
+                    soft: Some(group),
                     at: SimTime(at),
                     until,
                     origin: reference.clone(),
@@ -484,6 +557,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 };
                 let bits = after.shifted_self_repair();
@@ -518,6 +592,7 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 };
                 if let SelfRepairRun::Running {
@@ -558,12 +633,14 @@ impl Simulator {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 }
                 if rep_type == 0 {
                     return Ok(Some(PreparedRows {
                         state: next,
                         invalidate,
+                        interrupted: vec![],
                     }));
                 }
                 if let SelfRepairRun::Cancelled { until } = next.self_repair.run
@@ -595,7 +672,14 @@ impl Simulator {
                         format!("SID{sid} is not present in this stack"),
                     );
                 }
-                if shared != Some(false) && next.soft.iter().any(|r| r.group.bank.sid == sid) {
+                if shared != Some(false)
+                    && next
+                        .soft
+                        .iter()
+                        .map(|r| &r.group)
+                        .chain(&next.soft_unknown)
+                        .any(|g| g.bank.sid == sid)
+                {
                     block(
                         S::Unsupported,
                         "self repair beside soft repairs",
@@ -661,6 +745,7 @@ impl Simulator {
         Ok(Some(PreparedRows {
             state: next,
             invalidate,
+            interrupted: vec![],
         }))
     }
 }

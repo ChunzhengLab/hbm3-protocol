@@ -376,6 +376,10 @@ impl ReadStrobeReceiver {
         }
         Ok(())
     }
+    /// Whether WDQS edges of this train are still owed (its outputs may run on).
+    pub fn owes_edges(&self) -> bool {
+        !self.expected.is_empty()
+    }
     pub fn next_completion(&self) -> Option<SimTime> {
         self.expected
             .first_key_value()

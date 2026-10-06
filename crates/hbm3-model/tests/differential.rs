@@ -986,6 +986,56 @@ fn nonzero_strobe_offsets_keep_logical_results_and_move_read_outputs() {
         );
     }
 }
+/// Table 93 note 18 on the pins: a WRITE may start its WDQS train while the
+/// device still drives the previous READ's RDQS and data (tWDQS2DQ_O 2.3 ns
+/// later); only the READ's own owed WDQS edges exclude it. System tRTW 7
+/// tCK = RU((RL + BL/4 - WL + 0.5) tCK + tWDQS2DQ_O(max)) at RL 6, WL 4.
+#[test]
+fn a_write_train_may_start_during_the_read_output_tail() {
+    let mut config = profile(include_str!("../../../profiles/synthetic.json"));
+    let evidence = |locator: &str| hbm3_model::config::Evidence {
+        kind: hbm3_model::config::EvidenceKind::Synthetic,
+        document: "mechanism-test".into(),
+        locator: locator.into(),
+    };
+    let fs = |value, locator: &str| hbm3_model::config::Parameter {
+        value,
+        unit: hbm3_model::config::Unit::Fs,
+        evidence: evidence(locator),
+    };
+    let od = 2_300_000;
+    config.pin_timing = Some(hbm3_model::config::PinTimingConfig {
+        dqss_fs: 0,
+        dqss_evidence: evidence("controller tDQSS placement"),
+        read_output: fs(od, "tWDQS2DQ_O actual"),
+        read_output_min: fs(1_000_000, "tWDQS2DQ_O min"),
+        read_output_max: fs(2_400_000, "tWDQS2DQ_O max"),
+        read_lane_offsets: Default::default(),
+        read_offsets_evidence: None,
+    });
+    config
+        .timings
+        .get_mut(&hbm3_model::config::Timing::Rtw)
+        .unwrap()
+        .value = 7 * CK;
+    let trace = vec![
+        step(2, Command::Activate { bank: key(0, 0), row: 1 }),
+        step(6, Command::Activate { bank: key(0, 8), row: 3 }),
+        write(16, key(0, 0), 1, 1),
+        step(30, Command::Read { bank: key(0, 0), column: 1 }),
+        write(37, key(0, 8), 3, 3),
+    ];
+    assert_same(&config, &trace, 60 * CK, "WRITE in READ output tail");
+    let (_, mut session, contention) = pin_path(&config, &trace, 60 * CK, 7).unwrap();
+    assert_eq!(contention, 0);
+    // The READ's WDQS edges end at 34 + 19 x 0.25 = 38.75 ns; the WRITE's
+    // train starts at 37 + 3 = 40 ns while RDQS still toggles (until
+    // 38.75 + 2.3 ns).
+    let outputs = session.drain_read_pins();
+    assert!(outputs.iter().any(|(pc, v)| *pc == 0
+        && v.at.0 > 40 * CK
+        && v.pins["RDQS_t"].changed_at == Some(v.at)));
+}
 fn dense_trace() -> Vec<Step> {
     vec![
         step(

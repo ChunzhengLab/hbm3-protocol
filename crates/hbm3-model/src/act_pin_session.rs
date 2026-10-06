@@ -1950,6 +1950,13 @@ impl ActPinSession {
                 Vec<crate::write_strobe::ReceivedWriteParity>,
             >::new();
             for (pc, updates) in data.iter().enumerate() {
+                // Each WDQS edge is adjudicated once: by the READ train while
+                // it owes edges, else by a WRITE train sharing the strobe
+                // during the READ's output tail, else by the READ (extra edge).
+                let read_owes = self.read_receivers[pc]
+                    .as_ref()
+                    .is_some_and(|(_, r)| r.owes_edges());
+                let read_assesses = read_owes || self.write_receivers[pc].is_none();
                 if let Some((id, receiver)) = &mut self.read_receivers[pc] {
                     let wdqs: Vec<_> = updates
                         .iter()
@@ -1957,17 +1964,19 @@ impl ActPinSession {
                         .cloned()
                         .collect();
                     let mut output = receiver.sample_managed(at, &wdqs)?;
-                    if let Some(fault) = self.core.assess_physical_write_edge(
-                        pc as u8,
-                        at,
-                        output.edge,
-                        output.invalid,
-                    )? {
+                    if read_assesses
+                        && let Some(fault) = self.core.assess_physical_write_edge(
+                            pc as u8,
+                            at,
+                            output.edge,
+                            output.invalid,
+                        )?
+                    {
                         let message = fault.message();
                         physical_faults.push((fault, message, pc));
                         output.completed = false;
                         output.events.clear();
-                    } else if let Some(edge) = output.edge {
+                    } else if read_assesses && let Some(edge) = output.edge {
                         self.core.confirm_physical_write_edge(pc as u8, at, edge)?;
                     }
                     for event in output.events {
@@ -2035,16 +2044,18 @@ impl ActPinSession {
                         .cloned()
                         .collect();
                     let mut output = receiver.sample_managed(at, &sampled)?;
-                    if let Some(fault) = self.core.assess_physical_write_edge(
-                        pc as u8,
-                        at,
-                        output.edge,
-                        output.invalid_clock,
-                    )? {
+                    if !read_owes
+                        && let Some(fault) = self.core.assess_physical_write_edge(
+                            pc as u8,
+                            at,
+                            output.edge,
+                            output.invalid_clock,
+                        )?
+                    {
                         let message = fault.message();
                         physical_faults.push((fault, message, pc));
                         output.completed = false;
-                    } else if let Some(edge) = output.edge {
+                    } else if !read_owes && let Some(edge) = output.edge {
                         self.core.confirm_physical_write_edge(pc as u8, at, edge)?;
                     }
                     for beat in output.beats {
@@ -2482,10 +2493,10 @@ impl ActPinSession {
                                     .push(crate::read_pins::ReadPinAction::ResetHistory);
                             }
                             // The WRITE's own WDQS train starts at T + (WL - 1)
-                            // x tCK + tDQSS; a READ whose WDQS edges or device
-                            // outputs (tWDQS2DQ_O later) still run then would
-                            // share the strobe receiver. DQ direction itself is
-                            // judged by bus contention.
+                            // x tCK + tDQSS; a READ still owing WDQS edges then
+                            // would share the strobe. Its device outputs may
+                            // run on (tWDQS2DQ_O later): the drive occupancy in
+                            // the core and bus contention judge the data pins.
                             let first_wdqs = command
                                 .start_rise
                                 .0
@@ -2496,7 +2507,7 @@ impl ActPinSession {
                                 )
                                 .and_then(|t| t.checked_add_signed(config.dqss_fs))
                                 .ok_or("WRITE strobe time overflow")?;
-                            if self.core.physical_read_pending(pc as u8, SimTime(first_wdqs)) {
+                            if self.core.read_wdqs_owed_from(pc as u8, SimTime(first_wdqs)) {
                                 return Err("WRITE overlaps READ strobe train".into());
                             }
                             if let Some(receiver) = &mut self.write_receivers[pc] {

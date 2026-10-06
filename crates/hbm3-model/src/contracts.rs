@@ -980,6 +980,19 @@ impl Ledger {
                     .is_some_and(|p| p.cancellation.is_none() && p.physical_failures.is_empty())
         })
     }
+    /// Whether a READ on `pc` still owes WDQS edges at or after `at`: a WRITE
+    /// train starting at `at` would share them. Device outputs after the last
+    /// owed edge do not count; the bus itself judges their contention.
+    pub fn read_wdqs_owed_from(&self, pc: u8, at: SimTime) -> bool {
+        self.physical_edges.values().any(|e| {
+            e.pc == pc
+                && e.status == Status::Planned
+                && e.at >= at
+                && e.operations
+                    .iter()
+                    .any(|id| self.physical_read.contains_key(id))
+        })
+    }
     pub fn declare_physical_read_edges(
         &mut self,
         declaration: crate::read_strobe::ReadEdgeDeclaration,

@@ -1732,6 +1732,9 @@ impl Simulator {
         self.observations.last_mut().unwrap().at = at;
         Ok(())
     }
+    pub(crate) fn read_wdqs_owed_from(&self, pc: u8, at: SimTime) -> bool {
+        self.contracts.read_wdqs_owed_from(pc, at)
+    }
     /// Whether a READ on a PC still owes WDQS edges or drives device outputs.
     pub(crate) fn physical_read_pending(&self, pc: u8, at: SimTime) -> bool {
         self.contracts.physical_read_pending(pc, at)

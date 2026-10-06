@@ -302,21 +302,32 @@ fn missing_read_wdqs_is_a_typed_common_fault_without_touching_the_array() {
 // drives its outputs; the decision reads the common READ activity fact.
 #[test]
 fn write_during_read_activity_is_rejected_from_common_facts() {
-    let (_, error) = run_columns(
-        true,
-        false,
-        false,
-        &[
-            (40, [true, false, false, false, true, false, false, true]),
-            (41, [false, false, true, true, true, true, true, true]),
-        ],
-    );
-    let (at, error) = error.unwrap();
+    // READ at 12 ns owes WDQS edges 16..20.75 ns. A WRITE at 17 ns would
+    // start its own train at 17 + (WL - 1) = 20 ns, inside them.
+    let write = |half: u64| {
+        run_columns(
+            true,
+            false,
+            false,
+            &[
+                (half, [true, false, false, false, true, false, false, true]),
+                (half + 1, [false, false, true, true, true, true, true, true]),
+            ],
+        )
+        .1
+        .unwrap()
+    };
+    let (at, error) = write(34);
     assert!(
         error.contains("WRITE overlaps READ strobe train"),
         "{error}"
     );
-    assert!(at < 21 * CK);
+    assert!(at < 18 * CK);
+    // At 20 ns its train (from 23 ns) follows the READ's last owed edge; the
+    // common System tRTW (10 tCK) still rejects it. Before Phase 4.4 the
+    // pin path rejected it for any still-planned READ edge, whatever its time.
+    let (_, error) = write(40);
+    assert!(error.contains("Rtw"), "{error}");
 }
 
 /// A4 (SPEC §13.1): each of the 20 WDQS edges a READ owes the device
@@ -460,4 +471,72 @@ fn reset_before_a_deleted_read_wdqs_edge_leaves_no_ghost_fault() {
             }
         }
     }
+}
+
+/// After its last owed WDQS edge a READ still drives outputs tWDQS2DQ_O
+/// (1 ns) later; a further WDQS edge in that tail, with no WRITE train to
+/// own it, is an extra edge of the common ledger, not ignored.
+#[test]
+fn an_extra_wdqs_edge_during_the_read_output_tail_is_a_typed_fault() {
+    use hbm3_model::write_strobe::StrobeFaultKind;
+    let evidence = hbm3_model::config::Evidence {
+        kind: hbm3_model::config::EvidenceKind::Synthetic,
+        document: "mechanism-test".into(),
+        locator: "READ output tail fixture".into(),
+    };
+    let fs = |value| hbm3_model::config::Parameter {
+        value,
+        unit: hbm3_model::config::Unit::Fs,
+        evidence: evidence.clone(),
+    };
+    let mut c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
+    c.pin_timing = Some(hbm3_model::config::PinTimingConfig {
+        dqss_fs: 0,
+        dqss_evidence: evidence.clone(),
+        read_output: fs(CK),
+        read_output_min: fs(CK),
+        read_output_max: fs(CK),
+        read_lane_offsets: Default::default(),
+        read_offsets_evidence: None,
+    });
+    if let Some(pd) = c.power_down.as_mut() {
+        pd.read_tail_cycles.value = 2;
+    }
+    let session = || {
+        ActPinSession::with_data_strobes(
+            c.clone().validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic READ tail fixture".into(),
+        )
+        .unwrap()
+    };
+    let (_, events) = fixture(true, false, false, &[], false);
+    let mut s = session();
+    for (at, drives) in events.clone() {
+        s.advance(SimTime(at), &drives).unwrap();
+    }
+    // Edge 20 (rising) at 21 ns: the READ's RDQS runs until 20.75 + 1 ns.
+    let mut extra = events;
+    let at = 16 * CK + 20 * CK / 4;
+    extra.entry(at).or_default().extend([
+        drive("WDQS1_t".into(), true),
+        drive("WDQS1_c".into(), false),
+    ]);
+    let mut s = session();
+    let mut error = None;
+    for (t, drives) in extra {
+        if let Err(e) = s.advance(SimTime(t), &drives) {
+            error = Some((t, e));
+            break;
+        }
+    }
+    assert_eq!(error.as_ref().map(|e| e.0), Some(at), "{error:?}");
+    let state = s.inspect_core();
+    let read = state.operations.iter().find(|p| !p.is_write()).unwrap();
+    assert!(read
+        .physical_failures
+        .iter()
+        .any(|f| f.kind == StrobeFaultKind::ExtraEdge));
 }

@@ -67,6 +67,10 @@ pub struct CaParity {
     /// (Tables 30/31 note 2) is still sampled and reported.
     #[serde(default)]
     monitor_only: bool,
+    /// AWORD MISR modes re-enable the AWORD buffers and keep the parity
+    /// logic active in power-down/self refresh (section 6.8.2 h, REF:6054).
+    #[serde(default)]
+    aword_loopback: bool,
 }
 impl CaParity {
     pub(crate) fn set_ck(&mut self, ck_fs: u64) -> Result<()> {
@@ -109,6 +113,7 @@ impl CaParity {
             last_cycle: None,
             undefined_until: None,
             monitor_only: false,
+            aword_loopback: false,
         })
     }
     /// APAR valid-level monitor for a channel without CA parity support.
@@ -218,8 +223,17 @@ impl CaParity {
         *self = next;
         Ok(report)
     }
+    /// Enter or leave the AWORD MISR modes (section 6.8.2 h): parity checks
+    /// every CK cycle whatever the low-power state; leaving drops a half
+    /// cycle left behind.
+    pub(crate) fn set_aword_loopback(&mut self, active: bool) {
+        if self.aword_loopback != active {
+            self.rising = None;
+        }
+        self.aword_loopback = active;
+    }
     fn apply_frame(&mut self, frame: SampleFrame) -> Result<Option<CaParityReport>> {
-        if self.suspended {
+        if self.suspended && !self.aword_loopback {
             return Ok(None);
         }
         if frame.edge == Edge::Rising {
@@ -275,7 +289,8 @@ impl CaParity {
         }
         // Checking is suspended, but the requirement is the host's; an
         // incorrect or unknown parity is an input violation, not an AERR.
-        let requirement_only = self.check_off.is_some_and(|off| cycle >= off);
+        let requirement_only =
+            !self.aword_loopback && self.check_off.is_some_and(|off| cycle >= off);
         if requirement_only && value != Logic::Zero {
             return Err(format!(
                 "PDE/CNOP must carry correct CA parity through tCPDED (cycle {} fs, parity {value:?}); sections 6.3.4.1/2",

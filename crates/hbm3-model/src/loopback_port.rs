@@ -159,15 +159,6 @@ impl Simulator {
                             "initialization-time AWORD loopback is not modeled".into(),
                         );
                     }
-                    if self.registers.read(0)?.is_some_and(|mr0| mr0 & 0x40 != 0) {
-                        block(
-                            S::Unsupported,
-                            "AWORD MISR with CA parity",
-                            "JESD238B.01 section 6.8.2 h",
-                            None,
-                            "CA parity checking during the AWORD MISR modes is not modeled".into(),
-                        );
-                    }
                     if self.lifecycle.state() == crate::lifecycle::InitState::Ready && !low_power {
                         block(
                             S::NeedsAction,

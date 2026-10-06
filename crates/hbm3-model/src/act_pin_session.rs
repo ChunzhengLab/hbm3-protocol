@@ -174,10 +174,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE36\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE37\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE36\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE37\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -2137,6 +2137,14 @@ impl ActPinSession {
                 // input buffers and disable command decode; each CK cycle's
                 // logical samples (after lane repair) feed the AWORD MISR.
                 if self.core.loopback().aword_config.enabled {
+                    // Section 6.8.2 h: CA parity stays active over the same
+                    // samples (APAR is checked, not part of the MISR).
+                    if let Some(ca) = &mut self.ca_parity {
+                        ca.set_aword_loopback(true);
+                        if let Some(report) = ca.push(frame.clone())? {
+                            self.ca_reports.push(report);
+                        }
+                    }
                     let lane = |name: &str| -> crate::pins::Logic {
                         let index = match name {
                             "ARFU" => Some(18),
@@ -2173,6 +2181,9 @@ impl ActPinSession {
                     continue;
                 }
                 self.aword_rise = None;
+                if let Some(ca) = &mut self.ca_parity {
+                    ca.set_aword_loopback(false);
+                }
                 if !self.initialization.mission() {
                     let static_wdqs = self.data_buses.iter().all(|bus| {
                         bus.inspect("WDQS_t")

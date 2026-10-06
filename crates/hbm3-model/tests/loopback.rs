@@ -1565,51 +1565,38 @@ fn parity_wrapper_config() -> Config {
 }
 
 #[test]
-fn aword_with_ca_parity_is_an_explicit_support_limit() {
-    // §6.8.2(h) L6048: parity evaluation is active if MR0 enables it.
-    // SPEC §2 does not yet implement it in AWORD modes; reject the
-    // combination as Unsupported instead of silently accepting unchecked CA.
+fn aword_with_ca_parity_enabled_first_is_accepted() {
+    // §6.8.2(h) REF:6054: the parity evaluation stays active in the AWORD
+    // MISR modes when MR0 enables it (formerly an Unsupported support
+    // limit; the pin-level check is in tests/pin_loopback.rs).
     let mut base = Core::new(parity_wrapper_config());
     base.mrs(0, 0x43);
     base.send(base.t + 20 * NS, Command::PowerDownEnter);
     base.wait(base.t + 30 * NS);
-    let mut prior = base.fork();
-    prior.load(0x0d);
-    prior.shift(&bits(4, 8));
-    prior.reject(
-        prior.t + 1,
-        Command::TestPort {
-            event: update(false),
-        },
-        DecisionStatus::Unsupported,
-        "CA parity",
-    );
+    base.program(0x0d, 4, 8);
+    base.wait(base.t + CMISR);
+    assert!(base.s.loopback().aword_config.enabled);
+    assert_eq!(base.s.mode_register(0).unwrap(), Some(0x43));
 }
 
 #[test]
-fn wrapper_cannot_enable_capar_while_aword_is_enabled() {
-    // §6.8.2(h) L6048 requires active parity when enabled. SPEC §2
-    // excludes this combination in either programming order.
+fn wrapper_may_enable_capar_while_aword_is_enabled() {
+    // Reverse order: enable AWORD with CAPAR=0, then CAPAR=1 by WSP
+    // (ordinary MRS cannot be decoded while AWORD is enabled).
     let mut base = Core::new(parity_wrapper_config());
     base.mrs(0, 3);
     base.send(base.t + 20 * NS, Command::PowerDownEnter);
     base.wait(base.t + 30 * NS);
-    // Reverse order: enable AWORD with CAPAR=0, then request CAPAR=1 by
-    // WSP (ordinary MRS cannot be decoded while AWORD is enabled).
     prepare_modes(&mut base, 3, 0);
     base.port(update(false));
     base.wait(base.t + 7 * NS);
     base.program(0x0d, 4, 8);
     base.wait(base.t + CMISR);
     prepare_modes(&mut base, 0x43, 0);
-    base.reject(
-        base.t + 1,
-        Command::TestPort {
-            event: update(false),
-        },
-        DecisionStatus::Unsupported,
-        "CA parity",
-    );
+    base.port(update(false));
+    base.wait(base.t + 20 * NS);
+    assert!(base.s.loopback().aword_config.enabled);
+    assert_eq!(base.s.mode_register(0).unwrap(), Some(0x43));
 }
 
 #[test]

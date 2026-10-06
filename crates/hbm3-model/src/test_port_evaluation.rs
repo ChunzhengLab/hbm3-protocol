@@ -123,24 +123,6 @@ impl Simulator {
                 detail: "the AWORD MISR modes are enabled".into(),
             });
         }
-        if self.loopback.aword_config.enabled
-            && modes
-                .as_ref()
-                .and_then(|p| p.registers.as_ref())
-                .is_some_and(|r| r.read(0).ok().flatten().is_some_and(|mr0| mr0 & 0x40 != 0))
-        {
-            decision.coverage.unsupported_command = true;
-            decision.blockers.push(Blocker {
-                facts: vec![],
-                status: S::Unsupported,
-                scope: Scope::Channel,
-                rule: RuleRef::new("AWORD MISR with CA parity", "JESD238B.01 section 6.8.2 h"),
-                at: SimTime(at),
-                conditional_earliest_start: None,
-                evidence: Evidence::References(vec![Cause::Fact(self.test_port.evidence_ref())]),
-                detail: "CA parity checking during the AWORD MISR modes is not modeled".into(),
-            });
-        }
         if let Some(prepared) = &mut modes {
             for fact in &mut prepared.control_facts {
                 fact.input =

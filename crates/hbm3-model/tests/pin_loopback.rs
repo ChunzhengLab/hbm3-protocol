@@ -350,3 +350,140 @@ fn dpar_is_unspecified_outside_lfsr_and_register_reads() {
     let p = &pins.iter().find(|(pc, v)| *pc == 0 && v.at == SimTime(at)).unwrap().1.pins;
     assert_eq!(p["DPAR"].value, Logic::X);
 }
+
+/// IEEE1500 serial port driven on the pins (as in tests/loopback.rs).
+struct Wire {
+    e: Events,
+    r: u64,
+}
+impl Wire {
+    fn cycle(&mut self, wir: bool, input: Option<Logic>, update: bool) -> u64 {
+        let r = self.r;
+        for (p, v) in [
+            ("SelectWIR", bit(wir)),
+            ("WSI", input.unwrap_or(Logic::Zero)),
+            ("ShiftWR", bit(input.is_some())),
+            ("CaptureWR", Logic::Zero),
+        ] {
+            drive(&mut self.e, r - 2 * NS, p, v);
+        }
+        drive(&mut self.e, r, "WRCK", Logic::One);
+        drive(&mut self.e, r + 600_000, "ShiftWR", Logic::Zero);
+        if update {
+            drive(&mut self.e, r + 8 * NS, "UpdateWR", Logic::One);
+            drive(&mut self.e, r + 10 * NS + 600_000, "UpdateWR", Logic::Zero);
+        }
+        drive(&mut self.e, r + 10 * NS, "WRCK", Logic::Zero);
+        self.r += 20 * NS;
+        r + 10 * NS
+    }
+    fn program(&mut self, op: u16, v: u64, n: usize) -> u64 {
+        self.cycle(true, None, false);
+        for i in 0..13 {
+            self.cycle(true, Some(bit(op >> i & 1 != 0)), false);
+        }
+        self.cycle(true, None, true);
+        self.cycle(false, None, false);
+        for i in 0..n {
+            self.cycle(false, Some(bit(v >> i & 1 != 0)), false);
+        }
+        self.cycle(false, None, true)
+    }
+}
+/// CAPAR on (MR0 at 10 ns), PDE at 30 ns held 12 cycles, CK stopped LOW
+/// from 45 ns with the rows (R0 included) LOW; the WSP port initialized
+/// (tWINIT1). Returns the session, the port wire and tPARAC.
+fn aword_setup(ck_runs_on: bool) -> (ActPinSession, Wire, u64) {
+    let mut c = cfg();
+    let power: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-power.json")).unwrap();
+    c.ca_parity = power.ca_parity;
+    c.features.push("ca_parity".into());
+    let tparac = c.ca_parity.as_ref().unwrap().report_delay.value;
+    let s = ActPinSession::with_data_strobes(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic pin AWORD parity fixture".into(),
+    )
+    .unwrap();
+    let mut w = Wire { e: Events::new(), r: 300 * NS };
+    for (p, v) in [
+        ("CK_t", false), ("CK_c", true), ("RESET_n", true), ("WRST_n", false),
+        ("WRCK", false), ("SelectWIR", false), ("CaptureWR", false), ("ShiftWR", false),
+        ("UpdateWR", false), ("WSI", false), ("WDQS0_t", false), ("WDQS0_c", true),
+        ("WDQS1_t", false), ("WDQS1_c", true), ("ARFU", false), ("APAR", false),
+    ] {
+        drive(&mut w.e, 0, p, bit(v));
+    }
+    drive(&mut w.e, 150 * NS, "WRST_n", Logic::One);
+    let last = if ck_runs_on { 2 * 1200 } else { 90 };
+    for half in 2..last {
+        let at = half * NS / 2;
+        let cycle = half / 2;
+        let rising = half % 2 == 0;
+        let row: [bool; 10] = if (30..42).contains(&cycle) {
+            std::array::from_fn(|i| i != 0 && i != 2)
+        } else if cycle >= 42 {
+            [false; 10]
+        } else {
+            [true; 10]
+        };
+        let col = if cycle == 10 { mrs(0, 0x40)[usize::from(!rising)] } else { [true; 8] };
+        let mut ones = row.iter().filter(|b| **b).count() + col.iter().filter(|b| **b).count();
+        for (i, b) in row.iter().enumerate() {
+            drive(&mut w.e, at - 20_000, format!("R{i}"), bit(*b));
+        }
+        for (i, b) in col.iter().enumerate() {
+            drive(&mut w.e, at - 20_000, format!("C{i}"), bit(*b));
+        }
+        ones %= 2;
+        drive(&mut w.e, at - 20_000, "APAR", bit(ones == 1 && cycle < 42));
+        drive(&mut w.e, at, "CK_t", bit(rising));
+        drive(&mut w.e, at, "CK_c", bit(!rising));
+    }
+    for _ in 0..3 {
+        w.cycle(false, None, false);
+    }
+    (s, w, tparac)
+}
+/// Section 6.8.2 b/h (REF:5988, 6054): with CAPAR on, PDE, CK stopped and
+/// the AWORD MISR modes enabled, the CA parity logic stays active: an odd
+/// CA cycle among the MISR test cycles is checked and AERR follows tPARAC
+/// (the profile's 2 nCK + analog part), even though the device is in
+/// power-down; the even cycles report nothing.
+#[test]
+fn aword_misr_cycles_keep_ca_parity_checking_in_power_down() {
+    let (mut s, mut w, tparac) = aword_setup(false);
+    // AWORD MISR enable (Preset), then MISR mode.
+    w.program(0x0d, 4, 8);
+    let valid = w.program(0x0d, 4 | 3, 8) + 40 * NS;
+    let start = (valid + 20 * NS).div_ceil(NS) * NS;
+    for i in 0..8 {
+        drive(&mut w.e, start - 3 * NS, format!("C{i}"), Logic::Zero);
+    }
+    for cycle in 0..3u64 {
+        let r = start + cycle * NS;
+        // Cycle 1 drives R1 HIGH on its rising edge: odd CA parity.
+        drive(&mut w.e, r - 20_000, "R1", bit(cycle == 1));
+        drive(&mut w.e, r, "CK_t", Logic::One);
+        drive(&mut w.e, r, "CK_c", Logic::Zero);
+        drive(&mut w.e, r + NS / 2 - 20_000, "R1", Logic::Zero);
+        drive(&mut w.e, r + NS / 2, "CK_t", Logic::Zero);
+        drive(&mut w.e, r + NS / 2, "CK_c", Logic::One);
+    }
+    let end = start + 3 * NS + tparac + 4 * NS;
+    run(&mut s, &w.e, end).unwrap();
+    let reports: Vec<_> = s
+        .drain_ca_reports()
+        .into_iter()
+        .filter(|r| r.cycle.0 >= start)
+        .collect();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let r = &reports[0];
+    assert_eq!(r.cycle, SimTime(start + NS));
+    assert_eq!(r.value, Logic::One);
+    assert!(r.checked);
+    assert_eq!(r.output_from, Some(SimTime(start + NS + tparac)));
+    assert!(s.inspect_core().power_down);
+}

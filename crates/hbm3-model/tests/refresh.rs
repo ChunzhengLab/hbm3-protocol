@@ -357,7 +357,7 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
         r.map_or((0, Some(0)), |r| (r.mask, r.generation))
     };
     let mut at = 10;
-    let mut step = |s: &mut Simulator, at: u64, b: u8| {
+    let step = |s: &mut Simulator, at: u64, b: u8| {
         issue(s, at, &format!("refpb-{at}"), Command::RefreshBank { bank: bank(0, 0, b) });
         s.run_until(SimTime(at * CK)).unwrap();
     };

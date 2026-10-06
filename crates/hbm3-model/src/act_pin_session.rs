@@ -300,13 +300,10 @@ impl ActPinSession {
             .as_ref()
             .and_then(|ca| ca.at(ck, ck))
             .ok_or("pin sessions require the profile's ca_input (Table 92 tIS/tIH/tCIPW)")?;
-        // The protocol frontier trails input by the longest CA confirmation
-        // of any declared period, so a later period never confirms early.
+        // The protocol frontier trails input by the current period's CA
+        // confirmation (rebound with the period, never moving backwards).
         let ca_config = config.raw().ca_input.as_ref().expect("checked above");
-        let confirm = std::iter::once(ca.confirmation())
-            .chain(ca_config.periods.iter().filter_map(|p| ca_config.at(ck, p.period_fs)).map(|t| t.confirmation()))
-            .max()
-            .unwrap_or(ca.hold);
+        let confirm = ca.confirmation();
         if (setup.0, hold.0) != (ca.setup, ca.hold) {
             return Err(format!(
                 "pin input setup/hold {}/{} fs differ from the profile's CA tIS/tIH {}/{} fs (Table 92)",
@@ -682,6 +679,11 @@ impl ActPinSession {
             .set_timing(timing.map(|t| {
                 (SimDuration(t.setup), SimDuration(t.hold), SimDuration(t.pulse_width))
             }));
+        // Earlier-period samples have confirmed before a new period is
+        // learned; the frontier itself never moves back (see `confirmed`).
+        if let Some(t) = timing {
+            self.hold = SimDuration(t.confirmation());
+        }
         self.assembler.set_half_period(half)?;
         if let Some(column) = &mut self.column {
             column.set_half_period(half)?;
@@ -2575,7 +2577,11 @@ impl ActPinSession {
                 // Revisit after preceding input windows close, before deciding
                 // whether a wrapper effect has cancelled this physical tail.
             }
-            if let Some(mut confirmed) = at.0.checked_sub(self.hold.0) {
+            if let Some(mut confirmed) = at
+                .0
+                .checked_sub(self.hold.0)
+                .map(|c| c.max(self.confirmed_until.map_or(0, |t| t.0)))
+            {
                 for (fault, _, _) in &physical_faults {
                     if let Some(expected) = fault.expected_at {
                         confirmed = confirmed.min(expected.0.saturating_sub(1));

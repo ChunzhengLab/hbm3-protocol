@@ -616,6 +616,48 @@ mod pins {
         run(&mut session(), events).unwrap();
     }
 
+    /// After the change the new period's own tIS/tIH bind the samples: the
+    /// fixture drives CA 20 ps before each edge, exactly a declared 2 ns tIS
+    /// of 20 ps, and one fs more fails. The frontier waits for the longest
+    /// declared confirmation, so the later run still confirms in order.
+    #[test]
+    fn the_new_period_binds_its_own_ca_input_timing() {
+        let (restart, t) = (71 * NS, 2 * NS);
+        let refab = (
+            24 + 10 + 2 * 25,
+            [
+                true, true, false, false, false, false, false, false, false, false,
+            ],
+        );
+        let events = wave(true, &edges(restart, t, 120), 24 + 10, &[refab]);
+        for (setup, ok) in [(20_000, true), (20_001, false)] {
+            let mut c = config();
+            let entry = c
+                .ca_input
+                .as_mut()
+                .unwrap()
+                .periods
+                .iter_mut()
+                .find(|p| p.period_fs == t)
+                .unwrap();
+            entry.setup.value = setup;
+            entry.hold.value = 50_000;
+            entry.pulse_width.value = setup + 50_000;
+            let mut s = ActPinSession::with_data_strobes(
+                c.validate().unwrap(),
+                SimDuration(10_000),
+                SimDuration(10_000),
+                "synthetic clock epoch fixture; sections 6.3.4.1/2, 6.5".into(),
+            )
+            .unwrap();
+            let result = run(&mut s, events.clone());
+            assert_eq!(result.is_ok(), ok, "{setup}: {result:?}");
+            if ok {
+                assert_eq!(exits(&mut s), vec![SimTime(restart + 5 * t)]);
+            }
+        }
+    }
+
     fn half_edges(from: u64, period: u64, count: u64, first_rising: bool) -> Vec<(u64, bool)> {
         (0..count)
             .map(|j| (from + j * period / 2, (j % 2 == 0) == first_rising))

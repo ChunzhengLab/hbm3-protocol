@@ -306,7 +306,10 @@ impl CaInputConfig {
     }
     fn validate(&self, c: &Config) -> Result<()> {
         let mut seen = std::collections::BTreeSet::new();
-        let entries = std::iter::once((c.ck_period_fs, &self.setup, &self.hold, &self.pulse_width))
+        // The top level belongs to the profile's own period, also after a
+        // clock epoch moved `ck_period_fs`.
+        let own = c.profile_ck_fs.unwrap_or(c.ck_period_fs);
+        let entries = std::iter::once((own, &self.setup, &self.hold, &self.pulse_width))
             .chain(self.periods.iter().map(|p| (p.period_fs, &p.setup, &p.hold, &p.pulse_width)));
         for (period, setup, hold, width) in entries {
             for p in [setup, hold, width] {
@@ -315,7 +318,7 @@ impl CaInputConfig {
                     return Err("ca_input: tIS/tIH/tCIPW are positive fs values (Table 92)".into());
                 }
             }
-            let declared = period == c.ck_period_fs
+            let declared = period == own
                 || c.clock_epochs.as_ref().is_some_and(|e| e.periods_fs.contains(&period));
             let timing = CaTiming {
                 setup: setup.value,
@@ -326,8 +329,7 @@ impl CaInputConfig {
             // confirmed before the next edge's setup window opens.
             // The same period may be listed twice (a profile whose own period
             // is also an epoch entry) only with the same values.
-            let repeated = !seen.insert(period)
-                && self.at(c.ck_period_fs, period) != Some(timing);
+            let repeated = !seen.insert(period) && self.at(own, period) != Some(timing);
             if !declared
                 || repeated
                 || timing.setup.saturating_add(timing.confirmation()) >= period / 2

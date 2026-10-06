@@ -274,6 +274,39 @@ mod window {
         assert_eq!(drive(&mut restored, after).unwrap_err(), continuous);
     }
     #[test]
+    fn lanes_of_one_frame_confirm_together_whatever_their_level_starts() {
+        // R5 settled long before edge 4, C5 exactly tIS before it: the frame
+        // waits for C5's tCIPW and both decode as RNOP/CNOP on time.
+        let mut e = base(16);
+        let edge = NS + 4 * NS / 2;
+        e.entry(edge - 300_000).or_default().push(level("R5", false));
+        e.entry(edge - TIS).or_default().push(level("C5", false));
+        e.entry(edge - TIS + TCIPW).or_default().push(level("C5", true));
+        run_wide(e).unwrap();
+    }
+    #[test]
+    fn a_reset_ends_a_pending_pulse_check_without_reviving_it() {
+        // RESET_n LOW at 20 ps after edge 4 truncates the pending sample: the
+        // later early end of R5's level is no violation (section 4.3, inputs
+        // are don't care in reset).
+        let mut c = super::wide_pulse(super::config_mrs());
+        c.startup = hbm3_model::config::Startup::Preinitialized;
+        c.wsp = None;
+        c.features.retain(|f| f != "mbist");
+        let edge = NS + 4 * NS / 2;
+        let mut e = pulse(-(TIS as i64), 50_000);
+        let mut start = e.remove(&0).unwrap();
+        start.push(level("RESET_n", true));
+        e.insert(0, start);
+        e.entry(edge + 20_000).or_default().push(level("RESET_n", false));
+        let mut s = session(c.clone(), TIS, TIH).unwrap();
+        drive(&mut s, e.clone()).unwrap();
+        // Without the reset the same waveform fails.
+        e.get_mut(&(edge + 20_000)).unwrap().retain(|d| d.pin != "RESET_n");
+        let mut s = session(c, TIS, TIH).unwrap();
+        assert!(drive(&mut s, e).is_err());
+    }
+    #[test]
     fn apar_window_faults_are_reported_not_decoded() {
         // Without CA parity support APAR is monitored for a valid level
         // (Tables 30/31 note 2): a window fault is reported, commands go on.
@@ -294,6 +327,9 @@ mod window {
 fn wide_pulse(mut c: Config) -> Config {
     c.ca_input.as_mut().unwrap().pulse_width.value = 100_000;
     c
+}
+fn config_mrs() -> Config {
+    serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap()
 }
 fn config_power_down() -> Config {
     serde_json::from_str(include_str!("../../../profiles/synthetic-power-down.json")).unwrap()

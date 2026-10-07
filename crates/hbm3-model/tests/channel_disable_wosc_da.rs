@@ -1693,7 +1693,9 @@ fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
     shared_at(&mut stack, NS, vec![d("DA0", Logic::One)]).unwrap();
     assert!(stack.da_selected());
     let port = stack.channel(0).unwrap().inspect_core().test_port;
-    assert_eq!(stack.wso(0), Logic::Zero);
+    // A valid level, but which one the standard leaves open: not certified.
+    assert_eq!(stack.wso(0), Logic::X);
+    assert_eq!(stack.wso(3), Logic::Zero, "an unavailable channel stays LOW");
     assert_eq!(stack.temp(), [Logic::X, Logic::X]);
     assert_eq!(stack.cattrip(), Logic::X);
     // WSP activity is Don't Care: no sampling, no violation, no effect.

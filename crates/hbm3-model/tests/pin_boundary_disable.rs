@@ -204,11 +204,13 @@ fn figure7_disable_extest_da_and_reenable_compose_on_one_stack() {
         );
     }
     assert_eq!(j.s.facts(), restored.s.facts());
-    // DA session (tINIT1 long passed): every WSO LOW, TEMP/CATTRIP invalid.
+    // DA session (tINIT1 long passed): an available channel's WSO is a
+    // valid level the standard leaves open (X); the unavailable channel c
+    // keeps its LOW; TEMP/CATTRIP invalid.
     let t = u + CHDIS + 10 * NS;
     j.step(t, vec![d("DA0", Logic::One)], vec![]);
-    for c in [0, 1, 2] {
-        assert_eq!(j.s.wso(c), Logic::Zero);
+    for (c, wso) in [(0, Logic::X), (1, Logic::X), (2, Logic::Zero)] {
+        assert_eq!(j.s.wso(c), wso, "channel {c}");
     }
     assert_eq!(j.s.cattrip(), Logic::X);
     j.step(t + NS, vec![d("DA0", Logic::Z)], vec![]);

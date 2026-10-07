@@ -186,11 +186,12 @@ impl PinStack {
         std::mem::take(&mut self.observations)
     }
     /// Per-channel WSO (section 13.2.3); an unavailable channel drives LOW.
-    /// While the DA test port is selected the IEEE1500 port is disabled;
-    /// WSO must still be a valid level, and this realization drives LOW.
+    /// While the DA test port is selected the IEEE1500 port is disabled:
+    /// WSO stays a valid level, but the standard does not say which, so an
+    /// available channel's WSO is X (unknown, not certified).
     pub fn wso(&self, channel: u8) -> Logic {
-        if self.da_selected.is_some() {
-            return Logic::Zero;
+        if self.da_selected.is_some() && self.channels.contains_key(&channel) {
+            return Logic::X;
         }
         // A faulted channel's wrapper is no longer evaluated (model unknown).
         if self.faulted.contains_key(&channel) {

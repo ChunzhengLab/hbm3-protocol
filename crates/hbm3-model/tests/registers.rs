@@ -408,3 +408,27 @@ fn ma4_and_test_mode_are_unsupported_without_committing_registers() {
     assert!(run.run_until(SimTime(11 * CK)).is_err());
     assert_eq!(run.mode_register(0).unwrap(), s.mode_register(0).unwrap());
 }
+#[test]
+fn mr13_is_rfu_zero_programs_and_any_one_is_reserved() {
+    // Table 25 (REF:1697-1708): MR13 OP[7:0] RFU. A zero MRS is accepted
+    // with no effect; a one in any RFU bit is refused atomically. MR14/15
+    // (Tables 26/27): every VREF code is legal, only OP7/OP0 must be zero.
+    let mut s = Simulator::new(config().validate().unwrap());
+    issue(&mut s, 0, "mr13-0", Command::ModeRegisterSet { address: 13, value: 0 });
+    s.run_until(SimTime(CK)).unwrap();
+    assert_eq!(s.mode_register(13).unwrap(), Some(0));
+    for (address, value) in [(14, 0x7e), (15, 0x00), (15, 0x02)] {
+        let mut s = Simulator::new(config().validate().unwrap());
+        issue(&mut s, 0, "vref", Command::ModeRegisterSet { address, value });
+        s.run_until(SimTime(CK)).unwrap();
+        assert_eq!(s.mode_register(address).unwrap(), Some(value));
+    }
+    for (address, value) in [(13, 0x01), (13, 0x80), (14, 0x01), (15, 0x80)] {
+        let mut s = Simulator::new(config().validate().unwrap());
+        let before = s.mode_register(address).unwrap();
+        issue(&mut s, 0, "rfu", Command::ModeRegisterSet { address, value });
+        let error = s.run_until(SimTime(CK)).unwrap_err();
+        assert!(error.contains("RFU"), "MR{address}={value:#x}: {error}");
+        assert_eq!(s.mode_register(address).unwrap(), before);
+    }
+}

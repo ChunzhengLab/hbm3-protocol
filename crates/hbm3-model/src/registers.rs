@@ -572,6 +572,12 @@ impl ModeRegisters {
                     None,
                 );
             }
+            // Table 25: MR13 is wholly RFU. Programming it with zeros has no
+            // effect; any one is a reserved encoding.
+            13 if value == 0 => {}
+            13 => {
+                return issue(ReservedEncoding, "MR13 is wholly RFU (Table 25); its bits must be zero", None);
+            }
             14 | 15 if value & 0x81 == 0 => {} // Numeric VREF; analog receivers are outside the digital model.
             14 | 15 => {
                 return issue(

@@ -94,6 +94,10 @@ impl PinStack {
             }
             sessions.insert(channel, session.on_channel(channel));
         }
+        let mask = sessions.keys().fold(0u16, |m, c| m | (1 << c));
+        for session in sessions.values_mut() {
+            session.set_channel_available(mask);
+        }
         let powered = first.startup == crate::config::Startup::Preinitialized;
         let mut stack = Self {
             channels: sessions,
@@ -231,7 +235,25 @@ impl PinStack {
         }
         for (channel, drives) in &step.channels {
             if !self.channels.contains_key(channel) {
-                return Err(format!("channel {channel} is not available in this stack"));
+                // Table 94 note 2: the host floats an unavailable channel's
+                // AWORD/DWORD pins; only Z is a legal drive there.
+                let bumps = crate::boundary::wbr_pins(*channel);
+                if *channel > 15 {
+                    return Err("channel index beyond p; section 3".into());
+                }
+                if let Some(drive) = drives
+                    .iter()
+                    .find(|d| !bumps.iter().flatten().any(|b| *b == d.pin))
+                {
+                    return Err(format!("unknown pin {} on unavailable channel {channel}", drive.pin));
+                }
+                if let Some(drive) = drives.iter().find(|d| d.value != Logic::Z) {
+                    return Err(format!(
+                        "channel {channel} is not available in this stack: the host floats its pins (Table 94 note 2), but drove {} {:?}",
+                        drive.pin, drive.value
+                    ));
+                }
+                continue;
             }
             if drives.iter().any(|d| SHARED_PINS.contains(&d.pin.as_str())) {
                 return Err(format!(

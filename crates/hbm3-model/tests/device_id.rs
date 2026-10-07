@@ -282,3 +282,14 @@ fn capture_during_write_and_mid_register_snapshot_preserve_mission_data() {
         restored.snapshot_bytes("device-id").unwrap()
     );
 }
+#[test]
+fn a_lone_channel_reports_only_itself_available() {
+    // Table 120 CHANNEL_AVAILABLE is topology: a single channel f (5)
+    // outside a stack has only bit 8+5 set.
+    let mut s = Simulator::with_channel(config().validate().unwrap(), 5);
+    let mut at = 1;
+    load(&mut s, &mut at, (5 << 8) | 14);
+    event(&mut s, &mut at, rising(false, true, false, Logic::Zero));
+    let out = shift(&mut s, &mut at, 24, Logic::X);
+    assert_eq!(integer(&out[8..24]), 1 << 5);
+}

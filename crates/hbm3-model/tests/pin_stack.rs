@@ -472,3 +472,46 @@ fn hbm_reset_device_fact_uses_the_physical_update_time() {
         );
     }
 }
+
+/// Table 94 note 2: the host floats an unavailable channel's pins. Z (or no
+/// drive) is legal and leaves the available channels running; a level, an
+/// unknown pin name or a channel beyond p is a host error. Its WSO is LOW.
+#[test]
+fn unavailable_channel_pins_float() {
+    let new = || {
+        PinStack::new(BTreeMap::from([
+            (0, session(resettable(NS))),
+            (2, session(resettable(2 * NS))),
+        ]))
+        .unwrap()
+    };
+    let mut s = new();
+    let mut plan = Plan::default();
+    for channel in [0, 2] {
+        plan.channel(0, channel, bit("CK_t", false));
+        plan.channel(0, channel, bit("CK_c", true));
+    }
+    for pin in ["DQ5", "CK_t", "R0", "WDQS1_c"] {
+        plan.channel(NS, 1, drive(pin, Logic::Z));
+    }
+    plan.step(3 * NS);
+    plan.run(&mut s).unwrap();
+    assert_eq!(s.wso(1), Logic::Zero);
+    for (channel, pin, value, needle) in [
+        (1, "DQ5", Logic::One, "floats"),
+        (1, "R0", Logic::Zero, "floats"),
+        (1, "CK_t", Logic::X, "floats"),
+        (1, "NOPE", Logic::Z, "unknown pin"),
+        (16, "DQ5", Logic::Z, "beyond p"),
+    ] {
+        let mut s = new();
+        let error = s
+            .advance(PinStackStep {
+                at: SimTime(NS),
+                channels: BTreeMap::from([(channel, vec![drive(pin, value)])]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(error.contains(needle), "{channel}/{pin}: {error}");
+    }
+}

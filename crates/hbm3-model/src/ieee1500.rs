@@ -459,8 +459,17 @@ impl PortState {
     pub fn channel(&self) -> u8 {
         self.channel
     }
+    /// This wrapper's channel; alone, it is the only available channel.
     pub(crate) fn set_channel(&mut self, channel: u8) {
         self.channel = channel;
+        if channel < 16 {
+            self.set_channel_available(1 << channel);
+        }
+    }
+    /// DEVICE_ID CHANNEL_AVAILABLE (Table 120, bit 8 = channel a .. bit 23
+    /// = p): the stack's topology, not the CHANNEL_DISABLE state.
+    pub(crate) fn set_channel_available(&mut self, mask: u16) {
+        crate::device_id::set_channel_available(&mut self.device_identity, mask);
     }
     /// Whether the active instruction acts on this wrapper's channel. A
     /// disabled channel ignores EXTEST and CHANNEL_ID (section 13.5.16).

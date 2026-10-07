@@ -761,6 +761,10 @@ impl Stack {
                 Simulator::with_channel(config.clone().validate()?, channel),
             );
         }
+        let mask = sims.keys().fold(0u16, |m, c| m | (1 << c));
+        for sim in sims.values_mut() {
+            sim.set_channel_available(mask);
+        }
         let powered = first.startup == Startup::Preinitialized;
         let mut stack = Self {
             configs: channels,
@@ -893,6 +897,10 @@ impl Stack {
                 sim.restore_hard_rows(&rows);
             }
             channels.insert(channel, sim);
+        }
+        let mask = channels.keys().fold(0u16, |m, c| m | (1 << c));
+        for sim in channels.values_mut() {
+            sim.set_channel_available(mask);
         }
         self.channels = channels;
         self.device.power_off(at);

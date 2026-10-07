@@ -1171,6 +1171,9 @@ impl ActPinSession {
         self.core.set_channel(channel);
         self
     }
+    pub(crate) fn set_channel_available(&mut self, mask: u16) {
+        self.core.set_channel_available(mask);
+    }
     /// The READ output contract now in force (rebound per CK period).
     pub fn read_contract(&self) -> Option<&crate::read_strobe::ReadStrobeConfig> {
         self.read_config.as_ref()

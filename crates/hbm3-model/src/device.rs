@@ -732,6 +732,9 @@ impl Simulator {
     pub(crate) fn set_channel(&mut self, channel: u8) {
         self.test_port.set_channel(channel);
     }
+    pub(crate) fn set_channel_available(&mut self, mask: u16) {
+        self.test_port.set_channel_available(mask);
+    }
     pub fn test_port(&self) -> &crate::ieee1500::PortState {
         &self.test_port
     }

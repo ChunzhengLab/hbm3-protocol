@@ -973,3 +973,37 @@ fn a_channel_failure_without_common_inputs_keeps_committed_device_facts() {
         }
     )));
 }
+
+/// Table 120: CHANNEL_AVAILABLE bit 8 = a .. bit 23 = p is the stack's
+/// topology, identical in every available channel's DEVICE_ID, and kept
+/// across a power cycle (re-created channels).
+#[test]
+fn device_id_channel_available_is_the_stack_topology() {
+    let identity = profile(include_str!("../../../profiles/synthetic-device-id.json"));
+    let read = |s: &mut Stack, channel: u8| -> u64 {
+        let mut plan = Plan::default();
+        let at = plan.capture(10 * CK, 0x0e | (u16::from(channel) << 8));
+        plan.submit(s);
+        s.run_until(SimTime(at)).unwrap();
+        let mut bits = vec![s.wso(channel)];
+        for i in 1..24 {
+            let at = at + i * CK;
+            Plan::default()
+                .port(at, rising(false, false, true, Logic::Zero))
+                .submit(s);
+            s.run_until(SimTime(at)).unwrap();
+            bits.push(s.wso(channel));
+        }
+        bits[8..24].iter().enumerate().fold(0, |v, (i, b)| match b {
+            Logic::One => v | (1 << i),
+            Logic::Zero => v,
+            other => panic!("bit {} is {other:?}", i + 8),
+        })
+    };
+    for channel in [0, 4, 15] {
+        let mut s = stack(&[0, 4, 15], identity.clone());
+        assert_eq!(read(&mut s, channel), 0x8011, "channel {channel}");
+    }
+    let mut s = stack(&[2], identity);
+    assert_eq!(read(&mut s, 2), 0x0004);
+}

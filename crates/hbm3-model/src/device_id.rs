@@ -84,10 +84,16 @@ fn field(bits: &mut [Logic], start: usize, width: usize, value: Option<u64>) {
         }
     }
 }
+/// Writes the CHANNEL_AVAILABLE field (bits 8..24) of a DEVICE_ID image.
+pub(crate) fn set_channel_available(bits: &mut [Logic], mask: u16) {
+    if bits.len() >= 24 {
+        field(bits, 8, 16, Some(u64::from(mask)));
+    }
+}
 pub(crate) fn bits(density: u8, identity: Option<&DeviceIdentity>) -> Vec<Logic> {
     let mut out = vec![Logic::X; 160];
-    // The current device instantiates channel a only. Availability is model
-    // topology, not a fabricated manufacturer's CHANNEL_AVAILABLE value.
+    // Availability is model topology, not a fabricated manufacturer's
+    // value: channel a until the wrapper learns its channel and stack.
     field(&mut out, 8, 16, Some(1));
     field(&mut out, 24, 4, Some(u64::from(density)));
     field(&mut out, 153, 1, Some(0));

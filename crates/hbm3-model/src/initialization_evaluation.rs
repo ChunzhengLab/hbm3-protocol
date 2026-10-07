@@ -195,6 +195,7 @@ impl Simulator {
                     | InitAction::ReleaseReset
                     | InitAction::ClockStatic
                     | InitAction::ClockUnstable
+                    | InitAction::ClockFloating
             )
         {
             missing(

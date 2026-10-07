@@ -224,7 +224,7 @@ impl Lifecycle {
                 }
                 next.reset_n_at.get_or_insert(at);
             }
-            InitAction::ClockStatic | InitAction::ClockUnstable => {
+            InitAction::ClockStatic | InitAction::ClockUnstable | InitAction::ClockFloating => {
                 checks.needs(
                     self.state == InitState::ResetHeld,
                     "initialization CK evidence",
@@ -232,6 +232,7 @@ impl Lifecycle {
                     self.origin(Origin::State),
                 );
                 next.static_at = matches!(action, InitAction::ClockStatic).then_some(at);
+                next.floating_at = matches!(action, InitAction::ClockFloating).then_some(at);
                 next.bind(Origin::Static, &origin);
             }
             InitAction::ReleaseReset => {
@@ -262,6 +263,15 @@ impl Lifecycle {
                     "initial PDE/CNOP and clock state",
                     "initial PDE/CNOP must precede clock start",
                     self.origin(Origin::State),
+                );
+                // Figure 7 note 1: CK may float only through the channel
+                // disable sequence; mission initialization needs a reset
+                // released with static CK (tINIT2).
+                checks.needs(
+                    !self.floating_release,
+                    "Figure 7 floating-CK release",
+                    "reset was released with CK High-Z (Figure 7): reinitialize with static CK before PDE/CNOP or CK start",
+                    self.origin(Origin::Released),
                 );
                 if matches!(action, InitAction::DrivePdeCnop) {
                     next.pde_at = Some(at);
@@ -398,13 +408,19 @@ impl Lifecycle {
             fs("tINIT1/tPW_RESET/tRES", self.reset_min),
             "tINIT1/tPW_RESET/tRES initialization timing not met",
         );
-        checks.elapsed(
-            self.static_at,
-            Some(10_000_000),
-            self.origin(Origin::Static),
-            fs("tINIT2", 10_000_000),
-            "CK static interval missing or tINIT2 initialization timing not met",
-        );
+        // Figure 7 note 1: a floating CK replaces the tINIT2 static CK, at
+        // the price of the mission path (checked at PDE/CK start).
+        if self.static_at.is_none() && self.floating_at.is_some() {
+            next.floating_release = true;
+        } else {
+            checks.elapsed(
+                self.static_at,
+                Some(10_000_000),
+                self.origin(Origin::Static),
+                fs("tINIT2", 10_000_000),
+                "CK static interval missing or tINIT2 initialization timing not met",
+            );
+        }
         next.released = Some(at);
         next.state = InitState::PrechargedPowerDown;
         next.bind(Origin::Released, origin);

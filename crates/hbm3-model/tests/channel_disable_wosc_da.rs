@@ -1403,3 +1403,106 @@ fn disabled_channel_wso_output_stream_is_low() {
         "{outputs:?}"
     );
 }
+
+/// Power-up and reset release with CK_t/CK_c High-Z throughout (Figure 7).
+fn floating_physical() -> Physical {
+    let mut p = Physical {
+        s: session(0),
+        r: OPEN + 110 * NS,
+        t: 0,
+    };
+    let mut ds = initial_shared();
+    ds.extend([d("CK_t", Logic::Z), d("CK_c", Logic::Z)]);
+    p.s.advance_with_power(SimTime(0), &ds, &[], &[], true)
+        .unwrap();
+    p.at(RELEASE, vec![d("RESET_n", Logic::One)]);
+    p.at(OPEN + 100 * NS, vec![d("WRST_n", Logic::One)]);
+    for _ in 0..3 {
+        p.cycle(false, None, false, false);
+    }
+    p
+}
+#[test]
+fn figure7_floating_ck_initialization_completes_channel_disable() {
+    // Figure 7 note 1 (REF:995-997): CK may be High-Z throughout the
+    // initialization sequence with channel disable; the disable itself
+    // comes after RESET_n release and tINIT3 (section 13.5.16).
+    let mut p = floating_physical();
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.cycle(false, None, false, true);
+    p.cycle(false, None, false, false);
+    assert!(p.s.inspect_core().test_port.disabled);
+    assert!(!p.s.stopped());
+}
+#[test]
+fn figure7_floating_release_cannot_start_the_mission_path() {
+    // The same floating release without a disable is not a tINIT2 release:
+    // the first PDE/CNOP of the normal sequence is refused.
+    let mut p = floating_physical();
+    p.at(p.t + NS, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]);
+    let pde = [
+        d("R0", Logic::Zero),
+        d("R1", Logic::One),
+        d("R2", Logic::Zero),
+        d("R3", Logic::One),
+        d("C0", Logic::One),
+        d("C1", Logic::One),
+        d("C2", Logic::One),
+    ];
+    let at = p.t + NS;
+    let error = p
+        .try_at(at, pde.to_vec())
+        .and_then(|_| p.try_at(at + 10 * NS, vec![]))
+        .unwrap_err();
+    assert!(error.contains("Figure 7"), "{error}");
+    // A static-CK release (the shared helper) accepts the same PDE drive.
+    let mut ok = Physical::new(0);
+    ok.at(ok.t + NS, pde.to_vec());
+    // Normalized core: floating evidence releases reset without tINIT2 but
+    // blocks PDE/CNOP and CK start; a new reset with static CK clears it.
+    let mut c = Core {
+        s: Simulator::with_channel(config(false).validate().unwrap(), 0),
+        t: 0,
+    };
+    for (at, action) in [
+        (
+            0,
+            InitAction::PowerStable {
+                reset_low: true,
+                wrst_low: true,
+            },
+        ),
+        (10 * NS, InitAction::ClockFloating),
+        (RELEASE, InitAction::ReleaseReset),
+    ] {
+        c.send(at, Command::Initialize { action });
+    }
+    for action in [InitAction::DrivePdeCnop, InitAction::StartClock] {
+        c.fork().reject(
+            OPEN,
+            Command::Initialize { action },
+            DecisionStatus::NeedsAction,
+            "Figure 7",
+        );
+    }
+    c.send(
+        OPEN,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: false },
+        },
+    );
+    c.send(OPEN + NS, Command::Initialize { action: InitAction::ClockStatic });
+    c.send(
+        OPEN + 2_000 * NS,
+        Command::Initialize {
+            action: InitAction::ReleaseReset,
+        },
+    );
+    c.send(
+        OPEN + 2_001 * NS,
+        Command::Initialize {
+            action: InitAction::DrivePdeCnop,
+        },
+    );
+}

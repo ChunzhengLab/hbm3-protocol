@@ -13,6 +13,9 @@ pub(crate) struct PinInitialization {
     reset_level: Option<bool>,
     pub hbm_reset: bool,
     static_low: bool,
+    /// CK_t and CK_c both High-Z (Figure 7 note 1).
+    #[serde(default)]
+    floating: bool,
     pde: bool,
     clock_started: bool,
     exit_at: Option<SimTime>,
@@ -30,6 +33,7 @@ impl PinInitialization {
             reset_level: preinitialized.then_some(true),
             hbm_reset: false,
             static_low: false,
+            floating: false,
             pde: false,
             clock_started: false,
             exit_at: None,
@@ -50,6 +54,7 @@ impl PinInitialization {
     pub fn reset(&mut self) {
         self.state = InitState::ResetHeld;
         self.static_low = false;
+        self.floating = false;
         self.pde = false;
         self.clock_started = false;
         self.exit_at = None;
@@ -64,6 +69,7 @@ impl PinInitialization {
         reset: Option<Logic>,
         wrst: Logic,
         ck_low: bool,
+        ck_floating: bool,
         pde: bool,
         edge: Option<Edge>,
         power_stable: bool,
@@ -103,9 +109,11 @@ impl PinInitialization {
                         self.reset();
                     }
                 } else if self.state == InitState::ResetHeld {
-                    if !ck_low {
+                    // Figure 7 note 1 also lets CK float; the core decides
+                    // what may follow such a release.
+                    if !ck_low && !ck_floating {
                         return Err(
-                            "CK must be static LOW/HIGH when RESET_n is released; tINIT2".into(),
+                            "CK must be static LOW/HIGH (or High-Z, Figure 7) when RESET_n is released; tINIT2".into(),
                         );
                     }
                     actions.push(InitAction::ReleaseReset);
@@ -122,13 +130,18 @@ impl PinInitialization {
         {
             return Err("RESET_n must remain a valid digital level during initialization".into());
         }
-        if self.state == InitState::ResetHeld && ck_low != self.static_low {
+        if self.state == InitState::ResetHeld
+            && (ck_low != self.static_low || ck_floating != self.floating)
+        {
             actions.push(if ck_low {
                 InitAction::ClockStatic
+            } else if ck_floating {
+                InitAction::ClockFloating
             } else {
                 InitAction::ClockUnstable
             });
             self.static_low = ck_low;
+            self.floating = ck_floating;
         }
         if self.state == InitState::PrechargedPowerDown && !self.clock_started {
             if pde && !self.pde {

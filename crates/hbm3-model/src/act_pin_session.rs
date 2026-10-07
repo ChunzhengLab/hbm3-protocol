@@ -179,10 +179,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE41\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE42\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE41\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE42\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -1903,6 +1903,8 @@ impl ActPinSession {
         let result: Result<()> = (|| {
             let static_low = self.sampler.inspect("CK_t")?.value == crate::pins::Logic::Zero
                 && self.sampler.inspect("CK_c")?.value == crate::pins::Logic::One;
+            let ck_floating = self.sampler.inspect("CK_t")?.value == crate::pins::Logic::Z
+                && self.sampler.inspect("CK_c")?.value == crate::pins::Logic::Z;
             let initial_pde = [false, true, false, true]
                 .into_iter()
                 .enumerate()
@@ -1925,6 +1927,7 @@ impl ActPinSession {
                     .then_some(self.sampler.inspect("RESET_n")?.value),
                 self.sampler.inspect("WRST_n")?.value,
                 static_low,
+                ck_floating,
                 initial_pde,
                 // A scanned CK pattern is capture data, not a CK start.
                 batch.edge.filter(|_| !scan),

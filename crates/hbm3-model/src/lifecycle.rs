@@ -26,6 +26,8 @@ pub enum InitAction {
     ExitPowerDown { wdqs_static: bool },
     Complete,
     ClockUnstable,
+    /// CK_t and CK_c both High-Z while reset is held (Figure 7 note 1).
+    ClockFloating,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitState {
@@ -47,6 +49,13 @@ pub struct Lifecycle {
     reset_at: u64,
     reset_min: u64,
     static_at: Option<u64>,
+    /// CK floating since this time while reset is held (Figure 7).
+    #[serde(default)]
+    floating_at: Option<u64>,
+    /// Reset was released with CK floating instead of static: only the
+    /// Figure 7 channel-disable sequence may follow.
+    #[serde(default)]
+    floating_release: bool,
     released: Option<u64>,
     pde_at: Option<u64>,
     clock_at: Option<u64>,
@@ -71,6 +80,8 @@ impl Lifecycle {
             reset_at: 0,
             reset_min: 0,
             static_at: None,
+            floating_at: None,
+            floating_release: false,
             released: None,
             pde_at: None,
             clock_at: None,

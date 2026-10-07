@@ -1328,19 +1328,24 @@ fn extest_only_tx_wakes_and_delivers_after_last_shift_without_more_clocks() {
 fn exit_before_tovext_cancels_pending_tx_drives() {
     // §13.5.2 L13235: output mode lasts ONLY until WRST_n or a different
     // WIR update; §13.3.4 L12808 resets WBR only for WRST_n. An outstanding
-    // Shift+tOVEXT cannot put the device back into TX after either exit.
+    // Shift+tOVEXT cannot put the device back into TX after either exit,
+    // nor drive after TX->RX tri-states the bumps.
     // The longer synthetic delay leaves time to serially load BYPASS.
     let delay = 1_000 * NS;
-    for wrst in [false, true] {
+    for exit_code in [Some(0), Some(1), None] {
+        let wrst = exit_code.is_none();
         let mut p = extest_only(10_000, delay);
         p.release_ck();
         p.load(2);
         let (last, _) = p.shift(&[Logic::One; 122]);
-        if wrst {
-            p.at(p.t + NS, vec![d("WRST_n", Logic::Zero)]);
-            p.at(p.t + NS, vec![]);
-        } else {
-            p.load(0);
+        match exit_code {
+            None => {
+                p.at(p.t + NS, vec![d("WRST_n", Logic::Zero)]);
+                p.at(p.t + NS, vec![]);
+            }
+            Some(code) => {
+                p.load(code);
+            }
         }
         let exit = p.t;
         assert!(exit < last + delay);
@@ -1366,7 +1371,7 @@ fn exit_before_tovext_cancels_pending_tx_drives() {
                     .unwrap_or(Logic::Z);
                 assert!(
                     matches!(level, Logic::X | Logic::Z),
-                    "exit={exit}, sample={}, {pin}={level:?}",
+                    "{exit_code:?} exit={exit}, sample={}, {pin}={level:?}",
                     sample.at.0
                 );
             }
@@ -1377,6 +1382,57 @@ fn exit_before_tovext_cancels_pending_tx_drives() {
     }
 }
 
+#[test]
+fn overlapping_shifts_keep_bumps_unknown_until_the_last_one_settles() {
+    // §13.5.2 REF:13257-13259: each ShiftWR updates the outputs, stable
+    // tOVEXT later. With tOVEXT longer than the WRCK period, an earlier
+    // shift's deadline does not make its value stable while a later shift
+    // is still settling; the bus and the bump query agree at every deadline.
+    let delay = 50 * NS;
+    let mut p = extest_only(10_000, delay);
+    p.release_ck();
+    p.load(2);
+    let alternating: Vec<_> = (0..122).map(|i| bit(i % 2 == 1)).collect();
+    let (last, _) = p.shift(&alternating);
+    p.at(last + delay, vec![]);
+    p.r = p.r.max(p.t + 3 * NS);
+    assert_outputs(&p, 0, &alternating, p.t);
+    let dq0 = names(0).iter().position(|n| n.as_deref() == Some("DQ0")).unwrap();
+    p.s.drain_read_pins();
+    let (s1, _) = p.shift(&[Logic::Zero]);
+    let (s2, _) = p.shift(&[Logic::One]);
+    assert!(s2 < s1 + delay);
+    let final_bits = p.s.inspect_core().test_port.boundary_bits().to_vec();
+    for at in [s1, s1 + delay - 1, s1 + delay, s2 + delay - 1] {
+        p.at(at.max(p.t + 1), vec![]);
+        assert!(
+            p.outputs(at).iter().all(|(_, v)| *v == Logic::X),
+            "at {at}"
+        );
+    }
+    p.at(s2 + delay, vec![]);
+    assert_outputs(&p, 0, &final_bits, s2 + delay);
+    p.at(s2 + delay + 10_000, vec![]);
+    let log = p.s.drain_read_pins();
+    let dq = |at: u64| {
+        log.iter()
+            .rev()
+            .find(|(pc, sample)| *pc == 0 && sample.at.0 <= at)
+            .map(|(_, sample)| {
+                sample.pins["DQ0"]
+                    .drivers
+                    .get(&Driver::Device)
+                    .copied()
+                    .unwrap_or(Logic::Z)
+            })
+            .unwrap()
+    };
+    // The settled alternating value left the bus at the first shift.
+    assert_eq!(dq(s1), Logic::X);
+    assert_eq!(dq(s1 + delay), Logic::X);
+    assert_eq!(dq(s2 + delay - 1), Logic::X);
+    assert_eq!(dq(s2 + delay), final_bits[dq0]);
+}
 #[test]
 fn rx_shift_ignores_wsi_and_exhausted_capture_is_unknown() {
     // §13.3.1 L12791: read-only Shift ignores WSI. §13.5.2 L13247 and

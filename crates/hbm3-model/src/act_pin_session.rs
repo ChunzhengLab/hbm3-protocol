@@ -23,7 +23,7 @@ pub struct ActPinSession {
     #[serde(default)]
     controller_released: std::collections::BTreeMap<String, SimTime>,
     #[serde(default)]
-    boundary_tx: Option<(SimTime, Vec<crate::pins::Logic>)>,
+    boundary_tx: Option<BoundaryDrive>,
     #[serde(default)]
     boundary_active: bool,
     /// CHANNEL_DISABLE applied to the output buses (section 13.5.16).
@@ -179,10 +179,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE39\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE40\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE39\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE40\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -986,23 +986,32 @@ impl ActPinSession {
                             .collect();
                         self.check_extest_tx_bumps(levels.iter().map(|(p, v)| (p, *v)))?;
                     }
-                    if !self.boundary_active
-                        || self.boundary_tx.as_ref().map(|(_, b)| b) != Some(&bits)
-                    {
-                        self.boundary_active = true;
-                        self.boundary_tx = (!rx).then(|| (valid, bits.clone()));
-                        let channel = report.state.channel();
-                        let mut maps: [std::collections::BTreeMap<String, crate::pins::Logic>; 2] =
-                            Default::default();
-                        for (pin, bit) in crate::boundary::wbr_pins(channel).into_iter().zip(&bits)
-                        {
-                            if let Some((pc, local)) = pin.as_deref().and_then(boundary_local) {
-                                maps[pc].insert(local, *bit);
-                            }
+                    let channel = report.state.channel();
+                    if rx {
+                        // RX (or TX->RX): outputs tri-state now. Loading
+                        // RX is destructive, so the mission invalidation
+                        // above already dropped any TX value in flight.
+                        if !self.boundary_active || self.boundary_tx.is_some() {
+                            self.boundary_active = true;
+                            self.boundary_tx = None;
+                            self.queue_boundary_outputs(observation.at, channel, &bits);
                         }
-                        for (pc, map) in maps.into_iter().enumerate() {
-                            self.output_queue.entry(valid).or_default().actions[pc]
-                                .push(crate::read_pins::ReadPinAction::Boundary(Some(map)));
+                    } else {
+                        let entering = self.boundary_tx.is_none();
+                        let drive = self.boundary_tx.get_or_insert_with(BoundaryDrive::entering);
+                        if entering || drive.latest() != bits.as_slice() {
+                            self.boundary_active = true;
+                            drive.settle(observation.at);
+                            drive.pending.push((observation.at, valid, bits));
+                            let times: Vec<SimTime> = std::iter::once(observation.at)
+                                .chain(drive.pending.iter().map(|e| e.1))
+                                .collect();
+                            let values: Vec<_> =
+                                times.iter().map(|t| (*t, drive.values_at(*t))).collect();
+                            self.cancel_boundary_outputs(observation.at);
+                            for (time, values) in values {
+                                self.queue_boundary_outputs(time, channel, &values);
+                            }
                         }
                     }
                 }
@@ -1010,13 +1019,7 @@ impl ActPinSession {
                     self.boundary_active = false;
                     self.boundary_tx = None;
                     // A TX output not yet valid never takes the bus back.
-                    for (_, work) in self.output_queue.range_mut(observation.at..) {
-                        for actions in &mut work.actions {
-                            actions.retain(|a| {
-                                !matches!(a, crate::read_pins::ReadPinAction::Boundary(Some(_)))
-                            });
-                        }
-                    }
+                    self.cancel_boundary_outputs(observation.at);
                     for pc in 0..2 {
                         self.output_queue.entry(observation.at).or_default().actions[pc]
                             .push(crate::read_pins::ReadPinAction::Boundary(None));
@@ -1167,6 +1170,31 @@ impl ActPinSession {
     pub(crate) fn core(&self) -> &Simulator {
         &self.core
     }
+    /// Drops every queued scan drive at or after `from` (a superseded or
+    /// ended EXTEST_TX output generation).
+    fn cancel_boundary_outputs(&mut self, from: SimTime) {
+        for (_, work) in self.output_queue.range_mut(from..) {
+            for actions in &mut work.actions {
+                actions.retain(|a| {
+                    !matches!(a, crate::read_pins::ReadPinAction::Boundary(Some(_)))
+                });
+            }
+        }
+    }
+    /// Queues the WBR bump `values` onto both pseudo channels' buses at `at`.
+    fn queue_boundary_outputs(&mut self, at: SimTime, channel: u8, values: &[crate::pins::Logic]) {
+        let mut maps: [std::collections::BTreeMap<String, crate::pins::Logic>; 2] =
+            Default::default();
+        for (pin, bit) in crate::boundary::wbr_pins(channel).into_iter().zip(values) {
+            if let Some((pc, local)) = pin.as_deref().and_then(boundary_local) {
+                maps[pc].insert(local, *bit);
+            }
+        }
+        for (pc, map) in maps.into_iter().enumerate() {
+            self.output_queue.entry(at).or_default().actions[pc]
+                .push(crate::read_pins::ReadPinAction::Boundary(Some(map)));
+        }
+    }
     /// EXTEST_RX/TX is current on this selected channel: the AWORD and
     /// DWORD bumps carry scan data (section 13.5.2).
     fn scanning(&self) -> bool {
@@ -1197,22 +1225,12 @@ impl ActPinSession {
     /// EXTEST_TX outputs on every WBR bump at `at` (Table 110 order, with
     /// the pin name); X before tOVEXT has elapsed; empty outside EXTEST_TX.
     pub fn boundary_outputs(&self, at: SimTime) -> Vec<(Option<String>, crate::pins::Logic)> {
-        let Some((valid, bits)) = &self.boundary_tx else {
+        let Some(drive) = &self.boundary_tx else {
             return vec![];
         };
         crate::boundary::wbr_pins(self.core.test_port().channel())
             .into_iter()
-            .zip(bits)
-            .map(|(pin, bit)| {
-                (
-                    pin,
-                    if at < *valid {
-                        crate::pins::Logic::X
-                    } else {
-                        *bit
-                    },
-                )
-            })
+            .zip(drive.values_at(at))
             .collect()
     }
     pub(crate) fn set_device_repair_lock(
@@ -1320,7 +1338,12 @@ impl ActPinSession {
         wakes.extend(
             held(
                 WakeSource::BoundaryOutput,
-                self.boundary_tx.as_ref().map(|(valid, _)| *valid),
+                self.boundary_tx.as_ref().and_then(|d| {
+                    d.pending
+                        .iter()
+                        .map(|e| e.1)
+                        .find(|valid| self.confirmed_until.is_none_or(|c| *valid > c))
+                }),
             )
             .filter(after_confirmed),
         );
@@ -3321,6 +3344,46 @@ fn clock_monitor(config: &ValidatedConfig) -> Result<crate::clock_monitor::Clock
             .map(|p| SimDuration(p / 2))
             .collect(),
     )
+}
+/// EXTEST_TX outputs (section 13.5.2, REF:13257-13263): the bumps follow
+/// the WBR shift stage and each ShiftWR's value is stable tOVEXT after its
+/// WRCK rising edge. `stable` is the last folded value (X when TX starts);
+/// `pending` holds `(shift, valid, value)` not yet settled, in shift order.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct BoundaryDrive {
+    stable: Vec<crate::pins::Logic>,
+    pending: Vec<(SimTime, SimTime, Vec<crate::pins::Logic>)>,
+}
+impl BoundaryDrive {
+    fn entering() -> Self {
+        Self {
+            stable: vec![crate::pins::Logic::X; crate::boundary::WBR_BITS],
+            pending: vec![],
+        }
+    }
+    fn latest(&self) -> &[crate::pins::Logic] {
+        self.pending.last().map_or(&self.stable, |e| &e.2)
+    }
+    /// Folds every value stable by `at` into `stable`.
+    fn settle(&mut self, at: SimTime) {
+        let done = self.pending.iter().take_while(|e| e.1 <= at).count();
+        if let Some(last) = self.pending.drain(..done).last() {
+            self.stable = last.2;
+        }
+    }
+    /// The bumps at `at`: the latest value settled by then, or X on every
+    /// bump while a shift at or before `at` has not settled. The standard
+    /// gives no stability for unchanged bits inside tOVEXT; none is assumed.
+    fn values_at(&self, at: SimTime) -> Vec<crate::pins::Logic> {
+        if self.pending.iter().any(|e| e.0 <= at && at < e.1) {
+            return vec![crate::pins::Logic::X; crate::boundary::WBR_BITS];
+        }
+        self.pending
+            .iter()
+            .rev()
+            .find(|e| e.1 <= at)
+            .map_or_else(|| self.stable.clone(), |e| e.2.clone())
+    }
 }
 /// A WBR bump on a pseudo channel's read bus, as (PC, bus pin name).
 fn boundary_local(pin: &str) -> Option<(usize, String)> {

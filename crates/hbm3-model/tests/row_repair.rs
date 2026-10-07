@@ -4294,7 +4294,7 @@ fn stack_and_pin_stack_forward_self_repair_and_fuse_evidence_per_channel() {
     ]))
     .unwrap();
     let mut t = 10 * NS;
-    let mut broadcast = |stack: &mut Stack, t: &mut u64, e: PortEvent| {
+    let broadcast = |stack: &mut Stack, t: &mut u64, e: PortEvent| {
         *t += 1;
         stack_step(stack, *t, Some(StackEvent::Port(e)), BTreeMap::new()).unwrap();
     };

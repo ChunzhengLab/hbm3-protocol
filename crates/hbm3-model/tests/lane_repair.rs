@@ -2133,7 +2133,7 @@ fn declared_fuse_image_resolves_a_cut_hard_lane_store_at_the_next_chip_reset() {
         evidence(
             hbm3_model::contracts::FactRef {
                 operation: "another-reset".into(),
-                fact: reset.fact.clone(),
+                fact: reset.fact,
             },
             vector(&[(5, 0)]),
             vendor,

@@ -234,3 +234,102 @@ fn crate_names(channel: u8) -> Vec<String> {
         .map(|p| p.unwrap_or_default())
         .collect()
 }
+
+fn lane_session() -> ActPinSession {
+    let mut c = config();
+    let e = serde_json::json!({"kind":"Synthetic","document":"phase 8 power-off","locator":"synthetic tSLREP/tHLREP"});
+    c.lane_repair = Some(
+        serde_json::from_value(serde_json::json!({
+            "soft_delay": {"value":SL,"unit":"Fs","evidence":e},
+            "hard_delay": {"value":HL,"unit":"Fs","evidence":e}
+        }))
+        .unwrap(),
+    );
+    ActPinSession::with_data_strobes(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic aperture".into(),
+    )
+    .unwrap()
+}
+const SL: u64 = 1_000 * NS;
+const HL: u64 = 2_000 * NS;
+/// Table 124 lane vector: ten 4-bit fields, 0xF = no repair, LSB first.
+fn lane_bits(fields: &[(usize, u8)]) -> Vec<Logic> {
+    let mut v = [0xfu8; 10];
+    for &(f, x) in fields {
+        v[f] = x;
+    }
+    (0..40).map(|i| bit(v[i / 4] & (1 << (i % 4)) != 0)).collect()
+}
+fn powered_lane_stack() -> Joint {
+    let s = PinStack::new(BTreeMap::from([(0, lane_session())])).unwrap();
+    let mut j = Joint { s, r: OPEN + 110 * NS };
+    let shared: Vec<_> = [
+        "WRCK", "WRST_n", "SelectWIR", "CaptureWR", "ShiftWR", "UpdateWR", "WSI", "RESET_n",
+    ]
+    .into_iter()
+    .map(|p| d(p, Logic::Zero))
+    .collect();
+    j.s.advance(PinStackStep {
+        at: SimTime(0),
+        shared,
+        channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+        power_stable: true,
+        ..Default::default()
+    })
+    .unwrap();
+    j.step(RELEASE, vec![d("RESET_n", Logic::One)], vec![]);
+    j.step(OPEN + 100 * NS, vec![d("WRST_n", Logic::One)], vec![]);
+    for _ in 0..3 {
+        j.cycle(false, None, false, false);
+    }
+    j
+}
+impl Joint {
+    fn program(&mut self, code: u16, data: &[Logic]) -> u64 {
+        self.load(code);
+        for &b in data {
+            self.cycle(false, Some(b), false, false);
+        }
+        self.cycle(false, None, false, true) + 10 * NS
+    }
+}
+#[test]
+fn pin_stack_power_off_keeps_fuses_and_drops_soft_lanes() {
+    // Sections 6.7/13.5.15 (REF:14159, 15470-15472): the hard lane fuses
+    // survive power removal, the soft vector does not; a fuse still being
+    // blown when power goes is outside the model.
+    let mut j = powered_lane_stack();
+    let hard = j.program(0x13, &lane_bits(&[(5, 0)]));
+    j.r = j.r.max(hard + HL + 4 * NS);
+    j.step(hard + HL + NS, vec![], vec![]);
+    let soft = j.program(0x12, &lane_bits(&[(0, 4)]));
+    j.step(soft + SL + NS, vec![], vec![]);
+    let lanes = j.s.channel(0).unwrap().lane_repair().clone();
+    assert_eq!(lanes.hard.0[5], 0);
+    assert_eq!(lanes.shadow.0[0], 4);
+    let off = soft + SL + 2 * NS;
+    let mut refused = powered_lane_stack();
+    let blowing = refused.program(0x13, &lane_bits(&[(5, 0)]));
+    let err = refused
+        .s
+        .advance(PinStackStep {
+            at: SimTime(blowing + HL - 1),
+            power_off: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(err.contains("fuses unknown"), "{err}");
+    j.s.advance(PinStackStep {
+        at: SimTime(off),
+        power_off: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let lanes = j.s.channel(0).unwrap().lane_repair();
+    assert_eq!(lanes.hard.0[5], 0, "fuse kept");
+    assert_eq!(lanes.shadow.0[0], 0xf, "soft DQ repair gone");
+    assert!(lanes.pending.is_none());
+}

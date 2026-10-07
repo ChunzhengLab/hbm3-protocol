@@ -83,6 +83,24 @@ pub struct ActPinSession {
     kernel: crate::sim::Kernel<PinWork>,
     /// Data carried between the region stages of the current timestamp.
     stage: Option<StageContext>,
+    /// How this session was built, to build it again after power-off.
+    #[serde(default)]
+    construction: Option<Construction>,
+}
+/// The public constructor and its inputs (the profile is the core's).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Construction {
+    kind: ConstructionKind,
+    setup: SimDuration,
+    hold: SimDuration,
+    source: String,
+}
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+enum ConstructionKind {
+    Rows,
+    Columns,
+    WriteData,
+    DataStrobes,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum PinWork {
@@ -181,10 +199,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE43\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE44\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE43\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE44\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -201,6 +219,7 @@ impl ActPinSession {
         _window_source: String,
     ) -> Result<Self> {
         Self::build(config, setup, hold, false)
+            .map(|s| s.built(ConstructionKind::Rows, setup, hold, _window_source))
     }
     /// Enable C0..C7 alongside the row bus. READ output is still logical beats;
     /// WRITE requires a future WDQS/DQ adapter and will fail if data is absent.
@@ -211,6 +230,7 @@ impl ActPinSession {
         _window_source: String,
     ) -> Result<Self> {
         Self::build(config, setup, hold, true)
+            .map(|s| s.built(ConstructionKind::Columns, setup, hold, _window_source))
     }
     pub fn with_write_data(
         config: ValidatedConfig,
@@ -252,7 +272,7 @@ impl ActPinSession {
         )?;
         let mut session = Self::build(config, setup, hold, true)?;
         session.write_config = Some(contract);
-        Ok(session)
+        Ok(session.built(ConstructionKind::WriteData, setup, hold, source))
     }
     /// Require READ WDQS and emit nominal RDQS/precondition/data/release events.
     /// DQ values remain logical core beats; this is not the full output PHY.
@@ -279,12 +299,78 @@ impl ActPinSession {
             parity_window: Some(parity_window),
         };
         crate::read_strobe::ReadStrobeReceiver::new(SimTime(0), read.clone())?;
-        let mut session = Self::with_write_data(config, setup, hold, source)?;
+        let mut session = Self::with_write_data(config, setup, hold, source.clone())?
+            .built(ConstructionKind::DataStrobes, setup, hold, source);
         session.read_config = Some(read);
         for bus in &mut session.output_buses {
             bus.set_windows(windows.clone());
         }
         Ok(session)
+    }
+    fn built(
+        mut self,
+        kind: ConstructionKind,
+        setup: SimDuration,
+        hold: SimDuration,
+        source: String,
+    ) -> Self {
+        self.construction = Some(Construction {
+            kind,
+            setup,
+            hold,
+            source,
+        });
+        self
+    }
+    /// The interface lane repair state (section 6.7), for inspection.
+    pub fn lane_repair(&self) -> &crate::lane_repair::LaneRepairState {
+        self.core.lane_repair()
+    }
+    /// The memory array repair state (sections 13.5.5/13.5.6/6.12).
+    pub fn row_repair(&self) -> &crate::row_repair::RowRepairState {
+        self.core.row_repair()
+    }
+    /// The host's last level on every non-common bump of this channel.
+    pub(crate) fn held_channel_levels(&self) -> Vec<PinDrive> {
+        self.controller_levels
+            .iter()
+            .filter(|(pin, _)| !crate::pin_stack::SHARED_PINS.contains(&pin.as_str()))
+            .map(|(pin, value)| PinDrive {
+                pin: pin.clone(),
+                driver: crate::pins::Driver::Controller,
+                value: *value,
+            })
+            .collect()
+    }
+    /// Fuses survive power removal (sections 6.7, 13.5.6): the hard lane
+    /// and row images, their uncertainty and the consumed resources.
+    pub(crate) fn restore_fuses(&mut self, old: &Self, at: SimTime) {
+        let mut lanes = old.core.lane_repair().clone();
+        lanes.settle(at);
+        self.core.restore_hard_lanes(&lanes);
+        let mut rows = old.core.row_repair().clone();
+        rows.settle(at);
+        self.core.restore_hard_rows(&rows);
+    }
+    /// The same session rebuilt from power-up (Reset startup) on the same
+    /// channel: supplies were removed. Device-level retention (fuses) is
+    /// the container's to restore.
+    pub(crate) fn powered_off(&self) -> Result<Self> {
+        let c = self
+            .construction
+            .as_ref()
+            .ok_or("pin session has no recorded construction to power-cycle")?;
+        let mut config = self.core.config().raw().clone();
+        config.startup = crate::config::Startup::Reset;
+        let config = config.validate()?;
+        let (setup, hold, source) = (c.setup, c.hold, c.source.clone());
+        let session = match c.kind {
+            ConstructionKind::Rows => Self::new(config, setup, hold, source),
+            ConstructionKind::Columns => Self::with_columns(config, setup, hold, source),
+            ConstructionKind::WriteData => Self::with_write_data(config, setup, hold, source),
+            ConstructionKind::DataStrobes => Self::with_data_strobes(config, setup, hold, source),
+        }?;
+        Ok(session.on_channel(self.core.test_port().channel()))
     }
     fn build(
         config: ValidatedConfig,
@@ -505,6 +591,7 @@ impl ActPinSession {
             confirmed_until: None,
             kernel: crate::sim::Kernel::default(),
             stage: None,
+            construction: None,
         })
     }
     pub fn wso(&self) -> Option<crate::pins::Logic> {

@@ -1766,3 +1766,103 @@ fn da_enable_needs_stable_power_and_tinit1() {
     let err = shared_at(&mut stack, NS, vec![d("DA0", Logic::One)]).unwrap_err();
     assert!(err.contains("stable power"), "{err}");
 }
+#[test]
+fn pin_stack_power_off_clears_lockout_da_session_and_pending_work() {
+    // §13.1.1 REF:12594: the MR8 OP0 lockout survives every reset, only
+    // power removal clears it. A DA session and its lock, and every event
+    // pending in the old sessions, end with the supplies. The host's held
+    // levels (RESET_n HIGH here) stay driven into the unpowered channel.
+    let tinit1 = 200_000 * NS;
+    let mut s = da_stack();
+    pin_mrs(&mut s, 0, NS, true);
+    // Inside the running CK (the MRS clock stops being checked once the
+    // supplies are gone).
+    shared_at(&mut s, 5 * NS / 2 + 20_000, vec![d("DA0", Logic::One)]).unwrap();
+    assert!(!s.da_selected(), "locked out");
+    let off = 5 * NS / 2 + 50_000;
+    s.advance(PinStackStep {
+        at: SimTime(off),
+        power_off: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        s.channel(0).unwrap().inspect_core().initialization,
+        hbm3_model::lifecycle::InitState::Unpowered
+    );
+    assert!(s.facts().iter().any(|f| f.at == SimTime(off)
+        && matches!(f.event, StackFactEvent::Power { stable: false })));
+    let restored = PinStack::from_snapshot_bytes(&s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
+    let mut branches = [s, restored];
+    let on = off + NS;
+    for b in &mut branches {
+        b.advance(PinStackStep {
+            at: SimTime(on),
+            shared: vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)],
+            channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+            power_stable: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut early = b.clone();
+        let err = shared_at(&mut early, on + tinit1 - 1, vec![d("DA0", Logic::One)]).unwrap_err();
+        assert!(err.contains("tINIT1"), "{err}");
+        shared_at(b, on + tinit1, vec![d("DA0", Logic::One)]).unwrap();
+        assert!(b.da_selected(), "the lockout ended with the power");
+    }
+    let [a, b] = branches;
+    assert_eq!(a.channel(0).unwrap().inspect_core(), b.channel(0).unwrap().inspect_core());
+    // The host held CK static through the power cycle without re-driving
+    // it: the released reset is a static-CK (tINIT2) release, so the
+    // initial PDE/CNOP is accepted (a floating CK would be Figure 7).
+    let mut s = da_stack();
+    s.advance(PinStackStep {
+        at: SimTime(NS),
+        power_off: true,
+        ..Default::default()
+    })
+    .unwrap();
+    s.advance(PinStackStep {
+        at: SimTime(2 * NS),
+        shared: vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)],
+        power_stable: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let release = 2 * NS + tinit1;
+    shared_at(&mut s, release, vec![d("RESET_n", Logic::One)]).unwrap();
+    let pde = (0..4)
+        .map(|i| d(format!("R{i}"), bit(i % 2 == 1)))
+        .chain((0..3).map(|i| d(format!("C{i}"), Logic::One)))
+        .collect();
+    s.advance(PinStackStep {
+        at: SimTime(release + NS),
+        channels: BTreeMap::from([(0, pde)]),
+        ..Default::default()
+    })
+    .unwrap();
+    shared_at(&mut s, release + 10 * NS, vec![]).unwrap();
+    // A DA session ends with the power as well, with its lock.
+    let mut s = da_stack();
+    shared_at(&mut s, NS, vec![d("DA0", Logic::One)]).unwrap();
+    assert!(s.da_selected());
+    s.advance(PinStackStep {
+        at: SimTime(2 * NS),
+        power_off: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!s.da_selected());
+    assert!(s.da_lock().is_none());
+    // A power-off step carries only common-pin levels.
+    let mut s = da_stack();
+    let err = s
+        .advance(PinStackStep {
+            at: SimTime(NS),
+            power_off: true,
+            channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Z)])]),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(err.contains("power-off"), "{err}");
+}

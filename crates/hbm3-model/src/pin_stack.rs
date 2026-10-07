@@ -48,6 +48,10 @@ pub struct PinStackStep {
     pub channels: BTreeMap<u8, Vec<PinDrive>>,
     /// External assertion that supplies are stable (section 4.1).
     pub power_stable: bool,
+    /// Supplies removed at `at`: every channel restarts from power-up; the
+    /// host's drives in this step are its levels from then on.
+    #[serde(default)]
+    pub power_off: bool,
     /// Per channel: vendor ECC engine outcomes of native READs (Tables
     /// 59/60) and completed internal ECS cycles (section 6.9.4), the same
     /// external evidence a single pin session takes.
@@ -76,6 +80,9 @@ pub struct PinStack {
     da_wsp_held: BTreeMap<String, Logic>,
     #[serde(default)]
     da_lock: Option<crate::ieee1500::DestructiveAccess>,
+    /// The host's last level on each common pin (DA0 included).
+    #[serde(default)]
+    shared_levels: BTreeMap<String, Logic>,
 }
 /// DA[39:1]: vendor-specific DA test port pins (section 13.1).
 fn da_pin(pin: &str) -> bool {
@@ -132,6 +139,7 @@ impl PinStack {
             da_selected: None,
             da_wsp_held: BTreeMap::new(),
             da_lock: None,
+            shared_levels: BTreeMap::new(),
         };
         let mut device = stack.device.clone();
         device.derive_facts(SimTime(0), &stack.cores());
@@ -266,6 +274,12 @@ impl PinStack {
         self.ensure_not_paused()?;
         if self.frontier.is_some_and(|f| step.at <= f) {
             return Err("pin stack timestamp already processed".into());
+        }
+        if step.power_off {
+            return self.power_off(step);
+        }
+        for drive in &step.shared {
+            self.shared_levels.insert(drive.pin.clone(), drive.value);
         }
         // DA0 is a device input checked after earlier work has settled.
         let da0 = step
@@ -432,6 +446,83 @@ impl PinStack {
             self.da_lock = None;
         }
         self.step(step)
+    }
+    /// Supplies removed (sections 6.7, 6.12, 13.1.1, 13.5.6): every channel
+    /// is rebuilt from power-up with its fuses (hard lane/row images, their
+    /// uncertainty, consumed resources); soft repairs, self-repair runs, the
+    /// MR8 DA lockout, a DA session and its lock, CATTRIP's sensor latch,
+    /// channel disables and every pending event are gone. The host keeps
+    /// driving: its held levels reach the new receivers unpowered. A fuse
+    /// still being blown is outside the model (unsupported, as in Stack).
+    fn power_off(&mut self, step: PinStackStep) -> Result<()> {
+        if step.power_stable
+            || !step.ecc_reads.is_empty()
+            || !step.ecs_cycles.is_empty()
+            || step.channels.values().any(|d| !d.is_empty())
+        {
+            return Err("a power-off step carries only common-pin levels".into());
+        }
+        if self.frontier.is_some_and(|f| step.at <= f) {
+            return Err("pin stack timestamp already processed".into());
+        }
+        while let Some(due) = self.next_completion().filter(|t| *t < step.at) {
+            self.step(PinStackStep {
+                at: due,
+                ..Default::default()
+            })?;
+            self.ensure_not_paused()?;
+        }
+        let at = step.at;
+        if let Some((channel, until, what)) = self.channels.iter().find_map(|(c, s)| {
+            let core = s.core();
+            core.lane_repair()
+                .hard_in_progress(at)
+                .map(|p| (p.until, "hard lane repair"))
+                .or(core.row_repair().hard_in_progress(at).map(|p| (p.until, "hard repair")))
+                .or(core.row_repair().self_repair_running(at).map(|u| (u, "self repair")))
+                .map(|(until, what)| (*c, until, what))
+        }) {
+            return Err(format!(
+                "channel {channel}: power removed at {} fs before the {what} completes at {} fs leaves the fuses unknown; unsupported",
+                at.0, until.0
+            ));
+        }
+        for drive in &step.shared {
+            self.shared_levels.insert(drive.pin.clone(), drive.value);
+        }
+        let mask = self.channels.keys().fold(0u16, |m, c| m | (1 << c));
+        let mut sessions = BTreeMap::new();
+        for (&channel, old) in &self.channels {
+            let mut session = old.powered_off()?;
+            session.restore_fuses(old, at);
+            session.set_channel_available(mask);
+            let mut drives: Vec<PinDrive> = self
+                .shared_levels
+                .iter()
+                .filter(|(pin, _)| SHARED_PINS.contains(&pin.as_str()))
+                .map(|(pin, value)| PinDrive {
+                    pin: pin.clone(),
+                    driver: crate::pins::Driver::Controller,
+                    value: *value,
+                })
+                .collect();
+            drives.extend(old.held_channel_levels());
+            session
+                .advance_with_power(at, &drives, &[], &[], false)
+                .map_err(|e| format!("channel {channel}: {e}"))?;
+            sessions.insert(channel, session);
+        }
+        self.channels = sessions;
+        self.device.power_off(at.0);
+        self.device.stack_fact("", at.0, StackFactEvent::Power { stable: false }, vec![]);
+        let mut device = self.device.clone();
+        device.derive_facts(at, &self.cores());
+        self.device = device;
+        self.da_selected = None;
+        self.da_wsp_held.clear();
+        self.da_lock = None;
+        self.frontier = Some(at);
+        Ok(())
     }
     fn ensure_not_paused(&self) -> Result<()> {
         match self
@@ -647,10 +738,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-30\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-31\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-30\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-31\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

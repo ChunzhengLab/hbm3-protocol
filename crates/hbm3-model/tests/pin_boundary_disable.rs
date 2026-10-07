@@ -1,0 +1,234 @@
+//! Phase 7 joint acceptance on one PinStack execution path: Figure 7 floating
+//! CK, CHANNEL_DISABLE with tCHDIS, EXTEST_RX tSEXT/tHEXT on another channel,
+//! an unavailable channel floating, the DA shell, and the re-enable.
+//! Sources: ref/hbm3/JESD238B.01-HBM3.md Figure 7 note 1 (REF:995-997),
+//! sections 13.1 (REF:12552-12556), 13.5.2 (REF:13229-13263), 13.5.16
+//! (REF:15580-15596), Table 94 note 2, Table 134 notes 6/19/20. All profile
+//! parameters are synthetic.
+use hbm3_model::{
+    act_pin_session::ActPinSession,
+    config::Config,
+    pin_stack::{PinStack, PinStackStep},
+    pins::{Driver, Logic, PinDrive},
+    types::{SimDuration, SimTime},
+};
+use std::collections::BTreeMap;
+
+const NS: u64 = 1_000_000;
+const RELEASE: u64 = 200_000 * NS;
+const OPEN: u64 = RELEASE + 4_000_000 * NS;
+const CHDIS: u64 = 2_000 * NS;
+const SNAP: &str = "synthetic-phase7-joint";
+
+fn d(pin: impl Into<String>, value: Logic) -> PinDrive {
+    PinDrive {
+        pin: pin.into(),
+        driver: Driver::Controller,
+        value,
+    }
+}
+fn bit(v: bool) -> Logic {
+    if v { Logic::One } else { Logic::Zero }
+}
+fn config() -> Config {
+    let mut v: serde_json::Value =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap();
+    let e = serde_json::json!({"kind":"Synthetic","document":"phase 7 joint acceptance","locator":"invented capability and timing, not device certification"});
+    v["channel_disable"] =
+        serde_json::json!({"all_channels":e,"buffer_disable":{"value":CHDIS,"unit":"Fs","evidence":e}});
+    v["direct_access"] = serde_json::json!({"evidence":e});
+    v["extest"] = serde_json::json!({"output_valid":{"value":NS,"unit":"Fs","evidence":e},"input_setup":{"value":NS,"unit":"Fs","evidence":e},"input_hold":{"value":NS,"unit":"Fs","evidence":e}});
+    fn syn(v: &mut serde_json::Value, e: &serde_json::Value) {
+        if let Some(m) = v.as_object_mut() {
+            if m.contains_key("evidence") {
+                m.insert("evidence".into(), e.clone());
+            }
+            for child in m.values_mut() {
+                syn(child, e);
+            }
+        }
+    }
+    syn(&mut v, &e);
+    serde_json::from_value(v).unwrap()
+}
+fn session() -> ActPinSession {
+    ActPinSession::with_data_strobes(
+        config().validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic aperture".into(),
+    )
+    .unwrap()
+}
+/// Table 134 WSP wave (20 ns WRCK, 2 ns setup, 0.6 ns hold).
+fn cycle(r: u64, wir: bool, input: Option<Logic>, capture: bool, upd: bool) -> Vec<(u64, Vec<PinDrive>)> {
+    let mut e = vec![
+        (
+            r - 2 * NS,
+            vec![
+                d("SelectWIR", bit(wir)),
+                d("WSI", input.unwrap_or(Logic::Zero)),
+                d("ShiftWR", bit(input.is_some())),
+                d("CaptureWR", bit(capture)),
+            ],
+        ),
+        (r, vec![d("WRCK", Logic::One)]),
+        (r + 600_000, vec![d("ShiftWR", Logic::Zero), d("CaptureWR", Logic::Zero)]),
+    ];
+    if upd {
+        e.push((r + 8 * NS, vec![d("UpdateWR", Logic::One)]));
+    }
+    e.push((r + 10 * NS, vec![d("WRCK", Logic::Zero)]));
+    e.push((r + 10 * NS + 600_000, if upd { vec![d("UpdateWR", Logic::Zero)] } else { vec![] }));
+    e
+}
+#[derive(Clone)]
+struct Joint {
+    s: PinStack,
+    r: u64,
+}
+impl Joint {
+    fn step(&mut self, at: u64, shared: Vec<PinDrive>, channels: Vec<(u8, Vec<PinDrive>)>) {
+        self.s
+            .advance(PinStackStep {
+                at: SimTime(at),
+                shared,
+                channels: channels.into_iter().collect(),
+                power_stable: false,
+            })
+            .unwrap_or_else(|e| panic!("at {at}: {e}"));
+    }
+    fn cycle(&mut self, wir: bool, input: Option<Logic>, capture: bool, upd: bool) -> u64 {
+        let r = self.r;
+        for (at, ds) in cycle(r, wir, input, capture, upd) {
+            self.step(at, ds, vec![]);
+        }
+        self.r += 20 * NS;
+        r
+    }
+    fn load(&mut self, code: u16) {
+        self.cycle(true, None, false, false);
+        for i in 0..13 {
+            self.cycle(true, Some(bit(code & (1 << i) != 0)), false, false);
+        }
+        self.cycle(true, None, false, true);
+        self.cycle(false, None, false, false);
+    }
+    fn captured(&self, channel: u8, index: usize) -> Logic {
+        self.s.channel(channel).unwrap().inspect_core().test_port.boundary_bits()[index]
+    }
+}
+fn pde() -> Vec<PinDrive> {
+    (0..4)
+        .map(|i| d(format!("R{i}"), bit(i % 2 == 1)))
+        .chain((0..3).map(|i| d(format!("C{i}"), Logic::One)))
+        .collect()
+}
+
+#[test]
+fn figure7_disable_extest_da_and_reenable_compose_on_one_stack() {
+    let s = PinStack::new(BTreeMap::from([(0, session()), (1, session())])).unwrap();
+    let mut j = Joint { s, r: OPEN + 110 * NS };
+    // Power-up: channel a floats CK (Figure 7), channel b holds it static;
+    // channel c (2) is not in the stack and floats.
+    // DA0 floats (internal pull-down).
+    let mut shared: Vec<_> = [
+        "WRCK", "WRST_n", "SelectWIR", "CaptureWR", "ShiftWR", "UpdateWR", "WSI", "RESET_n",
+    ]
+    .into_iter()
+    .map(|p| d(p, Logic::Zero))
+    .collect();
+    shared.push(d("DA0", Logic::Z));
+    j.s.advance(PinStackStep {
+        at: SimTime(0),
+        shared,
+        channels: BTreeMap::from([
+            (0, vec![d("CK_t", Logic::Z), d("CK_c", Logic::Z)]),
+            (1, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]),
+            (2, vec![d("CK_t", Logic::Z), d("DQ0", Logic::Z)]),
+        ]),
+        power_stable: true,
+    })
+    .unwrap();
+    j.step(RELEASE, vec![d("RESET_n", Logic::One)], vec![]);
+    j.step(OPEN + 100 * NS, vec![d("WRST_n", Logic::One)], vec![]);
+    for _ in 0..3 {
+        j.cycle(false, None, false, false);
+    }
+    // CHANNEL_DISABLE on channel a only; its buffers go off tCHDIS later.
+    j.load(0x14);
+    j.cycle(false, Some(Logic::One), false, false);
+    let u = j.cycle(false, None, false, true) + 10 * NS;
+    assert!(j.s.channel(0).unwrap().inspect_core().test_port.disabled);
+    // EXTEST_RX on channel b while a's tCHDIS is still pending; a's
+    // disabled wrapper does not respond.
+    j.load((1 << 8) | 1);
+    let index = |pin: &str| crate_names(1).iter().position(|n| n == pin).unwrap();
+    let (dq5, dq6) = (index("DQ5"), index("DQ6"));
+    j.step(j.r - 5 * NS, vec![], vec![(1, vec![d("DQ5", Logic::One), d("DQ6", Logic::One)])]);
+    let r = j.r;
+    let events = cycle(r, false, None, true, false);
+    let (early, late): (Vec<_>, Vec<_>) = events.into_iter().partition(|(at, _)| *at <= r + 600_000);
+    for (at, ds) in early {
+        j.step(at, ds, vec![]);
+    }
+    j.r += 20 * NS;
+    assert!(r + 20 * NS < u + CHDIS, "both obligations pending at the snapshot");
+    // Snapshot with a's buffer-off and b's capture hold both pending.
+    let restored = Joint {
+        s: PinStack::from_snapshot_bytes(&j.s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap(),
+        r: j.r,
+    };
+    let mut branches = [j, restored];
+    for b in &mut branches {
+        // DQ6 changes inside tHEXT (after the 600ps confirmation).
+        b.step(r + 800_000, vec![], vec![(1, vec![d("DQ6", Logic::Zero)])]);
+        for (at, ds) in late.clone() {
+            b.step(at, ds, vec![]);
+        }
+        assert_eq!(b.captured(1, dq5), Logic::One);
+        assert_eq!(b.captured(1, dq6), Logic::X);
+        assert_eq!(b.captured(0, dq5), Logic::X, "disabled a never captured");
+        // Channel a's host makes CK static while its buffers are off.
+        b.step(u + CHDIS + NS, vec![], vec![(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]);
+        b.step(u + CHDIS + 2 * NS, vec![], vec![(2, vec![d("R3", Logic::Z)])]);
+    }
+    let [mut j, restored] = branches;
+    for c in [0, 1] {
+        assert_eq!(
+            j.s.channel(c).unwrap().inspect_core(),
+            restored.s.channel(c).unwrap().inspect_core(),
+            "channel {c}: snapshot and continuous execution diverged"
+        );
+    }
+    assert_eq!(j.s.facts(), restored.s.facts());
+    // DA session (tINIT1 long passed): every WSO LOW, TEMP/CATTRIP invalid.
+    let t = u + CHDIS + 10 * NS;
+    j.step(t, vec![d("DA0", Logic::One)], vec![]);
+    for c in [0, 1, 2] {
+        assert_eq!(j.s.wso(c), Logic::Zero);
+    }
+    assert_eq!(j.s.cattrip(), Logic::X);
+    j.step(t + NS, vec![d("DA0", Logic::Z)], vec![]);
+    assert!(j.s.da_lock().is_some());
+    // Both resets LOW: a is re-enabled with the CK level held during the
+    // disable, and the DA lock is satisfied by this RESET_n LOW.
+    j.step(t + 2 * NS, vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)], vec![]);
+    j.step(t + 3 * NS, vec![], vec![]);
+    assert!(!j.s.channel(0).unwrap().inspect_core().test_port.disabled);
+    assert!(j.s.da_lock().is_none());
+    // The release (after tPW_RESET) is a static-CK release for a as well:
+    // both channels accept the initial PDE/CNOP.
+    let release = t + 2 * NS + 2_000 * NS;
+    j.step(release, vec![d("RESET_n", Logic::One)], vec![]);
+    j.step(release + NS, vec![], vec![(0, pde()), (1, pde())]);
+    j.step(release + 10 * NS, vec![], vec![]);
+    assert!(!j.s.stopped());
+}
+/// Table 110 names, for the index assertions above.
+fn crate_names(channel: u8) -> Vec<String> {
+    hbm3_model::boundary::wbr_pins(channel)
+        .into_iter()
+        .map(|p| p.unwrap_or_default())
+        .collect()
+}

@@ -1662,6 +1662,18 @@ impl ActPinSession {
             .as_mut()
             .ok_or("internal: pin stage context missing")?;
         let mut physical_drives = std::mem::take(&mut pending.drives);
+        // The host's levels are recorded before any buffer filtering: a
+        // re-enabled receiver sees the level held now (section 13.5.16).
+        for drive in &physical_drives {
+            let before = self
+                .controller_levels
+                .insert(drive.pin.clone(), drive.value);
+            if drive.value == crate::pins::Logic::Z
+                && before.is_some_and(|l| l != crate::pins::Logic::Z)
+            {
+                self.controller_released.insert(drive.pin.clone(), at);
+            }
+        }
         // Section 13.5.16: a disabled channel turns its AWORD and DWORD
         // input and output buffers off (by tCHDIS after the UpdateWR); CK
         // and WDQS may float. Only the common reset and wrapper pins still
@@ -1675,10 +1687,28 @@ impl ActPinSession {
                     .push(crate::read_pins::ReadPinAction::Boundary(Some(Default::default())));
             }
         }
-        if !disabled && self.buffers_off_at.take().is_some() {
+        if !disabled && let Some(off) = self.buffers_off_at.take() {
             // Re-enabled (both resets LOW). RESET_n LOW is a functional
             // reset, whose mission invalidation already dropped a buffer-off
-            // still pending from tCHDIS.
+            // still pending from tCHDIS. The receivers turn back on at the
+            // host's current levels; edges while they were off are gone.
+            if at > off {
+                let fresh: std::collections::BTreeSet<String> =
+                    physical_drives.iter().map(|d| d.pin.clone()).collect();
+                physical_drives.extend(
+                    self.controller_levels
+                        .iter()
+                        .filter(|(pin, _)| {
+                            !fresh.contains(*pin)
+                                && !crate::pin_stack::SHARED_PINS.contains(&pin.as_str())
+                        })
+                        .map(|(pin, value)| PinDrive {
+                            pin: pin.clone(),
+                            driver: crate::pins::Driver::Controller,
+                            value: *value,
+                        }),
+                );
+            }
             for pc in 0..2 {
                 self.output_queue.entry(at).or_default().actions[pc]
                     .push(crate::read_pins::ReadPinAction::Boundary(None));
@@ -1686,16 +1716,6 @@ impl ActPinSession {
         }
         if self.buffers_off_at.is_some_and(|off| at >= off) {
             physical_drives.retain(|d| crate::pin_stack::SHARED_PINS.contains(&d.pin.as_str()));
-        }
-        for drive in &physical_drives {
-            let before = self
-                .controller_levels
-                .insert(drive.pin.clone(), drive.value);
-            if drive.value == crate::pins::Logic::Z
-                && before.is_some_and(|l| l != crate::pins::Logic::Z)
-            {
-                self.controller_released.insert(drive.pin.clone(), at);
-            }
         }
         // Section 13.5.2 (REF:13233-13235): under EXTEST_TX every AWORD and
         // DWORD bump is a device output; a host driver on one contends.

@@ -1628,3 +1628,37 @@ fn reenable_before_tchdis_cancels_the_pending_buffer_off() {
         "a cancelled tCHDIS tri-stated the re-enabled channel"
     );
 }
+#[test]
+fn reenabled_receivers_see_the_level_held_during_disable() {
+    // REF:15584: re-enabled by both resets LOW, then the stable-power
+    // initialization. The host made CK static while the buffers were off
+    // (Figure 7 lets it float before); the re-enabled receivers take that
+    // held level, so the reset release is a tINIT2 static-CK release and
+    // the normal PDE/CNOP follows.
+    let mut p = floating_physical();
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.cycle(false, None, false, true);
+    p.cycle(false, None, false, false);
+    assert!(p.s.inspect_core().test_port.disabled);
+    // Dropped by the off buffers, but held by the host.
+    p.at(p.t + NS, vec![d("CK_t", Logic::One), d("CK_c", Logic::Zero)]);
+    p.at(p.t + NS, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]);
+    p.at(p.t + NS, vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)]);
+    p.at(p.t + NS, vec![]);
+    assert!(!p.s.inspect_core().test_port.disabled);
+    let release = p.t + 2_000 * NS;
+    p.at(release, vec![d("RESET_n", Logic::One)]);
+    let pde = vec![
+        d("R0", Logic::Zero),
+        d("R1", Logic::One),
+        d("R2", Logic::Zero),
+        d("R3", Logic::One),
+        d("C0", Logic::One),
+        d("C1", Logic::One),
+        d("C2", Logic::One),
+    ];
+    p.at(release + NS, pde);
+    p.at(release + 10 * NS, vec![]);
+    assert!(!p.s.stopped());
+}

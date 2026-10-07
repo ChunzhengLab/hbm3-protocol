@@ -333,3 +333,114 @@ fn pin_stack_power_off_keeps_fuses_and_drops_soft_lanes() {
     assert_eq!(lanes.shadow.0[0], 0xf, "soft DQ repair gone");
     assert!(lanes.pending.is_none());
 }
+
+/// Phase 8 joint acceptance on one PinStack: hard and soft lane repairs on
+/// two channels, a channel-local fault on one, the other going on, a
+/// snapshot, then power removal: the fuses survive, the soft vector, the
+/// fault and every pending event do not, in restored and continuous runs
+/// alike; a common input with the fault present stops the stack.
+#[test]
+fn fault_power_off_and_repairs_compose_on_one_stack() {
+    let s = PinStack::new(BTreeMap::from([(0, lane_session()), (2, lane_session())])).unwrap();
+    let mut j = Joint { s, r: OPEN + 110 * NS };
+    let shared: Vec<_> = [
+        "WRCK", "WRST_n", "SelectWIR", "CaptureWR", "ShiftWR", "UpdateWR", "WSI", "RESET_n",
+    ]
+    .into_iter()
+    .map(|p| d(p, Logic::Zero))
+    .collect();
+    j.s.advance(PinStackStep {
+        at: SimTime(0),
+        shared,
+        channels: BTreeMap::from([
+            (0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]),
+            (2, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]),
+        ]),
+        power_stable: true,
+        ..Default::default()
+    })
+    .unwrap();
+    j.step(RELEASE, vec![d("RESET_n", Logic::One)], vec![]);
+    j.step(OPEN + 100 * NS, vec![d("WRST_n", Logic::One)], vec![]);
+    for _ in 0..3 {
+        j.cycle(false, None, false, false);
+    }
+    // Hard lane repair on a only (WIR channel select 0), soft on c (2).
+    let hard = j.program(0x13, &lane_bits(&[(5, 0)]));
+    j.r = j.r.max(hard + HL + 4 * NS);
+    j.step(hard + HL + NS, vec![], vec![]);
+    let soft = j.program((2 << 8) | 0x12, &lane_bits(&[(0, 4)]));
+    let quiet = soft + SL + 100 * NS;
+    j.step(quiet, vec![], vec![]);
+    assert_eq!(j.s.channel(0).unwrap().lane_repair().hard.0[5], 0);
+    assert_eq!(j.s.channel(2).unwrap().lane_repair().shadow.0[0], 4);
+    // A channel-local input error on c, long after the last common input.
+    j.s.advance(PinStackStep {
+        at: SimTime(quiet + NS),
+        channels: BTreeMap::from([(2, vec![d("NOPE", Logic::One)])]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(j.s.faulted().contains_key(&2));
+    assert_eq!(j.s.wso(2), Logic::X);
+    // a goes on with its own pins.
+    j.s.advance(PinStackStep {
+        at: SimTime(quiet + 2 * NS),
+        channels: BTreeMap::from([
+            (0, vec![d("DQ0", Logic::Z)]),
+            (2, vec![d("DQ0", Logic::One)]),
+        ]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!j.s.stopped());
+    let mut shared_step = j.clone();
+    assert!(shared_step
+        .s
+        .advance(PinStackStep {
+            at: SimTime(quiet + 3 * NS),
+            shared: vec![d("WRST_n", Logic::Zero)],
+            ..Default::default()
+        })
+        .is_err());
+    let restored = Joint {
+        s: PinStack::from_snapshot_bytes(&j.s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap(),
+        r: j.r,
+    };
+    let mut branches = [j, restored];
+    for b in &mut branches {
+        b.s.advance(PinStackStep {
+            at: SimTime(quiet + 4 * NS),
+            power_off: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(b.s.faulted().is_empty());
+        assert_eq!(b.s.channel(0).unwrap().lane_repair().hard.0[5], 0, "fuse kept");
+        assert_eq!(b.s.channel(2).unwrap().lane_repair().shadow.0[0], 0xf, "soft gone");
+        b.s.advance(PinStackStep {
+            at: SimTime(quiet + 5 * NS),
+            shared: vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)],
+            power_stable: true,
+            ..Default::default()
+        })
+        .unwrap();
+        // Nothing from before the power cycle is still due.
+        assert!(b
+            .s
+            .next_completion()
+            .is_none_or(|t| t.0 > quiet + 5 * NS));
+    }
+    let [a, b] = branches;
+    for c in [0, 2] {
+        assert_eq!(
+            a.s.channel(c).unwrap().inspect_core(),
+            b.s.channel(c).unwrap().inspect_core()
+        );
+        assert_eq!(
+            a.s.channel(c).unwrap().lane_repair(),
+            b.s.channel(c).unwrap().lane_repair()
+        );
+    }
+    assert_eq!(a.s.facts(), b.s.facts());
+}

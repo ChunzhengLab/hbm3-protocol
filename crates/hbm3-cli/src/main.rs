@@ -4,6 +4,7 @@ mod pin_stack_run;
 mod pin_step;
 mod provenance;
 mod replay;
+mod stack_run;
 mod step;
 mod wsp_run;
 use hbm3_model::{
@@ -47,6 +48,7 @@ fn run() -> Result<(), String> {
         }
         Some("run-wsp") if args.len()==4 && args[2]=="--profile" => {wsp_run::run(&args[1],&args[3])?;}
         Some("run-pin-stack") if args.len()==2 => {pin_stack_run::run(&args[1])?;}
+        Some("run-stack") if args.len()==2 => {stack_run::run(&args[1])?;}
         Some("run-pins") if (args.len()==4 || (args.len()==6 && args[4]=="--vcd")) && args[2]=="--profile" => {
             pin_run::run(&args[1],&args[3],args.get(5).map(String::as_str))?;
         }
@@ -102,7 +104,7 @@ fn run() -> Result<(), String> {
                 println!("{}",serde_json::to_string(&observation).map_err(|e|e.to_string())?);
             }
         }
-        _=>return Err("usage: hbm3 run-wsp <wsp.jsonl> --profile <profile.json> | step-pins <pins.jsonl> --profile <profile.json> | resume <checkpoint> | step <inputs.jsonl> --profile <profile.json> | replay <inputs.jsonl> --profile <profile.json> [--expect <trace.jsonl>] [--until-fs <fs>] | run-pins <pins.jsonl> --profile <profile.json> [--vcd <output.vcd>] | run-pin-stack <stack.jsonl> | run <scenario.jsonl> --profile <profile.json> | validate-profile <profile.json> | profiles | act <density-code> <rise1|fall1|rise2> <R0..R9> | schedule <synthetic.jsonl>".into())
+        _=>return Err("usage: hbm3 run-wsp <wsp.jsonl> --profile <profile.json> | step-pins <pins.jsonl> --profile <profile.json> | resume <checkpoint> | step <inputs.jsonl> --profile <profile.json> | replay <inputs.jsonl> --profile <profile.json> [--expect <trace.jsonl>] [--until-fs <fs>] | run-pins <pins.jsonl> --profile <profile.json> [--vcd <output.vcd>] | run-pin-stack <stack.jsonl> | run-stack <stack.jsonl> | run <scenario.jsonl> --profile <profile.json> | validate-profile <profile.json> | profiles | act <density-code> <rise1|fall1|rise2> <R0..R9> | schedule <synthetic.jsonl>".into())
     }
     Ok(())
 }

@@ -515,3 +515,131 @@ fn unavailable_channel_pins_float() {
         assert!(error.contains(needle), "{channel}/{pin}: {error}");
     }
 }
+
+/// Phase 8 limited continue: a failure of one channel's own input, with no
+/// common input awaiting confirmation and nothing device-level depending on
+/// that channel, stops only that channel. The others go on; its WSO and an
+/// otherwise-LOW CATTRIP become unknown; its later inputs are recorded but
+/// not evaluated; a common input then stops the stack; power-off rebuilds.
+#[test]
+fn a_channel_local_failure_faults_only_that_channel() {
+    let start = || {
+        let mut s = PinStack::new(BTreeMap::from([
+            (0, columns(resettable(NS))),
+            (2, columns(resettable(NS))),
+        ]))
+        .unwrap();
+        let mut plan = Plan::default();
+        for channel in [0, 2] {
+            plan.channel(0, channel, bit("CK_t", false));
+            plan.channel(0, channel, bit("CK_c", true));
+        }
+        plan.shared(0, bit("RESET_n", true));
+        plan.step(NS);
+        plan.run(&mut s).unwrap();
+        s
+    };
+    let bad = |s: &mut PinStack, at: u64| {
+        s.advance(PinStackStep {
+            at: SimTime(at),
+            channels: BTreeMap::from([(0, vec![drive("NOPE", Logic::One)])]),
+            ..Default::default()
+        })
+    };
+    // Inside a common input's confirmation window the cause is not
+    // channel-local: the whole stack stops, as before.
+    let mut early = PinStack::new(BTreeMap::from([
+        (0, columns(resettable(NS))),
+        (2, columns(resettable(NS))),
+    ]))
+    .unwrap();
+    early
+        .advance(PinStackStep {
+            at: SimTime(0),
+            shared: vec![bit("RESET_n", true)],
+            channels: BTreeMap::from([
+                (0, vec![bit("CK_t", false), bit("CK_c", true)]),
+                (2, vec![bit("CK_t", false), bit("CK_c", true)]),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(bad(&mut early, 5_000).is_err());
+    assert!(early.stopped());
+
+    let mut s = start();
+    assert_eq!(s.cattrip(), Logic::Zero);
+    bad(&mut s, 2 * NS).unwrap();
+    assert!(!s.stopped());
+    assert_eq!(s.faulted().keys().copied().collect::<Vec<_>>(), [0]);
+    assert!(s.faulted()[&0].1.contains("unknown pin NOPE"));
+    assert_eq!(s.wso(0), Logic::X);
+    assert_eq!(s.cattrip(), Logic::X);
+    // Channel c goes on (RNOP/CNOP on its CK); inputs to a are recorded,
+    // not evaluated.
+    s.advance(PinStackStep {
+        at: SimTime(3 * NS - 20_000),
+        channels: BTreeMap::from([(
+            2,
+            (0..10)
+                .map(|i| bit(format!("R{i}"), true))
+                .chain((0..8).map(|i| bit(format!("C{i}"), true)))
+                .collect(),
+        )]),
+        ..Default::default()
+    })
+    .unwrap();
+    s.advance(PinStackStep {
+        at: SimTime(3 * NS),
+        channels: BTreeMap::from([
+            (0, vec![drive("NOPE", Logic::One)]),
+            (2, vec![bit("CK_t", true), bit("CK_c", false)]),
+        ]),
+        ..Default::default()
+    })
+    .unwrap();
+    s.advance(PinStackStep {
+        at: SimTime(3 * NS + NS / 2),
+        channels: BTreeMap::from([(2, vec![bit("CK_t", false), bit("CK_c", true)])]),
+        ..Default::default()
+    })
+    .unwrap();
+    let observed = s.drain_observations();
+    assert!(observed
+        .iter()
+        .any(|(c, o)| *c == 0 && o.kind == "FaultedChannelInputIgnored"));
+    assert!(observed.iter().any(|(c, _)| *c == 2));
+    // A snapshot keeps the fault.
+    let restored = PinStack::from_snapshot_bytes(&s.snapshot_bytes("fault").unwrap(), "fault").unwrap();
+    assert_eq!(restored.faulted(), s.faulted());
+    // A common input is not certified with a channel faulted.
+    let mut shared = s.clone();
+    assert!(shared
+        .advance(PinStackStep {
+            at: SimTime(4 * NS),
+            shared: vec![bit("RESET_n", false)],
+            ..Default::default()
+        })
+        .unwrap_err()
+        .contains("faulted"));
+    assert!(shared.stopped());
+    // Power removal rebuilds every channel.
+    s.advance(PinStackStep {
+        at: SimTime(4 * NS),
+        power_off: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(s.faulted().is_empty());
+    assert_eq!(s.wso(0), Logic::Zero);
+}
+fn columns(c: Config) -> ActPinSession {
+    // Column pins too: power-up from reset needs them (CNOP).
+    ActPinSession::with_columns(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic multi-channel fixture".into(),
+    )
+    .unwrap()
+}

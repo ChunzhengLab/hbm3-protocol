@@ -83,6 +83,13 @@ pub struct PinStack {
     /// The host's last level on each common pin (DA0 included).
     #[serde(default)]
     shared_levels: BTreeMap<String, Logic>,
+    /// Channels stopped by a failure of their own while the others go on
+    /// (time and reason); only power removal rebuilds them.
+    #[serde(default)]
+    faulted: BTreeMap<u8, (SimTime, String)>,
+    /// The last step with common inputs (their confirmation may still fail).
+    #[serde(default)]
+    last_shared: Option<SimTime>,
 }
 /// DA[39:1]: vendor-specific DA test port pins (section 13.1).
 fn da_pin(pin: &str) -> bool {
@@ -140,6 +147,8 @@ impl PinStack {
             da_wsp_held: BTreeMap::new(),
             da_lock: None,
             shared_levels: BTreeMap::new(),
+            faulted: BTreeMap::new(),
+            last_shared: None,
         };
         let mut device = stack.device.clone();
         device.derive_facts(SimTime(0), &stack.cores());
@@ -172,9 +181,17 @@ impl PinStack {
         if self.da_selected.is_some() {
             return Logic::Zero;
         }
+        // A faulted channel's wrapper is no longer evaluated (model unknown).
+        if self.faulted.contains_key(&channel) {
+            return Logic::X;
+        }
         self.channels
             .get(&channel)
             .map_or(Logic::Zero, |s| s.wso().unwrap_or(Logic::Zero))
+    }
+    /// Channels stopped by their own failure, with time and reason.
+    pub fn faulted(&self) -> &BTreeMap<u8, (SimTime, String)> {
+        &self.faulted
     }
     /// Whether DA0 currently selects the DA test port (section 13.1).
     pub fn da_selected(&self) -> bool {
@@ -197,8 +214,15 @@ impl PinStack {
         if self.da_selected.is_some() {
             return Logic::X;
         }
-        self.boundary_pin(crate::boundary::CATTRIP_CHANNEL, 120)
-            .unwrap_or_else(|| self.device.cattrip_at(self.frontier.map_or(0, |t| t.0)))
+        let value = self
+            .boundary_pin(crate::boundary::CATTRIP_CHANNEL, 120)
+            .unwrap_or_else(|| self.device.cattrip_at(self.frontier.map_or(0, |t| t.0)));
+        // A faulted channel's MR7 force bit is no longer known: only a HIGH
+        // that does not depend on it stays certified.
+        if !self.faulted.is_empty() && value == Logic::Zero {
+            return Logic::X;
+        }
+        value
     }
     /// A mid-stack bump under EXTEST on its channel (Table 110 bits
     /// 120/121): Z under EXTEST_RX, the WBR under EXTEST_TX.
@@ -224,8 +248,9 @@ impl PinStack {
     pub fn next_completion(&self) -> Option<SimTime> {
         let after = self.frontier.map_or(0, |f| f.0);
         self.channels
-            .values()
-            .filter_map(ActPinSession::next_completion)
+            .iter()
+            .filter(|(c, _)| !self.faulted.contains_key(c))
+            .filter_map(|(_, s)| s.next_completion())
             .chain(self.thermal.keys().copied())
             .chain(self.device.next_thermal_wake(after).map(SimTime))
             .min()
@@ -521,6 +546,7 @@ impl PinStack {
         self.da_selected = None;
         self.da_wsp_held.clear();
         self.da_lock = None;
+        self.faulted.clear();
         self.frontier = Some(at);
         Ok(())
     }
@@ -551,6 +577,20 @@ impl PinStack {
         let at = step.at;
         let evidence = self.thermal.get(&at).cloned().unwrap_or_default();
         let broadcast = !step.shared.is_empty() || step.power_stable || !evidence.is_empty();
+        // With a channel faulted, a common input would reach a wrapper and
+        // receivers the model no longer evaluates: not certified.
+        if broadcast && !self.faulted.is_empty() {
+            self.stopped = true;
+            return Err(format!(
+                "common input at {} fs while channel(s) {:?} are faulted cannot be certified; only power removal rebuilds them",
+                at.0,
+                self.faulted.keys().collect::<Vec<_>>()
+            ));
+        }
+        if broadcast {
+            self.last_shared = Some(at);
+        }
+        let facts_before = self.device.facts.len();
         let backup = self.clone();
         self.thermal.remove(&at);
         self.device.begin_step();
@@ -620,6 +660,27 @@ impl PinStack {
         }
         let mut failures = vec![];
         for (&channel, session) in &mut self.channels {
+            if self.faulted.contains_key(&channel) {
+                if step.channels.get(&channel).is_some_and(|d| !d.is_empty())
+                    || step.ecc_reads.contains_key(&channel)
+                    || step.ecs_cycles.contains_key(&channel)
+                {
+                    self.observations.push((
+                        channel,
+                        crate::device::Observation {
+                            command: None,
+                            at,
+                            kind: "FaultedChannelInputIgnored".into(),
+                            id: String::new(),
+                            detail: "the channel stopped on its own failure; its inputs are not evaluated".into(),
+                            beat: None,
+                            data_evidence: None,
+                            index: None,
+                        },
+                    ));
+                }
+                continue;
+            }
             // The reported band is evidence for every channel (6.6.1).
             if let Some(error) = bands
                 .iter()
@@ -673,6 +734,23 @@ impl PinStack {
                 withdraw = true;
             }
         }
+        if !failures.is_empty() && !withdraw && self.isolatable(at, &failures) {
+            // Limited continue: these channels' own failures stop only them.
+            for (channel, error, diagnostic) in failures {
+                self.faulted.insert(channel, (at, error.clone()));
+                if let Some(diagnostic) = diagnostic {
+                    self.device.diagnostics.push(StackDiagnostic {
+                        channel: Some(channel),
+                        diagnostic,
+                        withdrawn: false,
+                        attempt: vec![],
+                    });
+                }
+            }
+            self.frontier = Some(at);
+            self.settle_device(at, &levels, first);
+            return self.check_faulted_device(facts_before);
+        }
         if !failures.is_empty() {
             let mut attempt = vec![];
             if withdraw {
@@ -720,6 +798,83 @@ impl PinStack {
         }
         self.frontier = Some(at);
         self.settle_device(at, &levels, first);
+        self.check_faulted_device(facts_before)
+    }
+    /// Whether the failures of a non-broadcast step may stop only their
+    /// channels: no common input still awaiting confirmation, and nothing
+    /// device-level that depends on those channels (CATTRIP force, ARFM
+    /// levels, EXTEST on the mid-stack channels, repairs and their locks,
+    /// a DA session).
+    fn isolatable(&self, at: SimTime, failures: &[(u8, String, Option<Diagnostic>)]) -> bool {
+        let window = self
+            .channels
+            .values()
+            .map(|s| s.input_hold().0)
+            .max()
+            .unwrap_or(0);
+        // A device-wide lock (repair or DA session) is device-level, and a
+        // stack with no healthy channel left has nothing to continue.
+        let healthy = self
+            .channels
+            .keys()
+            .any(|c| !self.faulted.contains_key(c) && failures.iter().all(|(f, _, _)| f != c));
+        if self
+            .last_shared
+            .is_some_and(|t| at.0 <= t.0.saturating_add(window))
+            || self.da_selected.is_some()
+            || self.da_lock.is_some()
+            || DeviceState::repair_lock(&self.cores()).is_some()
+            || !healthy
+        {
+            return false;
+        }
+        let arfm = self.channels.values().any(|s| {
+            s.core()
+                .mode_register(8)
+                .ok()
+                .flatten()
+                .is_some_and(|v| (v >> 4) & 3 != 0)
+        });
+        !arfm
+            && failures.iter().all(|(channel, _, _)| {
+                let Some(session) = self.channels.get(channel) else {
+                    return false;
+                };
+                let core = session.core();
+                let port = core.test_port();
+                let mid_stack_scan = matches!(
+                    *channel,
+                    crate::boundary::TEMP_CHANNEL | crate::boundary::CATTRIP_CHANNEL
+                ) && matches!(
+                    port.instruction,
+                    crate::ieee1500::Instruction::ExtestRx { .. }
+                        | crate::ieee1500::Instruction::ExtestTx { .. }
+                ) && port.selected();
+                let rows = core.row_repair();
+                core.known_mode_bit(7, 7) == Some(false)
+                    && !mid_stack_scan
+                    && rows.pending.is_none()
+                    && rows.reset_required.is_none()
+                    && !matches!(
+                        rows.self_repair.run,
+                        crate::row_repair::SelfRepairRun::Running { .. }
+                    )
+                    && core.lane_repair().pending.is_none()
+            })
+    }
+    /// While a channel is faulted, an ARFM level change elsewhere would need
+    /// its (unknown) level to agree (section 6.3.2.8): not certified.
+    fn check_faulted_device(&mut self, facts_before: usize) -> Result<()> {
+        if self.faulted.is_empty() {
+            return Ok(());
+        }
+        if self.device.facts[facts_before..]
+            .iter()
+            .any(|f| matches!(f.event, StackFactEvent::ArfmLevel { .. }))
+        {
+            self.stopped = true;
+            return Err("an ARFM level changed while a channel is faulted; device-wide agreement cannot be certified".into());
+        }
         Ok(())
     }
     /// Fold a step's committed channel work into the device state.
@@ -738,10 +893,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-33\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-34\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-33\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-34\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

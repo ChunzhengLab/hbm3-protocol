@@ -330,6 +330,17 @@ impl ActPinSession {
     pub fn row_repair(&self) -> &crate::row_repair::RowRepairState {
         self.core.row_repair()
     }
+    /// How long this session waits to confirm an input (its sampling hold).
+    pub(crate) fn input_hold(&self) -> SimDuration {
+        let wsp = self
+            .core
+            .config()
+            .raw()
+            .wsp
+            .as_ref()
+            .map_or(SimDuration(0), |w| w.lag());
+        SimDuration(self.hold.0.max(wsp.0))
+    }
     /// The host's last level on every non-common bump of this channel.
     pub(crate) fn held_channel_levels(&self) -> Vec<PinDrive> {
         self.controller_levels

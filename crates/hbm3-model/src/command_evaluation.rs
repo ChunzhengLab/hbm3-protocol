@@ -338,11 +338,12 @@ impl Simulator {
             })
         {
             out.coverage.evaluated_domains.push(Domain::Initialization);
+            let (source, fact) = access.lock_rule();
             gate(
                 &mut out,
                 S::NeedsAction,
                 &format!("{} requires external RESET_n", access.instruction),
-                "JESD238B.01 Table 133 note 4",
+                source,
                 None,
                 format!(
                     "normal operation on any channel is not supported after {}; RESET_n LOW is required",
@@ -350,7 +351,7 @@ impl Simulator {
                 ),
                 vec![Cause::Fact(FactRef {
                     operation: access.operation.clone(),
-                    fact: FactKey::TestPortAction,
+                    fact,
                 })],
             );
             out.finish();

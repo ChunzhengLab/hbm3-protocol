@@ -193,6 +193,22 @@ pub struct DestructiveAccess {
     pub at: SimTime,
     pub instruction: String,
 }
+/// `DestructiveAccess::instruction` of the device lock a DA test port
+/// session leaves (section 13.1); its operation is a stack fact.
+pub const DA_ACCESS: &str = "DA test port";
+impl DestructiveAccess {
+    /// The rule source and the cited fact kind of this access's lock.
+    pub(crate) fn lock_rule(&self) -> (&'static str, crate::contracts::FactKey) {
+        if self.instruction == DA_ACCESS {
+            ("JESD238B.01 section 13.1", crate::contracts::FactKey::StackFact)
+        } else {
+            (
+                "JESD238B.01 Table 133 note 4",
+                crate::contracts::FactKey::TestPortAction,
+            )
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LoopbackViews {
     pub dword: Vec<Logic>,

@@ -25,6 +25,8 @@ use std::collections::BTreeMap;
 pub const T_INIT3_FS: u64 = 4_000_000_000_000;
 /// Table 7: CATTRIP driven LOW at most tINIT6 after RESET_n assertion.
 pub const T_INIT6_FS: u64 = 100_000_000;
+/// tINIT1 (Table 7): 200 us after stable power.
+pub const T_INIT1_FS: u64 = 200_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StackEvent {
@@ -69,6 +71,8 @@ pub enum StackFactEvent {
     CattripForce { channel: u8, forced: Option<bool> },
     ArfmLevel { channel: u8, level: Option<u8> },
     RefreshBand { band: crate::thermal::RefreshBand },
+    /// DA0 selected (true) or released (false) the DA test port (13.1).
+    DirectAccess { selected: bool },
 }
 /// A device-scoped fact. `sources` are channel facts it derives from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +169,10 @@ pub struct DeviceState {
     /// Start of the current power cycle: no channel fact before it can be
     /// the cause of a device change (a re-created core's configuration).
     power_epoch: u64,
+    /// When supplies were declared stable in this power cycle; None for a
+    /// preinitialized device (powered long before the simulation).
+    #[serde(default)]
+    power_stable_at: Option<u64>,
 }
 /// CATTRIP state, reported band and per-channel force bits.
 type ThermalState = (Cattrip, Option<crate::thermal::RefreshBand>, BTreeMap<u8, Option<bool>>);
@@ -206,7 +214,22 @@ impl DeviceState {
             step_start: None,
             force_changes: vec![],
             power_epoch: 0,
+            power_stable_at: None,
         }
+    }
+    /// Section 13.1: the DA test port may be enabled after stable power
+    /// (tINIT0) and at least tINIT1; RESET_n is irrelevant.
+    pub(crate) fn da_enable_ready(&self, at: u64) -> Result<()> {
+        if self.cattrip.phase == CattripPhase::Unpowered {
+            return Err("DA test port enabled before stable power (tINIT0); section 13.1".into());
+        }
+        if self
+            .power_stable_at
+            .is_some_and(|stable| at < stable.saturating_add(T_INIT1_FS))
+        {
+            return Err("DA test port enabled before tINIT1 after stable power; section 13.1".into());
+        }
+        Ok(())
     }
     /// Record the pre-step thermal state.
     pub(crate) fn begin_step(&mut self) {
@@ -300,6 +323,7 @@ impl DeviceState {
     /// Supplies became stable (section 4.1 steps 1-2).
     pub(crate) fn power_stable(&mut self, at: u64, reset_low: bool, wrst_low: bool) {
         self.power_epoch = self.power_epoch.max(at);
+        self.power_stable_at = Some(at);
         self.reset_n_low = reset_low;
         self.wrst_low = wrst_low;
         self.cattrip.phase = CattripPhase::PowerUp {
@@ -309,6 +333,7 @@ impl DeviceState {
     }
     pub(crate) fn power_off(&mut self, at: u64) {
         self.power_epoch = at;
+        self.power_stable_at = None;
         self.cattrip = Cattrip {
             phase: CattripPhase::Unpowered,
             sensor: false,
@@ -1194,10 +1219,10 @@ impl Stack {
         DeviceState::arfm_agreement(&self.cores())
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-STACK-26\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-STACK-27\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-26\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-STACK-27\0", bytes, compatibility)?;
         for sim in stack.channels.values() {
             sim.validate_snapshot_frontier()?;
         }

@@ -223,19 +223,19 @@ impl Simulator {
         // From the repair's protocol time on; an earlier completion that is
         // only confirmed later is not barred.
         if matches!(action, InitAction::Complete)
-            && self
+            && let Some(lock) = self
                 .row_repair
                 .reset_required
                 .iter()
                 .chain(self.device_repair_lock.iter())
-                .any(|lock| at >= lock.at.0)
+                .find(|lock| at >= lock.at.0)
         {
             missing(
                 &mut decision,
                 S::NeedsAction,
                 "chip reset after hard or self repair",
-                "JESD238B.01 Table 133 note 4",
-                "a hard or self repair requires RESET_n LOW before normal operation",
+                lock.lock_rule().0,
+                &format!("{} requires RESET_n LOW before normal operation", lock.instruction),
                 self.lifecycle.configuration_origin(),
             );
         }

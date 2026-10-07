@@ -60,6 +60,21 @@ pub struct PinStack {
     observations: Vec<(u8, Observation)>,
     /// Device-level thermal evidence, applied in the global step at its time.
     thermal: BTreeMap<SimTime, Vec<crate::thermal::ThermalEvidence>>,
+    /// Section 13.1: when DA0 selected the DA test port, the IEEE1500
+    /// input levels the host held while that port was off, and the device
+    /// lock a DA session leaves until a later RESET_n LOW.
+    #[serde(default)]
+    da_selected: Option<SimTime>,
+    #[serde(default)]
+    da_wsp_held: BTreeMap<String, Logic>,
+    #[serde(default)]
+    da_lock: Option<crate::ieee1500::DestructiveAccess>,
+}
+/// DA[39:1]: vendor-specific DA test port pins (section 13.1).
+fn da_pin(pin: &str) -> bool {
+    pin.strip_prefix("DA")
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=39).contains(&n))
 }
 impl PinStack {
     /// `channels` maps available channel indices (a = 0 .. p = 15) to their
@@ -107,6 +122,9 @@ impl PinStack {
             reset_n: None,
             observations: vec![],
             thermal: BTreeMap::new(),
+            da_selected: None,
+            da_wsp_held: BTreeMap::new(),
+            da_lock: None,
         };
         let mut device = stack.device.clone();
         device.derive_facts(SimTime(0), &stack.cores());
@@ -133,10 +151,24 @@ impl PinStack {
         std::mem::take(&mut self.observations)
     }
     /// Per-channel WSO (section 13.2.3); an unavailable channel drives LOW.
+    /// While the DA test port is selected the IEEE1500 port is disabled;
+    /// WSO must still be a valid level, and this realization drives LOW.
     pub fn wso(&self, channel: u8) -> Logic {
+        if self.da_selected.is_some() {
+            return Logic::Zero;
+        }
         self.channels
             .get(&channel)
             .map_or(Logic::Zero, |s| s.wso().unwrap_or(Logic::Zero))
+    }
+    /// Whether DA0 currently selects the DA test port (section 13.1).
+    pub fn da_selected(&self) -> bool {
+        self.da_selected.is_some()
+    }
+    /// The lock a DA session leaves on normal operation until RESET_n LOW
+    /// after its exit (section 13.1).
+    pub fn da_lock(&self) -> Option<&crate::ieee1500::DestructiveAccess> {
+        self.da_lock.as_ref()
     }
     pub fn drain_wso(&mut self) -> Vec<(u8, crate::wsp::WsoOutput)> {
         self.channels
@@ -144,7 +176,12 @@ impl PinStack {
             .flat_map(|(c, s)| s.drain_wso().into_iter().map(move |o| (*c, o)))
             .collect()
     }
+    /// CATTRIP stays driven under the DA test port, but its state is not
+    /// valid there (section 13.1).
     pub fn cattrip(&self) -> Logic {
+        if self.da_selected.is_some() {
+            return Logic::X;
+        }
         self.boundary_pin(crate::boundary::CATTRIP_CHANNEL, 120)
             .unwrap_or_else(|| self.device.cattrip_at(self.frontier.map_or(0, |t| t.0)))
     }
@@ -198,6 +235,9 @@ impl PinStack {
     }
     /// TEMP[1:0] at the frontier, as [TEMP1, TEMP0].
     pub fn temp(&self) -> [Logic; 2] {
+        if self.da_selected.is_some() {
+            return [Logic::X, Logic::X];
+        }
         let [t1, t0] = self.device.temp();
         [
             self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120)
@@ -226,6 +266,8 @@ impl PinStack {
             .iter()
             .position(|d| d.pin == "DA0")
             .map(|i| step.shared.remove(i));
+        let da_pins: Vec<PinDrive> = step.shared.iter().filter(|d| da_pin(&d.pin)).cloned().collect();
+        step.shared.retain(|d| !da_pin(&d.pin));
         if step
             .shared
             .iter()
@@ -273,10 +315,10 @@ impl PinStack {
             // requested step is delivered again after resume (SPEC 10).
             self.ensure_not_paused()?;
         }
-        // Section 13.1: DA0 (internal pull-down) selects the DA test port
-        // unless MR8 OP0 has locked it out (section 13.1.1). Only the
-        // selection and lockout are modeled; DA functions are vendor
-        // specific.
+        // Section 13.1: DA0 (internal pull-down: Z reads LOW) selects the
+        // DA test port unless MR8 OP0 has locked it out (section 13.1.1).
+        // The selection shell is modeled; DA functions are vendor specific.
+        let mut selected = self.da_selected;
         if let Some(da0) = da0 {
             if !self
                 .channels
@@ -286,17 +328,93 @@ impl PinStack {
                 return Err("DA0 driven but the DA port shell is not configured".into());
             }
             let locked = self.channels.values().any(|s| s.core().da_locked());
-            if da0.value == Logic::One && !locked {
-                return Err(
-                    "unsupported: DA0 HIGH selects the DA test port, whose functions are vendor specific; section 13.1"
-                        .into(),
-                );
+            let level = if da0.value == Logic::Z {
+                Logic::Zero
+            } else {
+                da0.value
+            };
+            if !locked {
+                match level {
+                    Logic::X => {
+                        return Err(
+                            "DA0 level unknown while the DA port is not locked out; section 13.1"
+                                .into(),
+                        );
+                    }
+                    Logic::One if selected.is_none() => {
+                        self.device.da_enable_ready(step.at.0)?;
+                        selected = Some(step.at);
+                    }
+                    Logic::Zero => selected = None,
+                    _ => {}
+                }
             }
-            if da0.value == Logic::X && !locked {
-                return Err(
-                    "DA0 level unknown while the DA port is not locked out; section 13.1".into(),
-                );
+        }
+        // DA[39:1] float (receivers off) while DA0 is LOW; driven while the
+        // port is selected they start vendor-specific operations.
+        if selected.is_some()
+            && let Some(drive) = da_pins.iter().find(|d| d.value != Logic::Z)
+        {
+            return Err(format!(
+                "unsupported: {} driven while the DA test port is selected; DA functions are vendor specific; section 13.1",
+                drive.pin
+            ));
+        }
+        if selected.is_some() != self.da_selected.is_some() {
+            // Entering, and again leaving, the DA session locks normal
+            // operation until a RESET_n LOW after the exit (the stable-power
+            // initialization, section 13.1).
+            let operation = format!("$stack:da:{}", step.at.0);
+            self.device.stack_fact(
+                &operation,
+                step.at.0,
+                StackFactEvent::DirectAccess {
+                    selected: selected.is_some(),
+                },
+                vec![],
+            );
+            self.da_lock = Some(crate::ieee1500::DestructiveAccess {
+                operation,
+                at: step.at,
+                instruction: crate::ieee1500::DA_ACCESS.into(),
+            });
+            if selected.is_none() {
+                // The IEEE1500 receivers return at the levels held now.
+                let fresh: Vec<String> = step.shared.iter().map(|d| d.pin.clone()).collect();
+                for (pin, value) in std::mem::take(&mut self.da_wsp_held) {
+                    if !fresh.contains(&pin) {
+                        step.shared.push(PinDrive {
+                            pin,
+                            driver: crate::pins::Driver::Controller,
+                            value,
+                        });
+                    }
+                }
             }
+        }
+        self.da_selected = selected;
+        if self.da_selected.is_some() {
+            // The IEEE1500 port is disabled: its inputs are not sampled
+            // (Don't Care), not even WRST_n.
+            let held = &mut self.da_wsp_held;
+            step.shared.retain(|d| {
+                if d.pin == "RESET_n" {
+                    return true;
+                }
+                held.insert(d.pin.clone(), d.value);
+                false
+            });
+        }
+        let reset_low = step
+            .shared
+            .iter()
+            .rev()
+            .find(|d| d.pin == "RESET_n")
+            .map(|d| d.value)
+            .or(self.reset_n)
+            == Some(Logic::Zero);
+        if self.da_selected.is_none() && reset_low {
+            self.da_lock = None;
         }
         self.step(step)
     }
@@ -387,7 +505,10 @@ impl PinStack {
                 }
             }
         }
-        let lock = DeviceState::repair_lock(&self.cores());
+        let lock = DeviceState::repair_lock(&self.cores())
+            .into_iter()
+            .chain(self.da_lock.clone())
+            .min_by_key(|l| l.at);
         for session in self.channels.values_mut() {
             session.set_device_repair_lock(lock.clone());
         }
@@ -505,10 +626,10 @@ impl PinStack {
         self.device.emit_thermal(at.0);
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTACK-29\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTACK-30\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-29\0", bytes, compatibility)?;
+        let stack: Self = crate::snapshot::decode(b"HBM3-PINSTACK-30\0", bytes, compatibility)?;
         for session in stack.channels.values() {
             session.core().validate_snapshot_frontier()?;
         }

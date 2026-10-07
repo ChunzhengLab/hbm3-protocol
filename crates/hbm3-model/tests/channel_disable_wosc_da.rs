@@ -11,7 +11,7 @@ use hbm3_model::{
     pin_stack::{PinStack, PinStackStep},
     pins::{Driver, Logic, PinDrive},
     read_pins::ReadPinSnapshot,
-    stack::Stack,
+    stack::{Stack, StackFactEvent},
     types::{SimDuration, SimTime},
 };
 use std::collections::BTreeMap;
@@ -619,6 +619,9 @@ fn physical_disable_floats_inputs_drives_hiz_and_wso_low() {
 // Table31 MRS handwritten rising/falling C[7:0], with RNOP R[9:0]=1.
 // MR8=1: rise00000000, fall BA1=0 BA2=0 BA3=1 OP0=1, rest0.
 fn pin_mrs(stack: &mut PinStack, channel: u8, base: u64, value: bool) {
+    try_pin_mrs(stack, channel, base, value).unwrap();
+}
+fn try_pin_mrs(stack: &mut PinStack, channel: u8, base: u64, value: bool) -> Result<(), String> {
     for half in 0..4u64 {
         let at = base + half * NS / 2;
         let col = match half {
@@ -639,8 +642,7 @@ fn pin_mrs(stack: &mut PinStack, channel: u8, base: u64, value: bool) {
                 at: SimTime(at - 20_000),
                 channels: BTreeMap::from([(channel, drives)]),
                 ..Default::default()
-            })
-            .unwrap();
+            })?;
         stack
             .advance(PinStackStep {
                 at: SimTime(at),
@@ -649,15 +651,13 @@ fn pin_mrs(stack: &mut PinStack, channel: u8, base: u64, value: bool) {
                     vec![d("CK_t", bit(half % 2 == 0)), d("CK_c", bit(half % 2 != 0))],
                 )]),
                 ..Default::default()
-            })
-            .unwrap();
+            })?;
     }
     stack
         .advance(PinStackStep {
             at: SimTime(base + 3 * NS / 2 + 10_000),
             ..Default::default()
         })
-        .unwrap();
 }
 fn ready_session(channel: u8) -> ActPinSession {
     ActPinSession::with_columns(
@@ -940,29 +940,24 @@ fn da_lockout_survives_mrs_zero_reset_n_and_hbm_reset() {
 }
 
 #[test]
-fn pin_stack_da_selection_is_unsupported_until_lockout() {
-    // §13.1 L12552 / §13.2.1 L12606: DA0 selects a vendor-defined port;
-    // SPEC implements only selection/lockout. MRS uses handwritten Table31.
-    for level in [Logic::One, Logic::X] {
-        let mut stack = PinStack::new(BTreeMap::from([(0, ready_session(0))])).unwrap();
-        let before = stack.channel(0).unwrap().inspect_core();
-        let err = stack
-            .advance(PinStackStep {
-                at: SimTime(0),
-                shared: vec![d("DA0", level)],
-                ..Default::default()
-            })
-            .unwrap_err();
-        assert!(
-            err.contains(if level == Logic::One {
-                "unsupported"
-            } else {
-                "unknown"
-            }),
-            "{err}"
-        );
-        assert_eq!(stack.channel(0).unwrap().inspect_core(), before);
-    }
+fn pin_stack_da_selection_until_lockout() {
+    // §13.1 L12552 / §13.2.1 L12606: DA0 HIGH selects the vendor-defined
+    // port (the selection shell is modeled; DA functions are not); X is not
+    // a selection. MRS uses handwritten Table31.
+    let mut stack = da_stack();
+    shared_at(&mut stack, NS, vec![d("DA0", Logic::One)]).unwrap();
+    assert!(stack.da_selected());
+    let mut stack = PinStack::new(BTreeMap::from([(0, ready_session(0))])).unwrap();
+    let before = stack.channel(0).unwrap().inspect_core();
+    let err = stack
+        .advance(PinStackStep {
+            at: SimTime(0),
+            shared: vec![d("DA0", Logic::X)],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(err.contains("unknown"), "{err}");
+    assert_eq!(stack.channel(0).unwrap().inspect_core(), before);
     let mut stack = PinStack::new(BTreeMap::from([(0, ready_session(0))])).unwrap();
     stack
         .advance(PinStackStep {
@@ -1661,4 +1656,112 @@ fn reenabled_receivers_see_the_level_held_during_disable() {
     p.at(release + NS, pde);
     p.at(release + 10 * NS, vec![]);
     assert!(!p.s.stopped());
+}
+
+fn da_stack() -> PinStack {
+    let mut stack = PinStack::new(BTreeMap::from([(0, ready_session(0))])).unwrap();
+    stack
+        .advance(PinStackStep {
+            at: SimTime(0),
+            shared: {
+                let mut ds = initial_shared();
+                ds.retain(|d| d.pin != "RESET_n");
+                ds.push(d("RESET_n", Logic::One));
+                ds.push(d("DA0", Logic::Zero));
+                ds
+            },
+            channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+            ..Default::default()
+        })
+        .unwrap();
+    stack
+}
+fn shared_at(stack: &mut PinStack, at: u64, shared: Vec<PinDrive>) -> Result<(), String> {
+    stack.advance(PinStackStep {
+        at: SimTime(at),
+        shared,
+        ..Default::default()
+    })
+}
+#[test]
+fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
+    // §13.1 REF:12552-12556: DA0 HIGH enables DA[39:1] and disables the
+    // IEEE1500 port; CATTRIP/TEMP stay driven but are not valid; DA0 LOW
+    // (or floating: pull-down) disables it, and normal operation resumes
+    // only after the stable-power initialization (RESET_n LOW after exit).
+    let mut stack = da_stack();
+    shared_at(&mut stack, NS, vec![d("DA0", Logic::One)]).unwrap();
+    assert!(stack.da_selected());
+    let port = stack.channel(0).unwrap().inspect_core().test_port;
+    assert_eq!(stack.wso(0), Logic::Zero);
+    assert_eq!(stack.temp(), [Logic::X, Logic::X]);
+    assert_eq!(stack.cattrip(), Logic::X);
+    // WSP activity is Don't Care: no sampling, no violation, no effect.
+    for (i, level) in [Logic::One, Logic::X, Logic::Zero].into_iter().enumerate() {
+        let at = 2 * NS + i as u64 * 300_000;
+        shared_at(&mut stack, at, vec![d("WRCK", level), d("SelectWIR", level), d("WRST_n", level)])
+            .unwrap();
+    }
+    // WRST_n HIGH is held but not seen: the wrapper stays in reset.
+    shared_at(&mut stack, 2 * NS + 900_000, vec![d("WRST_n", Logic::One)]).unwrap();
+    assert_eq!(stack.channel(0).unwrap().inspect_core().test_port, port);
+    assert!(port.reset_asserted);
+    // DA[39:1]: floating is fine, a level starts a vendor operation.
+    shared_at(&mut stack, 3 * NS, vec![d("DA5", Logic::Z)]).unwrap();
+    let mut vendor = stack.clone();
+    let err = shared_at(&mut vendor, 4 * NS, vec![d("DA39", Logic::One)]).unwrap_err();
+    assert!(err.contains("unsupported") && err.contains("DA39"), "{err}");
+    // Leaving (DA0 floating: pull-down) locks normal operation: an MRS is
+    // refused until RESET_n LOW.
+    let mut mrs = stack.clone();
+    // (The restored WRST_n HIGH is a deassertion: tWRSTL from time 0.)
+    shared_at(&mut mrs, 200 * NS, vec![d("DA0", Logic::Z)]).unwrap();
+    assert!(!mrs.da_selected());
+    let err = try_pin_mrs(&mut mrs, 0, 210 * NS, true).unwrap_err();
+    assert!(err.contains("DA test port requires external RESET_n"), "{err}");
+    // A RESET_n LOW inside the session does not satisfy the exit
+    // obligation: the exit sets the lock again.
+    shared_at(&mut stack, 4 * NS, vec![d("RESET_n", Logic::Zero)]).unwrap();
+    let exit = 4 * NS + 2_000 * NS;
+    shared_at(&mut stack, exit - NS, vec![d("RESET_n", Logic::One)]).unwrap();
+    shared_at(&mut stack, exit, vec![d("DA0", Logic::Zero)]).unwrap();
+    assert!(!stack.da_selected());
+    let lock = stack.da_lock().expect("DA exit lock").clone();
+    assert_eq!(lock.at, SimTime(exit));
+    assert!(stack.facts().iter().any(|f| f.at == SimTime(exit)
+        && matches!(f.event, StackFactEvent::DirectAccess { selected: false })));
+    // The wrapper receivers return at the held WRST_n HIGH.
+    // DA[39:1] are ignored again while DA0 is LOW.
+    shared_at(&mut stack, exit + NS, vec![d("DA39", Logic::One)]).unwrap();
+    assert!(!stack.channel(0).unwrap().inspect_core().test_port.reset_asserted);
+    assert_eq!(stack.da_lock(), Some(&lock));
+    shared_at(&mut stack, exit + 2 * NS, vec![d("RESET_n", Logic::Zero)]).unwrap();
+    assert!(stack.da_lock().is_none());
+}
+#[test]
+fn da_enable_needs_stable_power_and_tinit1() {
+    // §13.1 REF:12554: after tINIT0 and at least tINIT1; RESET_n level is
+    // irrelevant (held LOW here).
+    let tinit1 = 200_000 * NS;
+    for (at, ok) in [(tinit1 - 1, false), (tinit1, true)] {
+        let mut stack = PinStack::new(BTreeMap::from([(0, session(0))])).unwrap();
+        let mut ds = initial_shared();
+        ds.push(d("DA0", Logic::Zero));
+        stack
+            .advance(PinStackStep {
+                at: SimTime(0),
+                shared: ds,
+                channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+                power_stable: true,
+            })
+            .unwrap();
+        let result = shared_at(&mut stack, at, vec![d("DA0", Logic::One)]);
+        assert_eq!(result.is_ok(), ok, "{at}: {result:?}");
+        if !ok {
+            assert!(result.unwrap_err().contains("tINIT1"));
+        }
+    }
+    let mut stack = PinStack::new(BTreeMap::from([(0, session(0))])).unwrap();
+    let err = shared_at(&mut stack, NS, vec![d("DA0", Logic::One)]).unwrap_err();
+    assert!(err.contains("stable power"), "{err}");
 }

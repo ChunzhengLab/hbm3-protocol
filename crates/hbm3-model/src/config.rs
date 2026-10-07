@@ -754,12 +754,17 @@ pub struct LaneRepairConfig {
     pub hard_delay: Parameter,
 }
 /// CHANNEL_DISABLE (section 13.5.16).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelDisableConfig {
     /// The all-channel (1Fh) form is optional (Table 108); declared support.
     #[serde(default)]
     pub all_channels: Option<Evidence>,
+    /// tCHDIS (Table 134 notes 19/20): the buffers are off at the latest
+    /// this long after the UpdateWR; this digital realization chooses the
+    /// declared maximum. Undeclared, they turn off at the UpdateWR.
+    #[serde(default)]
+    pub buffer_disable: Option<Parameter>,
 }
 /// WOSC_RUN/WOSC_COUNT (section 6.10.1, 13.5.18). The oscillator period is
 /// vendor specific; without it COUNT and VALID stay unknown.
@@ -1444,6 +1449,12 @@ impl Config {
                 &Parameter { value: 1, unit: Unit::Fs, evidence: all.clone() },
                 self.kind,
             )?;
+        }
+        if let Some(delay) = self.channel_disable.as_ref().and_then(|c| c.buffer_disable.as_ref()) {
+            validate_parameter(delay, self.kind)?;
+            if delay.unit != Unit::Fs {
+                return Err("tCHDIS requires fs".into());
+            }
         }
         if let Some(period) = self.wosc.as_ref().and_then(|w| w.period.as_ref()) {
             validate_parameter(period, self.kind)?;

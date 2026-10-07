@@ -26,9 +26,10 @@ pub struct ActPinSession {
     boundary_tx: Option<BoundaryDrive>,
     #[serde(default)]
     boundary_active: bool,
-    /// CHANNEL_DISABLE applied to the output buses (section 13.5.16).
+    /// CHANNEL_DISABLE (section 13.5.16): when this channel's AWORD/DWORD
+    /// buffers are off (UpdateWR + tCHDIS, or the UpdateWR undeclared).
     #[serde(default)]
-    disabled_outputs: bool,
+    buffers_off_at: Option<SimTime>,
     /// The rising-edge half of an AWORD MISR cycle awaiting its falling edge.
     #[serde(default)]
     aword_rise: Option<[crate::pins::Logic; 19]>,
@@ -115,6 +116,7 @@ enum WakeSource {
     CoreEvent,
     CaParityOutput,
     BoundaryOutput,
+    ChannelDisableBuffers,
 }
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 enum PinStage {
@@ -179,10 +181,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE42\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE43\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE42\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE43\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -460,7 +462,7 @@ impl ActPinSession {
             controller_released: std::collections::BTreeMap::new(),
             boundary_tx: None,
             boundary_active: false,
-            disabled_outputs: false,
+            buffers_off_at: None,
             initialization: crate::pin_initialization::PinInitialization::new(preinitialized),
             init_output_at: None,
             wsp,
@@ -861,10 +863,19 @@ impl ActPinSession {
                     }
                 }
             }
-            if observation.kind == "ChannelDisabled" && !self.disabled_outputs {
-                self.disabled_outputs = true;
+            if observation.kind == "ChannelDisabled" && self.buffers_off_at.is_none() {
+                let delay = self
+                    .core
+                    .config()
+                    .raw()
+                    .channel_disable
+                    .as_ref()
+                    .and_then(|c| c.buffer_disable.as_ref())
+                    .map_or(0, |p| p.value);
+                let off = observation.at.checked_add(SimDuration(delay))?;
+                self.buffers_off_at = Some(off);
                 for pc in 0..2 {
-                    self.output_queue.entry(observation.at).or_default().actions[pc].push(
+                    self.output_queue.entry(off).or_default().actions[pc].push(
                         crate::read_pins::ReadPinAction::Boundary(Some(Default::default())),
                     );
                 }
@@ -1347,6 +1358,11 @@ impl ActPinSession {
             )
             .filter(after_confirmed),
         );
+        // The buffers turning off at tCHDIS needs no further input.
+        wakes.extend(
+            held(WakeSource::ChannelDisableBuffers, self.buffers_off_at)
+                .filter(after_confirmed),
+        );
         wakes.extend(held(
             WakeSource::CaParityOutput,
             self.ca_parity.as_ref().and_then(|ca| ca.next_output()),
@@ -1647,21 +1663,29 @@ impl ActPinSession {
             .ok_or("internal: pin stage context missing")?;
         let mut physical_drives = std::mem::take(&mut pending.drives);
         // Section 13.5.16: a disabled channel turns its AWORD and DWORD
-        // input and output buffers off; CK and WDQS may float. Only the
-        // common reset and wrapper pins still reach it.
+        // input and output buffers off (by tCHDIS after the UpdateWR); CK
+        // and WDQS may float. Only the common reset and wrapper pins still
+        // reach it. Until then the receivers stay on, though the core
+        // already refuses every mission command.
         let disabled = self.core.channel_disabled();
-        if disabled {
-            physical_drives.retain(|d| crate::pin_stack::SHARED_PINS.contains(&d.pin.as_str()));
-        }
-        if disabled != self.disabled_outputs {
-            self.disabled_outputs = disabled;
+        if disabled && self.buffers_off_at.is_none() {
+            self.buffers_off_at = Some(at);
             for pc in 0..2 {
-                self.output_queue.entry(at).or_default().actions[pc].push(
-                    crate::read_pins::ReadPinAction::Boundary(
-                        disabled.then(std::collections::BTreeMap::new),
-                    ),
-                );
+                self.output_queue.entry(at).or_default().actions[pc]
+                    .push(crate::read_pins::ReadPinAction::Boundary(Some(Default::default())));
             }
+        }
+        if !disabled && self.buffers_off_at.take().is_some() {
+            // Re-enabled (both resets LOW). RESET_n LOW is a functional
+            // reset, whose mission invalidation already dropped a buffer-off
+            // still pending from tCHDIS.
+            for pc in 0..2 {
+                self.output_queue.entry(at).or_default().actions[pc]
+                    .push(crate::read_pins::ReadPinAction::Boundary(None));
+            }
+        }
+        if self.buffers_off_at.is_some_and(|off| at >= off) {
+            physical_drives.retain(|d| crate::pin_stack::SHARED_PINS.contains(&d.pin.as_str()));
         }
         for drive in &physical_drives {
             let before = self

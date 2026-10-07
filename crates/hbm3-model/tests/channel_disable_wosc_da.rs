@@ -3,13 +3,14 @@
 //! or WoscState::bits/stop implementations supply expected results.
 use hbm3_model::{
     act_pin_session::ActPinSession,
-    config::{Config, Startup},
+    config::{Config, Parameter, Startup, Unit},
     decision::DecisionStatus,
     device::{Command, CommandInput, InputBatch, Simulator},
     ieee1500::PortEvent,
     lifecycle::InitAction,
     pin_stack::{PinStack, PinStackStep},
     pins::{Driver, Logic, PinDrive},
+    read_pins::ReadPinSnapshot,
     stack::Stack,
     types::{SimDuration, SimTime},
 };
@@ -1504,5 +1505,126 @@ fn figure7_floating_release_cannot_start_the_mission_path() {
         Command::Initialize {
             action: InitAction::DrivePdeCnop,
         },
+    );
+}
+
+fn session_with(c: Config) -> ActPinSession {
+    ActPinSession::with_data_strobes(
+        c.validate().unwrap(),
+        SimDuration(10_000),
+        SimDuration(10_000),
+        "synthetic aperture".into(),
+    )
+    .unwrap()
+    .on_channel(0)
+}
+fn device_level(log: &[(u8, ReadPinSnapshot)], pc: u8, pin: &str, at: u64) -> Logic {
+    log.iter()
+        .rev()
+        .find(|(n, s)| *n == pc && s.at.0 <= at)
+        .unwrap_or_else(|| panic!("no pc{pc} sample by {at}"))
+        .1
+        .pins[pin]
+        .drivers
+        .get(&Driver::Device)
+        .copied()
+        .unwrap_or(Logic::Z)
+}
+#[test]
+fn tchdis_keeps_buffers_on_until_the_declared_maximum() {
+    // §13.5.16 REF:15596 and Table 134 notes 19/20: the buffers are off at
+    // the latest tCHDIS after the UpdateWR; the realization uses the
+    // declared maximum, and that deadline needs no further host input.
+    let chdis = 50 * NS;
+    let mut c = config(false);
+    c.channel_disable.as_mut().unwrap().buffer_disable = Some(Parameter {
+        value: chdis,
+        unit: Unit::Fs,
+        evidence: c.channel_disable.as_ref().unwrap().all_channels.clone().unwrap(),
+    });
+    let mut p = Physical::with_session(session_with(c));
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    p.s.drain_read_pins();
+    let u = p.cycle(false, None, false, true) + 10 * NS;
+    let wake = p.s.next_completion().expect("tCHDIS must wake");
+    assert_eq!(wake, SimTime(u + chdis + 10_000));
+    p.at(wake.0, vec![]);
+    let log = p.s.drain_read_pins();
+    for pc in [0, 1] {
+        // The destructive CHANNEL_DISABLE load left the interface
+        // undefined (X), but still driven until tCHDIS.
+        for pin in ["RDQS_t", "RDQS_c", "DERR"] {
+            assert_ne!(device_level(&log, pc, pin, u + chdis - 1), Logic::Z, "pc{pc}/{pin}");
+        }
+        for pin in ["RDQS_t", "RDQS_c", "DERR", "DQ0"] {
+            assert_eq!(device_level(&log, pc, pin, u + chdis), Logic::Z, "pc{pc}/{pin}");
+        }
+    }
+    // Before tCHDIS the receivers still see the host; after, only the
+    // common pins reach the channel. WSO is LOW from the UpdateWR on.
+    assert_eq!(p.s.wso(), Some(Logic::Zero));
+}
+#[test]
+fn tchdis_snapshot_inside_the_window_turns_the_buffers_off_on_time() {
+    let chdis = 50 * NS;
+    let mut c = config(false);
+    c.channel_disable.as_mut().unwrap().buffer_disable = Some(Parameter {
+        value: chdis,
+        unit: Unit::Fs,
+        evidence: c.channel_disable.as_ref().unwrap().all_channels.clone().unwrap(),
+    });
+    let mut p = Physical::with_session(session_with(c));
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    let u = p.cycle(false, None, false, true) + 10 * NS;
+    p.at(u + NS, vec![]);
+    p.s.drain_read_pins();
+    let mut restored = Physical {
+        s: ActPinSession::from_snapshot_bytes(&p.s.snapshot_bytes("tchdis").unwrap(), "tchdis")
+            .unwrap(),
+        r: p.r,
+        t: p.t,
+    };
+    for q in [&mut p, &mut restored] {
+        // A host drive inside the window still reaches live receivers.
+        q.at(u + 2 * NS, vec![d("R1", Logic::One)]);
+        let wake = q.s.next_completion().expect("pending tCHDIS");
+        assert_eq!(wake, SimTime(u + chdis + 10_000));
+        q.at(wake.0, vec![]);
+        let log = q.s.drain_read_pins();
+        assert_ne!(device_level(&log, 0, "RDQS_c", u + chdis - 1), Logic::Z);
+        assert_eq!(device_level(&log, 0, "RDQS_c", u + chdis), Logic::Z);
+    }
+    assert_eq!(p.s.inspect_core(), restored.s.inspect_core());
+}
+#[test]
+fn reenable_before_tchdis_cancels_the_pending_buffer_off() {
+    // Both resets LOW re-enable the channel (REF:15584); a buffer-off
+    // deadline still pending from the disable must not fire afterwards.
+    let chdis = 2_000 * NS;
+    let mut c = config(false);
+    c.channel_disable.as_mut().unwrap().buffer_disable = Some(Parameter {
+        value: chdis,
+        unit: Unit::Fs,
+        evidence: c.channel_disable.as_ref().unwrap().all_channels.clone().unwrap(),
+    });
+    let mut p = Physical::with_session(session_with(c));
+    p.load(0x14);
+    p.shift(&[Logic::One]);
+    let u = p.cycle(false, None, false, true) + 10 * NS;
+    p.cycle(false, None, false, false);
+    p.at(p.t + NS, vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)]);
+    p.at(p.t + NS, vec![]);
+    assert!(!p.s.inspect_core().test_port.disabled);
+    p.s.drain_read_pins();
+    p.at(u + chdis + NS, vec![]);
+    let log = p.s.drain_read_pins();
+    assert!(
+        log.iter().all(|(_, s)| s.pins["RDQS_t"]
+            .drivers
+            .get(&Driver::Device)
+            .is_some_and(|l| *l != Logic::Z)),
+        "a cancelled tCHDIS tri-stated the re-enabled channel"
     );
 }

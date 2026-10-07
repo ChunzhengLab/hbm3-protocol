@@ -847,10 +847,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-38\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-39\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-38\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-39\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1559,12 +1559,32 @@ impl Simulator {
         self.row_repair
             .declare_self_repair(outcome, SimTime(self.now))
     }
+    /// Vendor evidence for a hard fuse store that WRST_n cut (Table 134
+    /// notes 10/18 leave the result undefined): resolves that uncertainty
+    /// only. Without it the fuses stay unknown.
+    pub fn declare_fuse_outcome(&mut self, evidence: FuseOutcome) -> Result<()> {
+        if evidence.source.trim().is_empty() {
+            return Err("a fuse outcome needs its vendor source".into());
+        }
+        match evidence.fuse {
+            FuseTarget::Lane {
+                interrupted_by,
+                image,
+            } => self.lane_repair.declare_fuses(&interrupted_by, image),
+            FuseTarget::Row {
+                group,
+                interrupted_at,
+                blown,
+            } => self.row_repair.declare_fuse(group, interrupted_at, blown),
+        }
+    }
     pub fn row_repair(&self) -> &crate::row_repair::RowRepairState {
         &self.row_repair
     }
     /// Power cycle: stored hard repairs and the reported resources they
     /// consumed are fuses and persist (section 13.5.6).
     pub(crate) fn restore_hard_rows(&mut self, old: &crate::row_repair::RowRepairState) {
+        self.row_repair.hard_interrupted = old.hard_interrupted.clone();
         self.row_repair.hard = old.hard.clone();
         self.row_repair.capacity = old.capacity.clone();
         self.row_repair.capacity_unknown = old.capacity_unknown.clone();
@@ -1676,6 +1696,7 @@ impl Simulator {
     pub(crate) fn restore_hard_lanes(&mut self, old: &crate::lane_repair::LaneRepairState) {
         self.lane_repair.hard = old.hard;
         self.lane_repair.hard_unknown = old.hard_unknown.clone();
+        self.lane_repair.hard_interrupted = old.hard_interrupted;
         self.lane_repair.reload_shadow();
     }
     pub fn refresh_band(&self) -> Option<crate::thermal::RefreshBand> {
@@ -6351,4 +6372,25 @@ mod cosim_tests {
             serde_json::to_value(closed.inspect()).unwrap()
         );
     }
+}
+/// Vendor evidence for one cut hard fuse store (see `declare_fuse_outcome`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuseOutcome {
+    pub fuse: FuseTarget,
+    pub source: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FuseTarget {
+    /// The lane fuse image after the store the `interrupted_by` reset cut.
+    Lane {
+        interrupted_by: crate::contracts::FactRef,
+        image: crate::lane_repair::LaneVector,
+    },
+    /// Whether the row group's fuse was blown by the store cut at
+    /// `interrupted_at`.
+    Row {
+        group: crate::row_repair::RowGroup,
+        interrupted_at: SimTime,
+        blown: bool,
+    },
 }

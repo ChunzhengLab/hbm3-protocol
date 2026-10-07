@@ -262,6 +262,10 @@ pub struct LaneRepairState {
     /// The WRST_n reset that interrupted tHLREP: the fuse image is unknown
     /// and stays so across resets and power cycles (section 6.7).
     pub hard_unknown: Option<FactRef>,
+    /// The vector whose tHLREP store that reset cut, kept with
+    /// `hard_unknown` until vendor evidence names the resulting fuses.
+    #[serde(default)]
+    pub hard_interrupted: Option<LaneVector>,
 }
 impl LaneRepairState {
     pub fn mapping(&self) -> LaneMapping {
@@ -291,8 +295,27 @@ impl LaneRepairState {
         self.routing_unknown = Some(reset.clone());
         if pending.kind == RepairKind::Hard {
             self.hard_unknown = Some(reset.clone());
+            self.hard_interrupted = Some(pending.vector);
         }
         Some(pending)
+    }
+    /// Vendor evidence for the fuses a cut hard store left (outside the
+    /// standard): each field is either the stored one or the one being
+    /// blown. The shadow is untouched: only a chip reset reloads it.
+    pub(crate) fn declare_fuses(&mut self, interrupted_by: &FactRef, image: LaneVector) -> crate::Result<()> {
+        if self.hard_unknown.as_ref() != Some(interrupted_by) {
+            return Err("no hard lane store was cut by that reset".into());
+        }
+        let blowing = self
+            .hard_interrupted
+            .ok_or("the cut hard lane vector is not recorded")?;
+        if (0..10).any(|i| image.0[i] != self.hard.0[i] && image.0[i] != blowing.0[i]) {
+            return Err("the declared fuse image is neither the stored nor the interrupted vector field by field".into());
+        }
+        self.hard = image;
+        self.hard_unknown = None;
+        self.hard_interrupted = None;
+        Ok(())
     }
     /// A chip reset copies the fuse image into the shadow (section 13.5.15).
     pub(crate) fn reload_shadow(&mut self) {

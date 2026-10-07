@@ -4238,3 +4238,32 @@ fn auto_repair_consumes_the_latched_fails_and_partial_evidence_stays_unknown() {
     assert_eq!(sid0_result(&mut c), [Logic::X; 2]);
     assert!(c.s.row_repair().capacity_unknown.contains(&bank()));
 }
+#[test]
+fn declared_row_fuse_outcome_resolves_only_that_cut_store() {
+    // Table 134 note 10 leaves a cut tHREP undefined. Vendor evidence
+    // bound to the group and the cutting reset's time says whether the
+    // fuse was blown; the bank's reported resources stay unknown.
+    use hbm3_model::device::{FuseOutcome, FuseTarget};
+    for blown in [false, true] {
+        let mut c = Core::new(continuing(cfg()));
+        let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
+        let at = u + H - 1;
+        c.send(at, Command::TestPort { event: PortEvent::Reset });
+        let group = c.s.row_repair().hard_unknown[0];
+        let evidence = |interrupted_at: u64| FuseOutcome {
+            fuse: FuseTarget::Row {
+                group,
+                interrupted_at: SimTime(interrupted_at),
+                blown,
+            },
+            source: "synthetic vendor fuse readout".into(),
+        };
+        assert!(c.s.declare_fuse_outcome(evidence(at + 1)).is_err());
+        c.s.declare_fuse_outcome(evidence(at)).unwrap();
+        let rows = c.s.row_repair();
+        assert!(rows.hard_unknown.is_empty());
+        assert_eq!(rows.hard.contains(&group), blown);
+        assert!(rows.capacity_unknown.contains(&bank()));
+        assert!(c.s.declare_fuse_outcome(evidence(at)).is_err(), "consumed once");
+    }
+}

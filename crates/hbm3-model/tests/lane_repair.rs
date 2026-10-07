@@ -2103,3 +2103,67 @@ fn wrst_cuts_lane_repair_routing_unknown_hard_fuses_survive_resets() {
         assert_eq!(gated(&c.sim, c.now + 1), hard);
     }
 }
+#[test]
+fn declared_fuse_image_resolves_a_cut_hard_lane_store_at_the_next_chip_reset() {
+    // Table 134 note 18 leaves a cut tHLREP undefined: the fuses stay
+    // unknown until vendor evidence names the image, bound to the reset
+    // that cut the store. The evidence fixes the fuses, not the current
+    // routing; the next chip reset reloads (and certifies) the shadow.
+    use hbm3_model::device::{FuseOutcome, FuseTarget};
+    let mut config = config(false);
+    config.violation_policy = hbm3_model::config::ViolationPolicy::RejectAndContinue;
+    let mut c = Core::init_with(config);
+    let u = c.program(0x13, vector(&[(5, 0)]));
+    c.now = u + HL - 1;
+    issue(&mut c.sim, c.now, Command::TestPort { event: PortEvent::Reset }).unwrap();
+    c.now = u + HL + 1;
+    c.sim.run_until(SimTime(c.now)).unwrap();
+    let reset = c.sim.lane_repair().hard_unknown.clone().unwrap();
+    let evidence = |by: hbm3_model::contracts::FactRef, image, source: &str| FuseOutcome {
+        fuse: FuseTarget::Lane {
+            interrupted_by: by,
+            image,
+        },
+        source: source.into(),
+    };
+    let vendor = "synthetic vendor fuse readout";
+    let before = c.sim.lane_repair().clone();
+    for bad in [
+        evidence(reset.clone(), vector(&[(5, 3)]), vendor), // neither image
+        evidence(
+            hbm3_model::contracts::FactRef {
+                operation: "another-reset".into(),
+                fact: reset.fact.clone(),
+            },
+            vector(&[(5, 0)]),
+            vendor,
+        ),
+        evidence(reset.clone(), vector(&[(5, 0)]), " "),
+    ] {
+        assert!(c.sim.declare_fuse_outcome(bad).is_err());
+        assert_eq!(c.sim.lane_repair(), &before);
+    }
+    c.sim
+        .declare_fuse_outcome(evidence(reset.clone(), vector(&[(5, 0)]), vendor))
+        .unwrap();
+    let lanes = c.sim.lane_repair();
+    assert_eq!(lanes.hard, vector(&[(5, 0)]));
+    assert!(lanes.hard_unknown.is_none());
+    assert!(lanes.routing_unknown.is_some(), "the shadow is still the cut one");
+    assert!(c
+        .sim
+        .declare_fuse_outcome(evidence(reset, vector(&[(5, 0)]), vendor))
+        .is_err());
+    c.now += NS;
+    issue(
+        &mut c.sim,
+        c.now,
+        Command::Initialize {
+            action: InitAction::FunctionalReset { wrst_low: false },
+        },
+    )
+    .unwrap();
+    let lanes = c.sim.lane_repair();
+    assert!(lanes.routing_unknown.is_none());
+    assert_eq!(lanes.shadow, vector(&[(5, 0)]));
+}

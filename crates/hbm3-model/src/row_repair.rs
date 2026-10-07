@@ -234,6 +234,10 @@ pub struct RowRepairState {
     /// Groups whose fuses are unknown after WRST_n interrupted tHREP; they
     /// persist like `hard` (section 13.5.6).
     pub hard_unknown: Vec<RowGroup>,
+    /// Each cut hard store with the time of the reset that cut it, until
+    /// vendor evidence names whether its fuse was blown.
+    #[serde(default)]
+    pub hard_interrupted: Vec<(RowGroup, SimTime)>,
 }
 impl RowRepairState {
     /// Whether an interrupted repair left `bank`'s repair state unknown.
@@ -258,6 +262,7 @@ impl RowRepairState {
                     // reported resources are unknown too.
                     self.capacity_unknown.insert(group.bank);
                     self.hard_unknown.push(group);
+                    self.hard_interrupted.push((group, at));
                     out.groups.push(group);
                 }
                 (None, Some(group)) => {
@@ -320,6 +325,34 @@ impl RowRepairState {
             self.capacity_unknown
                 .extend(std::mem::take(&mut self.self_repair.capacity_unknown_on_completion));
         }
+    }
+    /// Vendor evidence for a cut hard repair (outside the standard): whether
+    /// its fuse was blown. The bank's reported resources stay unknown (other
+    /// uncertain consumption cannot be excluded), and the group's data too.
+    pub(crate) fn declare_fuse(
+        &mut self,
+        group: RowGroup,
+        interrupted_at: SimTime,
+        blown: bool,
+    ) -> crate::Result<()> {
+        let Some(i) = self
+            .hard_interrupted
+            .iter()
+            .position(|(g, at)| *g == group && *at == interrupted_at)
+        else {
+            return Err("no hard repair of that group was cut at that time".into());
+        };
+        self.hard_interrupted.remove(i);
+        if let Some(j) = self.hard_unknown.iter().position(|g| *g == group) {
+            self.hard_unknown.remove(j);
+        }
+        if blown {
+            if let Some(c) = self.capacity.get_mut(&bank_index(group.bank)) {
+                *c = c.saturating_sub(1);
+            }
+            self.hard.push(group);
+        }
+        Ok(())
     }
     /// A bank's resources as reported, when known.
     fn known_capacity(&self, key: BankKey) -> Option<u8> {

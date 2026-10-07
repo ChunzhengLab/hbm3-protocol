@@ -4085,3 +4085,156 @@ fn table66_self_rep_covers_each_stack_height_with_two_instructions_per_sid() {
         }
     }
 }
+
+fn shared_core(count: u8) -> Core {
+    let mut config = cfg();
+    config
+        .device_identity
+        .as_mut()
+        .unwrap()
+        .shared_repair_resources = Some(true);
+    config
+        .row_repair
+        .as_mut()
+        .unwrap()
+        .resources_per_bank
+        .as_mut()
+        .unwrap()
+        .count = count;
+    Core::new(config)
+}
+/// Every bank of SID0: bank 0 of PC0 has `fails`/`repaired`, the rest none.
+fn sid0_outcome(run_at: u64, fails: u8, repaired: u8) -> hbm3_model::row_repair::SelfRepairOutcome {
+    use hbm3_model::row_repair::{BankRepairOutcome, SelfRepairOutcome};
+    SelfRepairOutcome {
+        run_at: SimTime(run_at),
+        banks: (0..2)
+            .flat_map(|pc| (0..16).map(move |bank| (pc, bank)))
+            .map(|(pc, bank)| {
+                let first = pc == 0 && bank == 0;
+                BankRepairOutcome {
+                    pc,
+                    bank,
+                    fails: if first { fails } else { 0 },
+                    repaired: if first { repaired } else { 0 },
+                }
+            })
+            .collect(),
+        rescan_required: false,
+        source: "synthetic vendor self-repair result; Table 68 example".into(),
+    }
+}
+fn sid0_result(c: &mut Core) -> [Logic; 2] {
+    c.load(0x1c1b);
+    let out = c.capture(8, Logic::Zero);
+    [out[0], out[1]]
+}
+fn code(v: u8) -> [Logic; 2] {
+    [bit(v & 1 != 0), bit(v & 2 != 0)]
+}
+#[test]
+fn table68_six_rows_from_declared_vendor_outcomes() {
+    // Table 68 (REF:7300-7378): resources before, fails, SHARED_OVERRIDE,
+    // repairs this run (vendor count, note 1), resources after, Table 132
+    // result (REF:16103: 00 none, 01 fails remain, 10 unrepairable).
+    let bank0 = hbm3_model::row_repair::bank_index(bank());
+    for (r, f, over, k, after, result) in [
+        (1, 2, false, 0, 1, 0b10),
+        (1, 2, true, 1, 0, 0b10),
+        (2, 2, false, 0, 2, 0b10),
+        (2, 2, true, 1, 1, 0b01),
+        (2, 2, true, 2, 0, 0b00),
+        (3, 2, false, 1, 2, 0b01),
+        (3, 2, false, 2, 1, 0b00),
+        (3, 2, true, 1, 2, 0b01),
+        (3, 2, true, 2, 1, 0b00),
+        // Beyond the table: one repair of three fails leaves two for one
+        // resource, which REF:7242 calls unrepairable.
+        (2, 3, true, 1, 1, 0b10),
+    ] {
+        let mut c = shared_core(r);
+        let u = c.program(0x1c1a, self_word(3, 0, 0, over), 9);
+        c.s.declare_self_repair_outcome(sid0_outcome(u, f, k)).unwrap();
+        c.wait(u + HEAL - 1);
+        assert_eq!(c.s.row_repair().capacity[&bank0], r, "updated only at completion");
+        c.wait(u + HEAL);
+        let rows = c.s.row_repair();
+        assert_eq!(rows.capacity[&bank0], after, "{r}/{f}/{over}/{k}");
+        assert!(rows.capacity_unknown.is_empty(), "{r}/{f}/{over}/{k}");
+        assert_eq!(sid0_result(&mut c), code(result), "{r}/{f}/{over}/{k}");
+    }
+}
+#[test]
+fn self_repair_outcomes_outside_table68_or_unbound_are_refused() {
+    for (r, f, over, k) in [
+        (2, 2, false, 1), // override 0 with resources = fails: no repair
+        (1, 2, true, 2),  // more repairs than resources
+        (3, 2, false, 0), // the DRAM does repair here
+        (3, 2, true, 3),  // more repairs than fails
+    ] {
+        let mut c = shared_core(r);
+        let u = c.program(0x1c1a, self_word(3, 0, 0, over), 9);
+        let before = c.s.row_repair().clone();
+        assert!(c.s.declare_self_repair_outcome(sid0_outcome(u, f, k)).is_err());
+        assert_eq!(c.s.row_repair(), &before);
+    }
+    let mut c = shared_core(2);
+    let u = c.program(0x1c1a, self_word(3, 0, 0, true), 9);
+    // Wrong run, then a correct one only once, and never after completion.
+    assert!(c.s.declare_self_repair_outcome(sid0_outcome(u + 1, 2, 1)).is_err());
+    c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).unwrap();
+    assert!(c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).is_err());
+    let mut late = shared_core(2);
+    let u = late.program(0x1c1a, self_word(3, 0, 0, true), 9);
+    late.wait(u + HEAL);
+    assert!(late.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).is_err());
+    // Unshared resources: Table 68 does not apply; not modeled.
+    let mut unshared = Core::fresh();
+    let u = unshared.program(0x1c1a, self_word(3, 0, 0, false), 9);
+    assert!(unshared.s.declare_self_repair_outcome(sid0_outcome(u, 1, 1)).is_err());
+}
+#[test]
+fn auto_repair_consumes_the_latched_fails_and_partial_evidence_stays_unknown() {
+    // REF:7236: after fails remain, auto-repair only (10b) repairs further
+    // fails of the previous self-test until 00b.
+    let bank0 = hbm3_model::row_repair::bank_index(bank());
+    let mut c = shared_core(3);
+    let u = c.program(0x1c1a, self_word(3, 0, 0, true), 9);
+    c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).unwrap();
+    c.wait(u + HEAL);
+    assert_eq!(sid0_result(&mut c), code(0b01));
+    c.load(0x1c1a);
+    c.shift(&bits(self_word(2, 0, 0, true), 9));
+    c.port(update(false));
+    let u = c.t;
+    // The latched count is binding: one fail left, not two.
+    assert!(c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).is_err());
+    c.s.declare_self_repair_outcome(sid0_outcome(u, 1, 1)).unwrap();
+    // The pending evidence is part of the state: a restored snapshot
+    // completes the run the same way.
+    let mut restored = Core {
+        s: Simulator::from_snapshot_bytes(&c.s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap(),
+        t: c.t,
+        inputs: vec![],
+    };
+    for c in [&mut c, &mut restored] {
+        c.wait(u + REPAIR);
+        assert_eq!(c.s.row_repair().capacity[&bank0], 1);
+        assert_eq!(sid0_result(c), code(0b00));
+    }
+    // Evidence for only one bank: resources known there, result unknown.
+    let mut c = shared_core(3);
+    let u = c.program(0x1c1a, self_word(3, 0, 0, true), 9);
+    let mut partial = sid0_outcome(u, 2, 2);
+    partial.banks.truncate(1);
+    c.s.declare_self_repair_outcome(partial).unwrap();
+    c.wait(u + HEAL);
+    assert_eq!(c.s.row_repair().capacity[&bank0], 1);
+    assert_eq!(sid0_result(&mut c), [Logic::X; 2]);
+    // No evidence at all: as before, the result and resources are unknown.
+    let mut c = shared_core(3);
+    let u = c.program(0x1c1a, self_word(3, 0, 0, true), 9);
+    c.wait(u + HEAL);
+    assert_eq!(sid0_result(&mut c), [Logic::X; 2]);
+    assert!(c.s.row_repair().capacity_unknown.contains(&bank()));
+}

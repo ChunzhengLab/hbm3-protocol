@@ -847,10 +847,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-37\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-38\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-37\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-38\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1549,6 +1549,15 @@ impl Simulator {
     }
     pub fn lane_repair(&self) -> &crate::lane_repair::LaneRepairState {
         &self.lane_repair
+    }
+    /// Vendor evidence for the running SELF_REP (section 6.12, Table 68);
+    /// applied when the run completes. Without it the outcome stays unknown.
+    pub fn declare_self_repair_outcome(
+        &mut self,
+        outcome: crate::row_repair::SelfRepairOutcome,
+    ) -> Result<()> {
+        self.row_repair
+            .declare_self_repair(outcome, SimTime(self.now))
     }
     pub fn row_repair(&self) -> &crate::row_repair::RowRepairState {
         &self.row_repair

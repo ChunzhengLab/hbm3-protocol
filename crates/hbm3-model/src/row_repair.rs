@@ -139,6 +139,26 @@ pub enum SelfRepairRun {
         origin: FactRef,
     },
 }
+/// Vendor evidence for one SELF_REP run (section 6.12, Table 68), bound to
+/// the run by its start: per bank of the run's SID, the failing rows the
+/// self-test holds before this run's repairs and the repairs this run made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfRepairOutcome {
+    /// Protocol time of the SELF_REP UpdateWR that started the run.
+    pub run_at: SimTime,
+    pub banks: Vec<BankRepairOutcome>,
+    /// The vendor reports that the self-test must run again (Table 132 11b).
+    #[serde(default)]
+    pub rescan_required: bool,
+    pub source: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankRepairOutcome {
+    pub pc: u8,
+    pub bank: u8,
+    pub fails: u8,
+    pub repaired: u8,
+}
 /// Table 132 per SID: Some(0) = not run since INIT or no fails; None = only
 /// the vendor's self-test knows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +171,18 @@ pub struct SelfRepairState {
     /// shared self repair completes (section 13.5.20: updated on completion).
     #[serde(default)]
     pub capacity_unknown_on_completion: Vec<BankKey>,
+    /// The running run's SHARED_OVERRIDE and the DEVICE_ID resource sharing.
+    #[serde(default)]
+    pub run_override: bool,
+    #[serde(default)]
+    pub run_shared: Option<bool>,
+    /// Vendor evidence for the running run, applied at its completion.
+    #[serde(default)]
+    pub declared: Option<SelfRepairOutcome>,
+    /// Fails a self-test latched that later runs have not repaired, keyed by
+    /// `bank_index`, where vendor evidence gave them.
+    #[serde(default)]
+    pub remaining: BTreeMap<u16, u8>,
 }
 impl Default for SelfRepairState {
     fn default() -> Self {
@@ -159,6 +191,10 @@ impl Default for SelfRepairState {
             results: [Some(0); 4],
             tested: [false; 4],
             capacity_unknown_on_completion: vec![],
+            run_override: false,
+            run_shared: None,
+            declared: None,
+            remaining: BTreeMap::new(),
         }
     }
 }
@@ -240,6 +276,8 @@ impl RowRepairState {
         {
             out.self_repair = Some((origin.clone(), until));
             self.self_repair.results[usize::from(sid)] = None;
+            self.self_repair.declared = None;
+            self.self_repair.remaining.retain(|&i, _| i / 32 != u16::from(sid));
             self.capacity_unknown
                 .extend(std::mem::take(&mut self.self_repair.capacity_unknown_on_completion));
             self.self_repair.run = SelfRepairRun::Interrupted {
@@ -270,13 +308,161 @@ impl RowRepairState {
             }
             self.hard.push(group);
         }
-        if let SelfRepairRun::Running { until, .. } = self.self_repair.run
+        if let SelfRepairRun::Running {
+            until, sid, rep_type, ..
+        } = self.self_repair.run
             && until <= at
         {
+            if let Some(outcome) = self.self_repair.declared.take() {
+                self.apply_self_repair(sid, rep_type, &outcome);
+            }
             self.self_repair.run = SelfRepairRun::Complete;
             self.capacity_unknown
                 .extend(std::mem::take(&mut self.self_repair.capacity_unknown_on_completion));
         }
+    }
+    /// A bank's resources as reported, when known.
+    fn known_capacity(&self, key: BankKey) -> Option<u8> {
+        (!self.capacity_unknown.contains(&key))
+            .then(|| self.capacity.get(&bank_index(key)).copied())
+            .flatten()
+    }
+    /// Section 6.12 / Table 68: accept vendor evidence for the running
+    /// SELF_REP before it completes. Only the shared-resource case is
+    /// modeled; each bank's repairs must be what Table 68 allows: without
+    /// SHARED_OVERRIDE the DRAM repairs only while it can keep one resource
+    /// for the host (resources > fails), with it up to the resources; when
+    /// it may repair, it repairs at least one (the count per run is the
+    /// vendor's, Table 68 note 1).
+    pub(crate) fn declare_self_repair(
+        &mut self,
+        outcome: SelfRepairOutcome,
+        now: SimTime,
+    ) -> crate::Result<()> {
+        let SelfRepairRun::Running {
+            rep_type,
+            sid,
+            at,
+            until,
+            ..
+        } = self.self_repair.run
+        else {
+            return Err("no SELF_REP is running for this outcome".into());
+        };
+        if outcome.run_at != at {
+            return Err(format!(
+                "the outcome names the run started at {} fs, the running SELF_REP started at {} fs",
+                outcome.run_at.0, at.0
+            ));
+        }
+        if now >= until {
+            return Err("the SELF_REP already completed; its outcome comes before completion".into());
+        }
+        if self.self_repair.declared.is_some() {
+            return Err("this SELF_REP's outcome was already declared".into());
+        }
+        if outcome.source.trim().is_empty() {
+            return Err("a self-repair outcome needs its vendor source".into());
+        }
+        if self.self_repair.run_shared != Some(true) {
+            return Err("self-repair outcomes are modeled only with shared resources (Table 68)".into());
+        }
+        let mut seen = BTreeSet::new();
+        let tested_before = rep_type & 1 != 0 || self.self_repair.tested[usize::from(sid)];
+        for b in &outcome.banks {
+            if b.pc > 1 || b.bank > 15 || !seen.insert((b.pc, b.bank)) {
+                return Err(format!("bank PC{} {} is out of range or repeated", b.pc, b.bank));
+            }
+            let key = BankKey { pc: b.pc, sid, bank: b.bank };
+            if b.repaired > b.fails {
+                return Err(format!("{key:?}: more repairs than fails"));
+            }
+            if rep_type == 0b01 && b.repaired != 0 {
+                return Err("a self-test-only run repairs nothing".into());
+            }
+            if rep_type == 0b10 {
+                // Auto-repair consumes the previous self-test's fails; with
+                // none latched there is nothing to repair (00b).
+                if !tested_before && b.fails != 0 {
+                    return Err("auto-repair without a previous self-test has no fails".into());
+                }
+                if let Some(&left) = self.self_repair.remaining.get(&bank_index(key))
+                    && left != b.fails
+                {
+                    return Err(format!(
+                        "{key:?}: auto-repair works on the {left} fails the self-test left"
+                    ));
+                }
+            }
+            if rep_type & 0b10 != 0
+                && let Some(r) = self.known_capacity(key)
+            {
+                let allowed = if self.self_repair.run_override {
+                    b.fails.min(r)
+                } else if r > b.fails {
+                    b.fails
+                } else {
+                    0
+                };
+                if b.repaired > allowed {
+                    return Err(format!(
+                        "{key:?}: {} repairs exceed what Table 68 allows ({allowed}) with {r} resources and {} fails",
+                        b.repaired, b.fails
+                    ));
+                }
+                if allowed > 0 && b.repaired == 0 {
+                    return Err(format!("{key:?}: Table 68 has the DRAM auto-repair here"));
+                }
+            }
+        }
+        self.self_repair.declared = Some(outcome);
+        Ok(())
+    }
+    /// Table 68 at completion: resources after the declared repairs, the
+    /// fails still latched, and Table 132's result for the SID once every
+    /// bank of it is declared (00 none left, 01 fails remain and resources
+    /// can still take them, 10 unrepairable, 11 rerun as the vendor says).
+    fn apply_self_repair(&mut self, sid: u8, rep_type: u8, outcome: &SelfRepairOutcome) {
+        let override_bit = self.self_repair.run_override;
+        let mut verdict = Some(0u8);
+        // This run's evidence replaces what earlier runs left for the SID.
+        self.self_repair
+            .remaining
+            .retain(|&i, _| i / 32 != u16::from(sid));
+        for b in &outcome.banks {
+            let key = BankKey { pc: b.pc, sid, bank: b.bank };
+            let index = bank_index(key);
+            let left = b.fails - b.repaired;
+            let after = self.known_capacity(key).map(|r| {
+                if rep_type & 0b10 != 0 {
+                    r - b.repaired
+                } else {
+                    r
+                }
+            });
+            if let Some(after) = after {
+                self.capacity.insert(index, after);
+                self.self_repair
+                    .capacity_unknown_on_completion
+                    .retain(|k| *k != key);
+            }
+            self.self_repair.remaining.insert(index, left);
+            let usable = after.map(|a| if override_bit { a } else { a.saturating_sub(1) });
+            verdict = match (verdict, left, usable) {
+                (v, 0, _) => v,
+                (_, _, None) => None,
+                (Some(v), l, Some(u)) => Some(if l > u { 2 } else { v.max(1) }),
+                (None, _, _) => None,
+            };
+        }
+        let complete = outcome.banks.len() == 32;
+        self.self_repair.results[usize::from(sid)] = if !complete {
+            None
+        } else if outcome.rescan_required {
+            Some(3)
+        } else {
+            verdict
+        };
     }
     pub fn hard_in_progress(&self, at: SimTime) -> Option<&PendingRowRepair> {
         self.pending

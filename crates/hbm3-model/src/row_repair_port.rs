@@ -732,6 +732,9 @@ impl Simulator {
                         instruction: "SELF_REP".into(),
                     });
                 }
+                next.self_repair.run_override = override_bit == 1;
+                next.self_repair.run_shared = shared;
+                next.self_repair.declared = None;
                 next.self_repair.run = SelfRepairRun::Running {
                     rep_type,
                     sid,

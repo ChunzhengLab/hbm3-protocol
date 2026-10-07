@@ -73,7 +73,7 @@ impl WspConfig {
         u64::try_from((u128::from(self.period.value) * 45).div_ceil(100))
             .map_err(|_| "WSP pulse overflow".into())
     }
-    fn lag(&self) -> SimDuration {
+    pub(crate) fn lag(&self) -> SimDuration {
         SimDuration(self.rising_hold.value.max(self.falling_hold.value))
     }
 }
@@ -147,10 +147,10 @@ impl WspPinSession {
         self.core.read_memory(address)
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-WSPSTATE31\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-WSPSTATE32\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE31\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE32\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.pins.sequence == u64::MAX {
             return Err("invalid WSP snapshot sequence".into());

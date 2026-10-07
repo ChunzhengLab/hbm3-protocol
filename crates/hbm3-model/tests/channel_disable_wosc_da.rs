@@ -39,7 +39,7 @@ fn config(ready: bool) -> Config {
     // Keep an independent MR8 capability for the broad lockout tests;
     // da_only_profile_accepts_lockout below separately checks DA alone.
     v["duty_cycle"] = serde_json::json!({"measurement_time":{"value":NS,"unit":"Fs","evidence":e},"max_ck_period":{"value":NS,"unit":"Fs","evidence":e}});
-    v["extest"] = serde_json::json!({"output_valid":{"value":NS,"unit":"Fs","evidence":e}});
+    v["extest"] = serde_json::json!({"output_valid":{"value":NS,"unit":"Fs","evidence":e},"input_setup":{"value":NS,"unit":"Fs","evidence":e},"input_hold":{"value":NS,"unit":"Fs","evidence":e}});
     v["channel_id"] = serde_json::json!({"drive_high_max":{"value":NS,"unit":"Fs","evidence":e},"return_default_max":{"value":NS,"unit":"Fs","evidence":e}});
     fn syn(v: &mut serde_json::Value, e: &serde_json::Value) {
         if let Some(m) = v.as_object_mut() {

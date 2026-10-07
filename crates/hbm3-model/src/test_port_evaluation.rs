@@ -70,13 +70,7 @@ impl Simulator {
             port.set_wosc_view(self.wosc.bits());
         }
         if self.config.raw().extest.is_some() {
-            port.set_boundary_view(
-                self.boundary_views
-                    .range(..=SimTime(at))
-                    .next_back()
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_else(|| vec![crate::pins::Logic::X; crate::boundary::WBR_BITS]),
-            );
+            port.set_boundary_view(self.boundary_capture_view(SimTime(at)));
         }
         if self.config.raw().loopback.is_some() {
             port.set_loopback_views(crate::ieee1500::LoopbackViews {

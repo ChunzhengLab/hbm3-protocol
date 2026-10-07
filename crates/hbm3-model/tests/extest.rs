@@ -20,6 +20,9 @@ const RELEASE: u64 = 200_000 * NS;
 const INIT3: u64 = 4_000_000 * NS;
 const OPEN: u64 = RELEASE + INIT3;
 const OV: u64 = 30 * NS;
+// Synthetic tSEXT/tHEXT (Table 134 note 6 gives no value).
+const SEXT: u64 = NS;
+const HEXT: u64 = NS;
 const SNAP: &str = "synthetic-l5-extest";
 // Table110, manually transcribed in ASCENDING bit order. L13715–13923:
 const DWORD0: [&str; 48] = [
@@ -75,7 +78,7 @@ fn config() -> Config {
     let mut v: serde_json::Value =
         serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap();
     let e = serde_json::json!({"kind":"Synthetic","document":"EXTEST independent regression","locator":"invented timing; not vendor certification"});
-    v["extest"] = serde_json::json!({"output_valid":{"value":OV,"unit":"Fs","evidence":e}});
+    v["extest"] = serde_json::json!({"output_valid":{"value":OV,"unit":"Fs","evidence":e},"input_setup":{"value":SEXT,"unit":"Fs","evidence":e},"input_hold":{"value":HEXT,"unit":"Fs","evidence":e}});
     v["lane_repair"] = serde_json::json!({"soft_delay":{"value":100*NS,"unit":"Fs","evidence":e},"hard_delay":{"value":200*NS,"unit":"Fs","evidence":e}});
     fn evidence(v: &mut serde_json::Value, e: &serde_json::Value) {
         if let Some(m) = v.as_object_mut() {
@@ -1130,6 +1133,139 @@ fn physical_stack_temp_cattrip_follow_rx_and_tx_output_deadline() {
     assert_eq!(p.s.temp(), [Logic::One, Logic::Zero]);
     assert_eq!(p.s.cattrip(), Logic::One);
 }
+/// One EXTEST_RX CaptureWR cycle at the next rise with extra bump drives at
+/// signed offsets from that rise; returns the rise.
+fn capture_with(p: &mut Physical, drives: &[(i64, PinDrive)]) -> u64 {
+    let r = p.r;
+    let mut events: std::collections::BTreeMap<u64, Vec<PinDrive>> =
+        cycle(r, false, None, true, false).into_iter().collect();
+    for (offset, drive) in drives {
+        let at = r.checked_add_signed(*offset).unwrap();
+        events.entry(at).or_default().push(drive.clone());
+    }
+    for (at, ds) in events {
+        p.at(at, ds);
+    }
+    p.r += 20 * NS;
+    r
+}
+fn captured(p: &Physical, pin: &str) -> Logic {
+    let index = names(0).iter().position(|n| n.as_deref() == Some(pin)).unwrap();
+    p.s.inspect_core().test_port.boundary_bits()[index]
+}
+#[test]
+fn capture_setup_and_hold_windows_uncertify_only_the_changed_bump() {
+    // §13.5.2 REF:13251 and Table 134 note 6: inputs are stable tSEXT
+    // before and tHEXT after the CaptureWR cycle's WRCK rising edge. A
+    // change exactly at the window edges is legal; one fs inside is X.
+    // The WSP hold confirms the capture 600ps after the edge, so a hold
+    // violation can arrive before or after that confirmation.
+    let s = SEXT as i64;
+    let h = HEXT as i64;
+    for (offset, certified) in [
+        (-s, true),
+        (-s + 1, false),
+        (0, false),
+        (300_000, false),
+        (h - 1, false),
+        (h, true),
+    ] {
+        let mut p = Physical::new(0);
+        p.load(1);
+        p.at(p.t + NS, vec![d("DQ0", Logic::One), d("DQ1", Logic::One)]);
+        p.r = p.r.max(p.t + 3 * NS);
+        capture_with(&mut p, &[(offset, d("DQ0", Logic::Zero))]);
+        let expected = if !certified {
+            Logic::X
+        } else if offset < 0 {
+            Logic::Zero
+        } else {
+            Logic::One
+        };
+        assert_eq!(captured(&p, "DQ0"), expected, "offset {offset}");
+        assert_eq!(captured(&p, "DQ1"), Logic::One, "offset {offset}");
+    }
+    // tHEXT (10ps) no longer than the WSP hold (10ps): the whole window is
+    // known when the capture is confirmed; its end is still exclusive.
+    for (offset, expected) in [(9_999, Logic::X), (10_000, Logic::One)] {
+        // EXTEST-only profile: AWORD bumps (no DWORD adapter).
+        let mut p = extest_only(100_000, OV);
+        p.load(1);
+        p.at(p.t + NS, vec![d("R1", Logic::One)]);
+        p.r = p.r.max(p.t + 3 * NS);
+        capture_with(&mut p, &[(offset, d("R1", Logic::Zero))]);
+        assert_eq!(captured(&p, "R1"), expected, "offset {offset}");
+    }
+}
+#[test]
+fn capture_without_declared_window_certifies_no_bump() {
+    // No tSEXT/tHEXT: a captured bump value is not certified; the reserved
+    // bits still read 0 (Table 110).
+    let mut c = config();
+    let e = c.extest.as_mut().unwrap();
+    e.input_setup = None;
+    e.input_hold = None;
+    let mut p = Physical::with_session(
+        ActPinSession::with_data_strobes(
+            c.validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic aperture".into(),
+        )
+        .unwrap()
+        .on_channel(0),
+    );
+    p.load(1);
+    p.at(p.t + NS, vec![d("DQ0", Logic::One)]);
+    p.r = p.r.max(p.t + 3 * NS);
+    p.cycle(false, None, true, false);
+    let bits = p.s.inspect_core().test_port.boundary_bits().to_vec();
+    for (bit, name) in names(0).iter().enumerate() {
+        let expected = if name.is_some() { Logic::X } else { Logic::Zero };
+        assert_eq!(bits[bit], expected, "{name:?}");
+    }
+    // A half-declared window is rejected.
+    let mut c = config();
+    c.extest.as_mut().unwrap().input_hold = None;
+    assert!(c.validate().is_err());
+    let mut c = config();
+    c.extest.as_mut().unwrap().input_hold.as_mut().unwrap().value = 20 * NS;
+    assert!(c.validate().is_err());
+}
+#[test]
+fn snapshot_inside_the_hold_window_keeps_the_open_capture() {
+    // Snapshot after the capture is confirmed (600ps) but before tHEXT.
+    let mut p = Physical::new(0);
+    p.load(1);
+    p.at(p.t + NS, vec![d("DQ0", Logic::One)]);
+    p.r = p.r.max(p.t + 3 * NS);
+    let r = p.r;
+    let events = cycle(r, false, None, true, false);
+    let (early, late): (Vec<_>, Vec<_>) = events.into_iter().partition(|(at, _)| *at <= r + 600_000);
+    for (at, ds) in early {
+        p.at(at, ds);
+    }
+    p.at(r + 700_000, vec![d("DQ5", Logic::One)]);
+    p.r += 20 * NS;
+    let bytes = p.s.snapshot_bytes(SNAP).unwrap();
+    let mut restored = Physical {
+        s: ActPinSession::from_snapshot_bytes(&bytes, SNAP).unwrap(),
+        r: p.r,
+        t: p.t,
+    };
+    for q in [&mut p, &mut restored] {
+        q.at(r + 800_000, vec![d("DQ0", Logic::Zero)]);
+        q.at(r + HEXT, vec![d("DQ1", Logic::One)]);
+        for (at, ds) in late.clone() {
+            q.at(at, ds);
+        }
+        assert_eq!(captured(q, "DQ0"), Logic::X);
+        assert_eq!(captured(q, "DQ5"), Logic::X);
+        assert_eq!(captured(q, "DQ2"), Logic::X, "never driven");
+    }
+    assert_eq!(captured(&p, "DQ1"), captured(&restored, "DQ1"));
+    assert_eq!(p.s.inspect_core(), restored.s.inspect_core());
+}
 #[test]
 fn pending_tx_snapshot_matches_continuous_execution() {
     // Snapshot is taken after the last physical ShiftWR hold is confirmed,
@@ -1177,6 +1313,8 @@ fn extest_only(hold: u64, output_delay: u64) -> Physical {
     let mut c = config();
     c.lane_repair = None;
     c.extest.as_mut().unwrap().output_valid.value = output_delay;
+    // tHEXT below every probe offset these tests use after a capture edge.
+    c.extest.as_mut().unwrap().input_hold.as_mut().unwrap().value = 10_000;
     c.wsp.as_mut().unwrap().rising_hold.value = 10_000;
     c.wsp.as_mut().unwrap().falling_hold.value = 10_000;
     Physical::with_session(
@@ -1264,8 +1402,8 @@ fn rx_captures_host_driven_output_bumps_including_global_pins() {
 fn rx_capture_uses_protocol_edge_before_longer_mission_hold() {
     // §13.5.2 L13247: Capture samples the micro-bump at CaptureWR, not
     // at a later simulator confirmation. Synthetic mission hold=100ps,
-    // WSP hold=10ps. Change R0 at C+20ps, strictly after the WSP window.
-    // tSEXT/tHEXT analog compliance is outside this profile's scope.
+    // WSP hold=10ps. Change R0 at C+20ps, strictly after the WSP window
+    // and after the synthetic tHEXT=10ps.
     let mut p = extest_only(100_000, OV);
     p.load(1);
     p.at(p.t + NS, vec![d("R0", Logic::One)]);

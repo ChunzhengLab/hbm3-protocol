@@ -465,6 +465,10 @@ pub struct Simulator {
     /// (EXTEST_RX capture evidence, section 13.5.2).
     #[serde(default)]
     boundary_views: BTreeMap<SimTime, Vec<crate::pins::Logic>>,
+    /// The end of the last EXTEST_RX capture's tHEXT window: a bump change
+    /// before it uncertifies that bump's captured bit.
+    #[serde(default)]
+    boundary_capture_hold: Option<SimTime>,
     /// WDQS oscillator (section 6.10.1); every channel's copy sees the same
     /// global WOSC instructions.
     #[serde(default)]
@@ -648,6 +652,7 @@ impl Simulator {
             row_repair: Default::default(),
             loopback: Default::default(),
             boundary_views: BTreeMap::new(),
+            boundary_capture_hold: None,
             wosc: Default::default(),
             duration_bounds: Default::default(),
             ap_across_stop: BTreeMap::new(),
@@ -839,10 +844,10 @@ impl Simulator {
     /// Persist all command-core state. The caller supplies a build compatibility
     /// identity, which must match on restore (the CLI uses its full build identity).
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-SNAPSHOT-34\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-SNAPSHOT-35\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-34\0", bytes, compatibility)?;
+        let model: Self = crate::snapshot::decode(b"HBM3-SNAPSHOT-35\0", bytes, compatibility)?;
         model.validate_snapshot_frontier()?;
         Ok(model)
     }
@@ -1556,17 +1561,78 @@ impl Simulator {
     /// Bump levels from `at` on; a CaptureWR reads the view at its own
     /// protocol time, not the pin layer's later confirmation time.
     pub(crate) fn set_boundary_view(&mut self, at: SimTime, view: Vec<crate::pins::Logic>) {
+        if let Some(previous) = self.boundary_views.values().next_back()
+            && previous != &view
+            && self.boundary_capture_hold.is_some_and(|end| at < end)
+        {
+            let changed: Vec<usize> = (0..view.len().min(previous.len()))
+                .filter(|&i| view[i] != previous[i])
+                .collect();
+            self.test_port.invalidate_boundary_bits(&changed);
+        }
         if self.boundary_views.values().next_back() != Some(&view) {
             self.boundary_views.insert(at, view);
         }
+        // Keep the views a later capture's tSEXT window can still reach:
+        // the capture is evaluated at its WRCK edge, up to the WSP hold lag
+        // after the pin layer recorded later views.
+        let reach = self
+            .config
+            .raw()
+            .extest
+            .as_ref()
+            .and_then(|e| e.input_window())
+            .map_or(0, |(setup, _)| setup)
+            .saturating_add(self.config.raw().wsp.as_ref().map_or(0, |w| w.lag().0));
         if let Some(keep) = self
             .boundary_views
-            .range(..=SimTime(self.now))
+            .range(..=SimTime(self.now.saturating_sub(reach)))
             .next_back()
             .map(|(k, _)| *k)
         {
             self.boundary_views = self.boundary_views.split_off(&keep);
         }
+    }
+    /// The bump levels an EXTEST_RX CaptureWR at WRCK rising edge `at`
+    /// captures (section 13.5.2, Table 134 note 6): a bump that changed
+    /// inside (at - tSEXT, at + tHEXT) is X; without declared tSEXT/tHEXT
+    /// no bump value is certified. Reserved bits keep their 0.
+    pub(crate) fn boundary_capture_view(&self, at: SimTime) -> Vec<crate::pins::Logic> {
+        let mut view = self
+            .boundary_views
+            .range(..=at)
+            .next_back()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| vec![crate::pins::Logic::X; crate::boundary::WBR_BITS]);
+        let pins = crate::boundary::wbr_pins(self.test_port.channel());
+        let Some((setup, hold)) = self.config.raw().extest.as_ref().and_then(|e| e.input_window())
+        else {
+            for (value, pin) in view.iter_mut().zip(&pins) {
+                if pin.is_some() {
+                    *value = crate::pins::Logic::X;
+                }
+            }
+            return view;
+        };
+        let start = at.0.saturating_sub(setup);
+        let end = at.0.saturating_add(hold);
+        for (time, changed) in self
+            .boundary_views
+            .range((
+                std::ops::Bound::Excluded(SimTime(start)),
+                std::ops::Bound::Excluded(SimTime(end)),
+            ))
+        {
+            let previous = self.boundary_views.range(..*time).next_back().map(|(_, v)| v);
+            for (bit, value) in view.iter_mut().enumerate() {
+                if pins[bit].is_some()
+                    && previous.is_none_or(|p| p.get(bit) != changed.get(bit))
+                {
+                    *value = crate::pins::Logic::X;
+                }
+            }
+        }
+        view
     }
     /// Open tRAS(max)/tPD(max) bounds (Table 93).
     pub fn duration_bounds(&self) -> &[crate::duration_bounds::DurationBound] {
@@ -3739,6 +3805,28 @@ impl Simulator {
             .map_err(Failure::internal)?;
         self.test_port = prepared.port;
         self.lifecycle = prepared.lifecycle;
+        // An EXTEST_RX capture stays open to bump changes until tHEXT.
+        if matches!(
+            event,
+            crate::ieee1500::PortEvent::Rising {
+                select_wir: false,
+                capture: true,
+                ..
+            }
+        ) && matches!(
+            self.test_port.instruction,
+            crate::ieee1500::Instruction::ExtestRx { .. }
+        ) && self.test_port.selected()
+            && !self.test_port.reset_asserted
+        {
+            self.boundary_capture_hold = self
+                .config
+                .raw()
+                .extest
+                .as_ref()
+                .and_then(|e| e.input_window())
+                .map(|(_, hold)| SimTime(self.now.saturating_add(hold)));
+        }
         let mut report = prepared.report;
         let reset_started = prepared.reset_started;
         let interrupted = prepared.interrupted;

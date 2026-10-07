@@ -520,6 +520,15 @@ impl PortState {
     pub(crate) fn set_boundary_view(&mut self, view: Vec<Logic>) {
         self.boundary_view = Some(view);
     }
+    /// A bump that changed inside the tHEXT window of the last capture: its
+    /// captured bit is not certified.
+    pub(crate) fn invalidate_boundary_bits(&mut self, bits: &[usize]) {
+        for &bit in bits {
+            if let Some(value) = self.boundary_shift.get_mut(bit) {
+                *value = Logic::X;
+            }
+        }
+    }
     /// The WBR shift stage; under EXTEST_TX it drives the bumps (there is
     /// no update stage, section 13.5.2).
     pub fn boundary_bits(&self) -> &[Logic] {

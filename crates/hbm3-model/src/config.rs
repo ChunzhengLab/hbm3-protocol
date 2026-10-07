@@ -782,6 +782,26 @@ pub struct DirectAccessConfig {
 pub struct ExtestConfig {
     /// tOVEXT (Table 134 note 7): output valid after the ShiftWR edge.
     pub output_valid: Parameter,
+    /// tSEXT/tHEXT (Table 134 note 6): bump setup/hold around the WRCK
+    /// rising edge of the EXTEST_RX CaptureWR cycle. Without them no
+    /// captured bump value is certified.
+    #[serde(default)]
+    pub input_setup: Option<Parameter>,
+    #[serde(default)]
+    pub input_hold: Option<Parameter>,
+}
+impl ExtestConfig {
+    pub fn new(output_valid: Parameter) -> Self {
+        Self {
+            output_valid,
+            input_setup: None,
+            input_hold: None,
+        }
+    }
+    /// (tSEXT, tHEXT) in fs when both are declared.
+    pub fn input_window(&self) -> Option<(u64, u64)> {
+        Some((self.input_setup.as_ref()?.value, self.input_hold.as_ref()?.value))
+    }
 }
 /// Loopback test modes (section 6.8). Timings have no standard value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1444,6 +1464,22 @@ impl Config {
             validate_parameter(&extest.output_valid, self.kind)?;
             if extest.output_valid.unit != Unit::Fs {
                 return Err("tOVEXT requires fs".into());
+            }
+            if extest.input_setup.is_some() != extest.input_hold.is_some() {
+                return Err("tSEXT and tHEXT are declared together".into());
+            }
+            for p in [&extest.input_setup, &extest.input_hold].into_iter().flatten() {
+                validate_parameter(p, self.kind)?;
+                if p.unit != Unit::Fs {
+                    return Err("tSEXT/tHEXT require fs".into());
+                }
+            }
+            // The hold window must close before the next WRCK rising edge
+            // can shift the captured value out.
+            if let (Some(hold), Some(wsp)) = (&extest.input_hold, &self.wsp)
+                && hold.value >= wsp.period.value
+            {
+                return Err("tHEXT must be shorter than the declared WRCK period".into());
             }
         }
         if let Some(loopback) = &self.loopback {

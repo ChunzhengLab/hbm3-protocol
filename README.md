@@ -26,7 +26,7 @@
 | 训练 | WDQS-to-CK 对齐、DCM/DCA |
 | IEEE1500 | BYPASS、DEVICE_ID、温度读出、MBIST 外壳、HBM_RESET、CHANNEL_ID、MODE_REGISTER_DUMP_SET、ECS 日志、lane repair、行修复与自修复、loopback MISR/LFSR、EXTEST、CHANNEL_DISABLE、WOSC；物理 WSP 端口 |
 | 引脚层 | R/C 命令总线解码、CK 双沿、WDQS/RDQS、DQ/DBI/DPAR/ECC/SEV/RD、setup/hold、四态总线解析、VCD 输出 |
-| 多通道 | 共享复位、IEEE1500 端口与器件级事实的多通道容器（Rust API） |
+| 多通道 | 共享复位、IEEE1500 端口与器件级事实的多通道容器（Rust API；命令行 `run-stack` 与 `run-pin-stack`） |
 
 各项的确切边界与未覆盖部分见 [能力与支持范围](docs/guide/02-capabilities.md)。
 
@@ -97,7 +97,7 @@ cargo run -p hbm3-cli -- replay scenarios/basic-rw.jsonl --profile profiles/synt
 - **真实器件 profile 尚未开放**：`kind: Device` 的 profile 目前会被拒绝，需要先补上 profile 自身频点的速度档/MR 校验，并按器件资料审核 strobe 偏移。适配步骤见 [06](docs/guide/06-device-adaptation.md)。
 - **引脚层是数字模型**：strobe 偏移（tDQSS、tWDQS2DQ_O）由 profile 声明，未声明时为零；采用数字 setup/hold 窗口，不模拟电平、抖动、信号完整性或功耗。
 - **厂商内部内容保持未知**：ECC 算法、MBIST 引擎、自修复结果等由厂商定义的内容不会被虚构；需要时以外部输入提供（例如每次 READ 的 ECC 引擎结果）。
-- **命令行只覆盖单通道**；多通道通过 Rust API 使用。
+- **命令级多通道的查询与单步**只能通过 Rust API；命令行的多通道入口（`run-stack`、`run-pin-stack`）只做批量运行。
 - 尚未完成的部分与待定的设计决策见 [07](docs/guide/07-open-items.md)。
 
 ## 标准资料

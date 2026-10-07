@@ -1783,6 +1783,7 @@ fn check_pin_stack_repair_mrs_timing(early_fs: u64, separate_confirmation: bool)
                     })
                     .unwrap_or_default(),
                 power_stable: false,
+                ..Default::default()
             };
             {
                 let before = [
@@ -1997,6 +1998,7 @@ fn pin_stack_prior_mrs_confirmed_after_lock_is_not_retroactively_blocked() {
                             shared: w.e.get(&at).cloned().unwrap_or_default(),
                             channels,
                             power_stable: false,
+                            ..Default::default()
                         },
                     )
                 })
@@ -2117,6 +2119,7 @@ fn pin_stack_automatic_ready_uses_protocol_time_not_later_confirmation() {
                 shared,
                 channels,
                 power_stable: input.power_stable,
+                ..Default::default()
             },
         );
     }
@@ -2404,6 +2407,7 @@ fn pin_stack_pre_completed_before_load_is_idle_despite_different_holds() {
                 shared: w.e.get(&at).cloned().unwrap_or_default(),
                 channels,
                 power_stable: false,
+                ..Default::default()
             })
             .unwrap_or_else(|error| panic!("at={at}, U={u}: {error}"));
         let b = stack.channel(8).unwrap();
@@ -2540,6 +2544,7 @@ fn pin_stack_refresh_idle_after_load_cannot_retroactively_satisfy_bank_idle() {
                     shared: w.e.get(&at).cloned().unwrap_or_default(),
                     channels,
                     power_stable: false,
+                    ..Default::default()
                 },
             )
         })

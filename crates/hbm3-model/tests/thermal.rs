@@ -975,6 +975,7 @@ fn pin_reset_drive(s: &mut PinStack, at: u64, low: bool, power_stable: bool) {
                 (ch, drives)
             })
             .collect(),
+            ..Default::default()
     })
     .unwrap();
 }

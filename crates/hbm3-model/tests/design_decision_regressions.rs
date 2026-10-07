@@ -732,6 +732,7 @@ impl ThermalEntry {
                             (ch, pins)
                         })
                         .collect(),
+                        ..Default::default()
                 })
                 .unwrap(),
         }

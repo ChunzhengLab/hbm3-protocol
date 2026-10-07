@@ -180,6 +180,7 @@ fn reset_pins(p: &mut PinStack, at: u64, low: bool, power_stable: bool) {
                 (ch, d)
             })
             .collect(),
+            ..Default::default()
     })
     .unwrap();
 }

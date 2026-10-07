@@ -1753,6 +1753,7 @@ fn da_enable_needs_stable_power_and_tinit1() {
                 shared: ds,
                 channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
                 power_stable: true,
+                ..Default::default()
             })
             .unwrap();
         let result = shared_at(&mut stack, at, vec![d("DA0", Logic::One)]);

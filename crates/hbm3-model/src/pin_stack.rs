@@ -48,6 +48,13 @@ pub struct PinStackStep {
     pub channels: BTreeMap<u8, Vec<PinDrive>>,
     /// External assertion that supplies are stable (section 4.1).
     pub power_stable: bool,
+    /// Per channel: vendor ECC engine outcomes of native READs (Tables
+    /// 59/60) and completed internal ECS cycles (section 6.9.4), the same
+    /// external evidence a single pin session takes.
+    #[serde(default)]
+    pub ecc_reads: BTreeMap<u8, Vec<crate::ecc::ReadOutcome>>,
+    #[serde(default)]
+    pub ecs_cycles: BTreeMap<u8, Vec<crate::ecs::Cycle>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PinStack {
@@ -274,6 +281,14 @@ impl PinStack {
             .any(|d| !SHARED_PINS.contains(&d.pin.as_str()))
         {
             return Err("a per-channel pin was driven as a common pin".into());
+        }
+        if let Some(channel) = step
+            .ecc_reads
+            .keys()
+            .chain(step.ecs_cycles.keys())
+            .find(|c| !self.channels.contains_key(c))
+        {
+            return Err(format!("ECC/ECS evidence for channel {channel}, which is not available in this stack"));
         }
         for (channel, drives) in &step.channels {
             if !self.channels.contains_key(channel) {
@@ -524,7 +539,13 @@ impl PinStack {
             }
             let mut drives = step.shared.clone();
             drives.extend(step.channels.get(&channel).cloned().unwrap_or_default());
-            let result = session.advance_with_power(at, &drives, &[], &[], step.power_stable);
+            let result = session.advance_with_power(
+                at,
+                &drives,
+                step.ecc_reads.get(&channel).map_or(&[], Vec::as_slice),
+                step.ecs_cycles.get(&channel).map_or(&[], Vec::as_slice),
+                step.power_stable,
+            );
             for observation in session.drain_observations() {
                 self.observations.push((channel, observation));
             }

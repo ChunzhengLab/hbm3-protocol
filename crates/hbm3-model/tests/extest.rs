@@ -901,6 +901,7 @@ impl Shared {
                 .map(|&id| (id, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]))
                 .collect(),
             power_stable: true,
+            ..Default::default()
         })
         .unwrap();
         p.at(RELEASE, vec![d("RESET_n", Logic::One)]);

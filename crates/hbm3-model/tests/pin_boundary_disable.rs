@@ -95,6 +95,7 @@ impl Joint {
                 shared,
                 channels: channels.into_iter().collect(),
                 power_stable: false,
+                ..Default::default()
             })
             .unwrap_or_else(|e| panic!("at {at}: {e}"));
     }
@@ -148,6 +149,7 @@ fn figure7_disable_extest_da_and_reenable_compose_on_one_stack() {
             (2, vec![d("CK_t", Logic::Z), d("DQ0", Logic::Z)]),
         ]),
         power_stable: true,
+        ..Default::default()
     })
     .unwrap();
     j.step(RELEASE, vec![d("RESET_n", Logic::One)], vec![]);

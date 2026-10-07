@@ -1136,3 +1136,115 @@ fn physical_ecc_engine_test_uses_metadata_vectors_without_act_and_retains_dbi_pa
         }
     }
 }
+
+/// Phase 8.1: a PinStack takes the same per-channel ECC evidence as a lone
+/// pin session. Two channels run the same pin waveform; channel e gets UE
+/// for PC0 where channel a gets CEs. Each channel's observations and
+/// memory equal a lone session fed that channel's outcomes; evidence for an
+/// absent channel is refused.
+#[test]
+fn pin_stack_routes_ecc_evidence_to_its_channel_only() {
+    use hbm3_model::{
+        ecc::{ReadOutcome, Severity},
+        memory::Beat,
+        pin_stack::{PinStack, PinStackStep},
+    };
+    let pl = 4;
+    let bursts = [Burst {
+        write: 28,
+        read: 48,
+        ..burst()
+    }];
+    let mut c = config(pl, true);
+    c.features.extend(["metadata".into(), "on_die_ecc".into()]);
+    let e = events_mode(pl, true, &bursts, false, true, 0x37);
+    let outcome = |plans: &[hbm3_model::contracts::OperationPlan], ue: bool| -> Vec<ReadOutcome> {
+        plans
+            .iter()
+            .filter(|p| !p.is_write())
+            .map(|p| ReadOutcome {
+                transfer: p.id.clone(),
+                severity: if ue { Severity::Ue } else { Severity::Ces },
+                output: (!ue).then(|| {
+                    std::array::from_fn(|i| Beat {
+                        value: 7000 + i as u32,
+                        known_mask: u32::MAX,
+                        metadata: None,
+                    })
+                }),
+                ces_above_threshold: (!ue).then_some(false),
+                source: "synthetic external ECC result; original Tables 59/60".into(),
+            })
+            .collect()
+    };
+    let mut stack =
+        PinStack::new(BTreeMap::from([(0, session(c.clone())), (4, session(c.clone()))])).unwrap();
+    let mut lone: BTreeMap<u8, ActPinSession> =
+        [(0, session(c.clone()).on_channel(0)), (4, session(c).on_channel(4))].into();
+    for (at, drives) in e {
+        while let Some(t) = stack.next_completion().filter(|t| t.0 < at) {
+            stack
+                .advance(PinStackStep {
+                    at: t,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let mut step = PinStackStep {
+            at: SimTime(at),
+            channels: [(0, drives.clone()), (4, drives.clone())].into(),
+            ..Default::default()
+        };
+        for (&channel, s) in &mut lone {
+            while let Some(t) = s.next_completion().filter(|t| t.0 < at) {
+                s.advance(t, &[]).unwrap();
+            }
+            if at == 53 * CK {
+                let outcomes = outcome(&s.inspect_core().operations, channel == 4);
+                assert_eq!(outcomes.len(), 1);
+                s.advance_with_ecc(SimTime(at), &drives, &outcomes).unwrap();
+                step.ecc_reads.insert(channel, outcomes);
+            } else {
+                s.advance(SimTime(at), &drives).unwrap();
+            }
+        }
+        if at == 53 * CK {
+            let mut bad = step.clone();
+            bad.ecc_reads.insert(9, vec![]);
+            assert!(stack.clone().advance(bad).unwrap_err().contains("channel 9"));
+        }
+        stack.advance(step).unwrap();
+    }
+    let observations = stack.drain_observations();
+    for (&channel, s) in &mut lone {
+        let mine: Vec<_> = observations
+            .iter()
+            .filter(|(c, _)| *c == channel)
+            .map(|(_, o)| o.clone())
+            .collect();
+        let mut theirs = s.drain_observations();
+        let mut mine = mine;
+        // Same-time observations may be drained in a different order.
+        let key = |o: &hbm3_model::device::Observation| serde_json::to_string(o).unwrap();
+        mine.sort_by_key(key);
+        theirs.sort_by_key(key);
+        if let Some(i) = (0..mine.len().max(theirs.len())).find(|&i| mine.get(i) != theirs.get(i)) {
+            panic!(
+                "channel {channel} differs at {i}: stack {:?} lone {:?}",
+                mine.get(i),
+                theirs.get(i)
+            );
+        }
+        let memory = stack.channel(channel).unwrap().read_memory(address(bursts[0]));
+        assert_eq!(memory, s.read_memory(address(bursts[0])));
+    }
+    // The evidence really differed per channel: e's UE is not a's CEs.
+    let of = |c: u8| -> Vec<String> {
+        observations
+            .iter()
+            .filter(|(x, _)| *x == c)
+            .map(|(_, o)| format!("{}{}", o.kind, o.detail).replace("pin-", ""))
+            .collect()
+    };
+    assert_ne!(of(0), of(4));
+}

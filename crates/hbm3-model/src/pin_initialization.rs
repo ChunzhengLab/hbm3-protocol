@@ -7,6 +7,15 @@ use crate::{
     types::SimTime,
 };
 
+/// The CK pair as the initialization contract sees it while reset is held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CkLevel {
+    /// CK_t LOW, CK_c HIGH (tINIT2).
+    StaticLow,
+    /// Both High-Z (Figure 7 note 1).
+    Floating,
+    Other,
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PinInitialization {
     pub state: InitState,
@@ -68,13 +77,14 @@ impl PinInitialization {
         &mut self,
         reset: Option<Logic>,
         wrst: Logic,
-        ck_low: bool,
-        ck_floating: bool,
+        ck: CkLevel,
         pde: bool,
         edge: Option<Edge>,
         power_stable: bool,
     ) -> Result<Vec<InitAction>> {
         let mut actions = vec![];
+        let ck_low = ck == CkLevel::StaticLow;
+        let ck_floating = ck == CkLevel::Floating;
         let explicit_reset = reset.is_some();
         let reset = reset.unwrap_or(Logic::Z);
         if self.state == InitState::Unpowered && !power_stable {

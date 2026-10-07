@@ -1973,8 +1973,13 @@ impl ActPinSession {
                 (!self.sampler.inspect("RESET_n")?.drivers.is_empty())
                     .then_some(self.sampler.inspect("RESET_n")?.value),
                 self.sampler.inspect("WRST_n")?.value,
-                static_low,
-                ck_floating,
+                if static_low {
+                    crate::pin_initialization::CkLevel::StaticLow
+                } else if ck_floating {
+                    crate::pin_initialization::CkLevel::Floating
+                } else {
+                    crate::pin_initialization::CkLevel::Other
+                },
                 initial_pde,
                 // A scanned CK pattern is capture data, not a CK start.
                 batch.edge.filter(|_| !scan),
@@ -3417,7 +3422,7 @@ impl BoundaryDrive {
     /// Folds every value stable by `at` into `stable`.
     fn settle(&mut self, at: SimTime) {
         let done = self.pending.iter().take_while(|e| e.1 <= at).count();
-        if let Some(last) = self.pending.drain(..done).last() {
+        if let Some(last) = self.pending.drain(..done).next_back() {
             self.stable = last.2;
         }
     }

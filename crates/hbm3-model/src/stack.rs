@@ -808,6 +808,28 @@ impl Stack {
         stack.device = device;
         Ok(stack)
     }
+    /// Vendor evidence for a channel's running SELF_REP (Table 68).
+    pub fn declare_self_repair_outcome(
+        &mut self,
+        channel: u8,
+        outcome: crate::row_repair::SelfRepairOutcome,
+    ) -> Result<()> {
+        self.channels
+            .get_mut(&channel)
+            .ok_or_else(|| format!("channel {channel} is not available in this stack"))?
+            .declare_self_repair_outcome(outcome)
+    }
+    /// Vendor evidence for a channel's WRST_n-cut hard fuse store.
+    pub fn declare_fuse_outcome(
+        &mut self,
+        channel: u8,
+        evidence: crate::device::FuseOutcome,
+    ) -> Result<()> {
+        self.channels
+            .get_mut(&channel)
+            .ok_or_else(|| format!("channel {channel} is not available in this stack"))?
+            .declare_fuse_outcome(evidence)
+    }
     pub fn channel(&self, channel: u8) -> Option<&Simulator> {
         self.channels.get(&channel)
     }

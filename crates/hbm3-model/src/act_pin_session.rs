@@ -322,6 +322,20 @@ impl ActPinSession {
         });
         self
     }
+    /// Vendor repair evidence (fuse outcome or SELF_REP outcome) for this
+    /// channel's core, at the input time `at`.
+    pub(crate) fn declare_repair_evidence(
+        &mut self,
+        at: SimTime,
+        evidence: &crate::pin_stack::RepairEvidence,
+    ) -> Result<()> {
+        match evidence {
+            crate::pin_stack::RepairEvidence::Fuse(e) => self.core.declare_fuse_outcome(e.clone()),
+            crate::pin_stack::RepairEvidence::SelfRepair(o) => {
+                self.core.declare_self_repair_outcome_at(o.clone(), at)
+            }
+        }
+    }
     /// The interface lane repair state (section 6.7), for inspection.
     pub fn lane_repair(&self) -> &crate::lane_repair::LaneRepairState {
         self.core.lane_repair()

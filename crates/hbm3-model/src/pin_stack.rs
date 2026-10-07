@@ -59,6 +59,17 @@ pub struct PinStackStep {
     pub ecc_reads: BTreeMap<u8, Vec<crate::ecc::ReadOutcome>>,
     #[serde(default)]
     pub ecs_cycles: BTreeMap<u8, Vec<crate::ecs::Cycle>>,
+    /// Per channel: vendor repair evidence (outside the standard), taken
+    /// before the channel's inputs at this time.
+    #[serde(default)]
+    pub repair_evidence: BTreeMap<u8, Vec<RepairEvidence>>,
+}
+/// Vendor evidence a channel's repair state can take (section 6.12 Table 68
+/// SELF_REP outcomes; the result of a WRST_n-cut hard fuse store).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepairEvidence {
+    SelfRepair(crate::row_repair::SelfRepairOutcome),
+    Fuse(crate::device::FuseOutcome),
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PinStack {
@@ -325,6 +336,7 @@ impl PinStack {
             .ecc_reads
             .keys()
             .chain(step.ecs_cycles.keys())
+            .chain(step.repair_evidence.keys())
             .find(|c| !self.channels.contains_key(c))
         {
             return Err(format!("ECC/ECS evidence for channel {channel}, which is not available in this stack"));
@@ -483,6 +495,7 @@ impl PinStack {
         if step.power_stable
             || !step.ecc_reads.is_empty()
             || !step.ecs_cycles.is_empty()
+            || !step.repair_evidence.is_empty()
             || step.channels.values().any(|d| !d.is_empty())
         {
             return Err("a power-off step carries only common-pin levels".into());
@@ -664,6 +677,7 @@ impl PinStack {
                 if step.channels.get(&channel).is_some_and(|d| !d.is_empty())
                     || step.ecc_reads.contains_key(&channel)
                     || step.ecs_cycles.contains_key(&channel)
+                    || step.repair_evidence.contains_key(&channel)
                 {
                     self.observations.push((
                         channel,
@@ -685,6 +699,16 @@ impl PinStack {
             if let Some(error) = bands
                 .iter()
                 .find_map(|(band, source)| session.enqueue_refresh_band(at, *band, source).err())
+            {
+                failures.push((channel, error, None));
+                continue;
+            }
+            if let Some(error) = step
+                .repair_evidence
+                .get(&channel)
+                .into_iter()
+                .flatten()
+                .find_map(|e| session.declare_repair_evidence(at, e).err())
             {
                 failures.push((channel, error, None));
                 continue;

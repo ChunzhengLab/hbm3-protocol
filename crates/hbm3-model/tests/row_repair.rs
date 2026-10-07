@@ -4267,3 +4267,96 @@ fn declared_row_fuse_outcome_resolves_only_that_cut_store() {
         assert!(c.s.declare_fuse_outcome(evidence(at)).is_err(), "consumed once");
     }
 }
+fn shared_count_cfg(count: u8) -> Config {
+    let mut config = cfg();
+    config
+        .device_identity
+        .as_mut()
+        .unwrap()
+        .shared_repair_resources = Some(true);
+    config
+        .row_repair
+        .as_mut()
+        .unwrap()
+        .resources_per_bank
+        .as_mut()
+        .unwrap()
+        .count = count;
+    config
+}
+#[test]
+fn stack_and_pin_stack_forward_self_repair_and_fuse_evidence_per_channel() {
+    // SELF_REP runs on a group of channels (section 6.12, REF:7188): each
+    // channel's vendor outcome reaches its own core through the stack.
+    let mut stack = Stack::new(BTreeMap::from([
+        (0, shared_count_cfg(2)),
+        (1, shared_count_cfg(2)),
+    ]))
+    .unwrap();
+    let mut t = 10 * NS;
+    let mut broadcast = |stack: &mut Stack, t: &mut u64, e: PortEvent| {
+        *t += 1;
+        stack_step(stack, *t, Some(StackEvent::Port(e)), BTreeMap::new()).unwrap();
+    };
+    for e in wir(0x1c1a).into_iter().chain([rising(false, false, None)]) {
+        broadcast(&mut stack, &mut t, e);
+    }
+    for b in bits(self_word(3, 0, 0, true), 9) {
+        broadcast(&mut stack, &mut t, rising(false, false, Some(b)));
+    }
+    broadcast(&mut stack, &mut t, update(false));
+    let u = t;
+    assert!(stack.declare_self_repair_outcome(2, sid0_outcome(u, 2, 1)).is_err());
+    stack.declare_self_repair_outcome(0, sid0_outcome(u, 2, 1)).unwrap();
+    stack.declare_self_repair_outcome(1, sid0_outcome(u, 2, 2)).unwrap();
+    stack.run_until(SimTime(u + HEAL)).unwrap();
+    let bank0 = hbm3_model::row_repair::bank_index(bank());
+    for (channel, after, result) in [(0, 1, 1), (1, 0, 0)] {
+        let rows = stack.channel(channel).unwrap().row_repair();
+        assert_eq!(rows.capacity[&bank0], after, "channel {channel}");
+        assert_eq!(rows.self_repair.results[0], Some(result), "channel {channel}");
+    }
+    let fuse = hbm3_model::device::FuseOutcome {
+        fuse: hbm3_model::device::FuseTarget::Row {
+            group: hbm3_model::row_repair::RowGroup {
+                bank: bank(),
+                row: 0x120,
+                ignored: 5,
+            },
+            interrupted_at: SimTime(u),
+            blown: true,
+        },
+        source: "synthetic vendor fuse readout".into(),
+    };
+    assert!(stack
+        .declare_fuse_outcome(0, fuse.clone())
+        .unwrap_err()
+        .contains("no hard repair"));
+    // PinStack: evidence rides a step for its channel; for a channel with
+    // no running SELF_REP it is that channel's input error.
+    let mut pins = PinStack::new(BTreeMap::from([(
+        0,
+        ActPinSession::with_data_strobes(
+            cfg().validate().unwrap(),
+            SimDuration(10_000),
+            SimDuration(10_000),
+            "synthetic repair evidence routing".into(),
+        )
+        .unwrap(),
+    )]))
+    .unwrap();
+    let step = |evidence| PinStackStep {
+        at: SimTime(NS),
+        repair_evidence: BTreeMap::from([(0, vec![evidence])]),
+        ..Default::default()
+    };
+    let error = pins
+        .clone()
+        .advance(step(hbm3_model::pin_stack::RepairEvidence::SelfRepair(sid0_outcome(0, 1, 1))))
+        .unwrap_err();
+    assert!(error.contains("channel 0") && error.contains("no SELF_REP"), "{error}");
+    let error = pins
+        .advance(step(hbm3_model::pin_stack::RepairEvidence::Fuse(fuse)))
+        .unwrap_err();
+    assert!(error.contains("no hard repair"), "{error}");
+}

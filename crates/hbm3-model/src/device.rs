@@ -1556,8 +1556,17 @@ impl Simulator {
         &mut self,
         outcome: crate::row_repair::SelfRepairOutcome,
     ) -> Result<()> {
+        self.declare_self_repair_outcome_at(outcome, SimTime(self.now))
+    }
+    /// The same evidence delivered at a container's time `at` (a pin
+    /// channel's core trails its inputs by the confirmation hold).
+    pub(crate) fn declare_self_repair_outcome_at(
+        &mut self,
+        outcome: crate::row_repair::SelfRepairOutcome,
+        at: SimTime,
+    ) -> Result<()> {
         self.row_repair
-            .declare_self_repair(outcome, SimTime(self.now))
+            .declare_self_repair(outcome, SimTime(at.0.max(self.now)))
     }
     /// Vendor evidence for a hard fuse store that WRST_n cut (Table 134
     /// notes 10/18 leave the result undefined): resolves that uncertainty

@@ -283,7 +283,7 @@ fn figure7_disable_extest_da_and_reenable_compose_on_one_stack() {
 fn crate_names(channel: u8) -> Vec<String> {
     hbm3_model::boundary::wbr_pins(channel)
         .into_iter()
-        .map(|p| p.unwrap_or_default())
+        .map(std::option::Option::unwrap_or_default)
         .collect()
 }
 

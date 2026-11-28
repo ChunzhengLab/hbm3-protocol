@@ -42,7 +42,7 @@ impl Simulator {
                     conditional_earliest_start: earliest,
                     evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
                     detail,
-                })
+                });
             };
         if matches!(event, PortEvent::Reset) {
             next.wrapper_reset();

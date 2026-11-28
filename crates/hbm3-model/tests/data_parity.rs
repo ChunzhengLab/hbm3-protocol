@@ -982,7 +982,7 @@ fn self_refresh_exit_resets_read_dbi_history() {
                 bank: bank(),
                 column: 3,
             },
-        )
+        );
     };
     read(&mut s, 44, "r1");
     command(&mut s, 70, "pre", Command::Precharge { bank: bank() });

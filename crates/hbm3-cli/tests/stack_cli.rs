@@ -58,7 +58,7 @@ fn stack_cli_delivers_repair_evidence_and_reports_its_refusal() {
     assert_eq!(end["success"], false);
     let error = end["error"].as_str().unwrap();
     assert!(error.contains("no SELF_REP"), "{error}");
-    let mut bad = header.clone();
+    let mut bad = header;
     bad["schema"] = "hbm3-pin-stack-input-0.1".into();
     let path = dir.join("schema.jsonl");
     fs::write(&path, format!("{bad}\n")).unwrap();

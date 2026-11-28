@@ -122,7 +122,7 @@ impl Ledger {
         }
         if !fact.suspends_external_refresh && fact.ecs.is_some() && !fact.refresh_targets.is_empty()
         {
-            fact.ecs_scan = self.active_ecs_scan.clone();
+            fact.ecs_scan.clone_from(&self.active_ecs_scan);
         }
         self.background.insert(fact.operation.clone(), fact);
         Ok(())

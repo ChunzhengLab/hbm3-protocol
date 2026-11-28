@@ -14,7 +14,7 @@ pub struct SampledColumn {
     pub decode_complete: SimTime,
     pub confirmed_at: SimTime,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ColumnAssembler {
     catalog: Catalog,
     density: String,

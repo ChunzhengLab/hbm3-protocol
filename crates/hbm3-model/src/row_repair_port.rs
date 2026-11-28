@@ -35,7 +35,7 @@ impl Simulator {
                     BankState::Precharging { until } | BankState::Refreshing { until } => {
                         until > at
                     }
-                    _ => close.is_some_and(|t| t > at),
+                    BankState::Idle => close.is_some_and(|t| t > at),
                 };
                 if busy {
                     return Ok(Some(bank));
@@ -112,7 +112,7 @@ impl Simulator {
                     conditional_earliest_start: earliest,
                     evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
                     detail,
-                })
+                });
             };
         let loads = matches!(
             event,

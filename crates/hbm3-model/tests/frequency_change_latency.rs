@@ -114,7 +114,7 @@ fn undeclared_period_is_indeterminate_not_rejected() {
     assert_eq!(applicability(&d), Some(DecisionStatus::Indeterminate));
     // Executing it under StrictStop stops at the unknown, not at a timing
     // or state rule.
-    let mut run = s.clone();
+    let mut run = s;
     issue(&mut run, at, "rd", read());
     // The READ decodes on its second edge.
     let error = run.run_until(SimTime(at + 2 * NS)).unwrap_err();
@@ -185,7 +185,7 @@ fn auto_precharge_cycles_must_cover_twr_and_tras_at_the_new_tck() {
     let mut c = config();
     c.ck_period_fs = 2 * NS;
     c.features.push("auto_precharge".into());
-    c.auto_precharge = ap.auto_precharge.clone();
+    c.auto_precharge = ap.auto_precharge;
     let auto = c.auto_precharge.as_mut().unwrap();
     auto.wr_cycles = 5;
     auto.ras_cycles = 10;
@@ -270,7 +270,7 @@ fn ranges_must_name_declared_periods_once_with_legal_codes() {
             c.clock_epochs.as_mut().unwrap().latency_ranges[0]
                 .evidence
                 .locator
-                .clear()
+                .clear();
         },
     ] {
         let mut c = config();
@@ -338,7 +338,7 @@ fn mrs_programs_only_latencies_of_the_current_speed_bin() {
 fn the_profile_configuration_must_fit_its_own_declared_speed_bin() {
     let mut c = config();
     let own = c.clock_epochs.as_ref().unwrap().latency_ranges[0].clone();
-    let mut range = own.clone();
+    let mut range = own;
     range.period_fs = NS;
     for (rl, wl, ok) in [
         ([6, 6], [4, 4], true),
@@ -367,7 +367,7 @@ fn parity_latency_follows_the_speed_bin_of_the_current_tck() {
         serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json")).unwrap();
     let mut c = config();
     c.features.push("data_parity".into());
-    c.data_parity = parity.data_parity.clone();
+    c.data_parity = parity.data_parity;
     c.data_parity.as_mut().unwrap().latency.value = 0;
     let t = 8 * NS;
     c.clock_epochs
@@ -424,7 +424,7 @@ fn a_period_without_a_pl_range_leaves_a_nonzero_pl_uncertified() {
         serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json")).unwrap();
     let mut c = config();
     c.features.push("data_parity".into());
-    c.data_parity = parity.data_parity.clone();
+    c.data_parity = parity.data_parity;
     c.data_parity.as_mut().unwrap().latency.value = 0;
     let t = 2 * NS;
     let mut s = Simulator::new(c.validate().unwrap());
@@ -479,7 +479,7 @@ fn mr3_mr4_mr5_codes_must_be_vendor_supported() {
             locator: "synthetic MR3/MR4/MR5 support ranges; Tables 14-16".into(),
         },
     };
-    let a = ap.auto_precharge.clone().unwrap();
+    let a = ap.auto_precharge.unwrap();
     c.mr_support = Some(support(
         [a.wr_cycles, 40],
         [a.ras_cycles, 40],

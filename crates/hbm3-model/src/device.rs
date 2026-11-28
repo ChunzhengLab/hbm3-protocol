@@ -1061,10 +1061,10 @@ impl Simulator {
                     }
                 }
                 Event::SampledPort { at, input } => {
-                    self.observe_input(*at, input, I::SampledWrapper)?
+                    self.observe_input(*at, input, I::SampledWrapper)?;
                 }
                 Event::SampledInitialization { at, input } => {
-                    self.observe_input(*at, input, I::SampledInitialization)?
+                    self.observe_input(*at, input, I::SampledInitialization)?;
                 }
                 Event::Decode(i) => self.observe_input(
                     SimTime(i.start),
@@ -1606,11 +1606,15 @@ impl Simulator {
     /// Power cycle: stored hard repairs and the reported resources they
     /// consumed are fuses and persist (section 13.5.6).
     pub(crate) fn restore_hard_rows(&mut self, old: &crate::row_repair::RowRepairState) {
-        self.row_repair.hard_interrupted = old.hard_interrupted.clone();
-        self.row_repair.hard = old.hard.clone();
-        self.row_repair.capacity = old.capacity.clone();
-        self.row_repair.capacity_unknown = old.capacity_unknown.clone();
-        self.row_repair.hard_unknown = old.hard_unknown.clone();
+        self.row_repair
+            .hard_interrupted
+            .clone_from(&old.hard_interrupted);
+        self.row_repair.hard.clone_from(&old.hard);
+        self.row_repair.capacity.clone_from(&old.capacity);
+        self.row_repair
+            .capacity_unknown
+            .clone_from(&old.capacity_unknown);
+        self.row_repair.hard_unknown.clone_from(&old.hard_unknown);
     }
     /// Bump levels from `at` on; a CaptureWR reads the view at its own
     /// protocol time, not the pin layer's later confirmation time.
@@ -1635,7 +1639,7 @@ impl Simulator {
             .raw()
             .extest
             .as_ref()
-            .and_then(|e| e.input_window())
+            .and_then(super::config::ExtestConfig::input_window)
             .map_or(0, |(setup, _)| setup)
             .saturating_add(self.config.raw().wsp.as_ref().map_or(0, |w| w.lag().0));
         if let Some(keep) = self
@@ -1664,7 +1668,7 @@ impl Simulator {
             .raw()
             .extest
             .as_ref()
-            .and_then(|e| e.input_window())
+            .and_then(super::config::ExtestConfig::input_window)
         else {
             for (value, pin) in view.iter_mut().zip(&pins) {
                 if pin.is_some() {
@@ -1721,7 +1725,7 @@ impl Simulator {
     /// `hard` is the stored image after `LaneRepairState::settle`.
     pub(crate) fn restore_hard_lanes(&mut self, old: &crate::lane_repair::LaneRepairState) {
         self.lane_repair.hard = old.hard;
-        self.lane_repair.hard_unknown = old.hard_unknown.clone();
+        self.lane_repair.hard_unknown.clone_from(&old.hard_unknown);
         self.lane_repair.hard_interrupted = old.hard_interrupted;
         self.lane_repair.reload_shadow();
     }
@@ -3092,11 +3096,11 @@ impl Simulator {
             ),
             [Event::SampledParities { at, inputs }] => self
                 .verify_reset_truncation(*at, inputs.iter().map(|p| p.reset_at))
-                .and_then(|_| self.contracts.receive_sampled_parities(*at, inputs))
-                .map(|_| vec![]),
+                .and_then(|()| self.contracts.receive_sampled_parities(*at, inputs))
+                .map(|()| vec![]),
             [Event::SampledWrites { at, beats }] => self
                 .verify_reset_truncation(*at, beats.iter().map(|b| b.reset_at))
-                .and_then(|_| {
+                .and_then(|()| {
                     self.contracts.receive_sampled_batch(
                         *at,
                         beats,
@@ -3896,7 +3900,7 @@ impl Simulator {
                 .raw()
                 .extest
                 .as_ref()
-                .and_then(|e| e.input_window())
+                .and_then(super::config::ExtestConfig::input_window)
                 .map(|(_, hold)| SimTime(self.now.saturating_add(hold)));
         }
         let mut report = prepared.report;
@@ -4161,7 +4165,9 @@ impl Simulator {
         origin: &str,
         at: u64,
     ) -> Result<()> {
-        let rate = self.refresh_band.map_or(1, |band| band.multiplier());
+        let rate = self
+            .refresh_band
+            .map_or(1, super::thermal::RefreshBand::multiplier);
         let limit = self.duration_limit();
         if let Some(bound) = self.duration_bounds.start(kind, origin, at, rate, limit) {
             self.schedule_duration_audit(&bound)?;
@@ -5599,7 +5605,9 @@ impl Simulator {
         if let Some(config) = &self.config.raw().refresh_accounting {
             let keys = [self.pc_banks(0)?, self.pc_banks(1)?].concat();
             // A re-initialization starts from the band in effect now.
-            let rate = self.refresh_band.map_or(1, |band| band.multiplier());
+            let rate = self
+                .refresh_band
+                .map_or(1, super::thermal::RefreshBand::multiplier);
             let ledger = crate::refresh::RefreshAccounting::new_with_rate(
                 epoch,
                 config.interval.value,
@@ -5871,7 +5879,7 @@ impl Simulator {
                         Cause::InputBeat(reference.clone()),
                     ]
                     .into_iter()
-                    .chain(sampling.clone().map(Cause::Sampling))
+                    .chain(sampling.map(Cause::Sampling))
                     .collect(),
                     rules: vec![rule],
                     evidence_complete: true,

@@ -139,7 +139,7 @@ fn run(c: Config, mrs: &[(u8, Option<u8>)], write_pc: u8, gap: u64) -> Result<()
             column: 0,
         },
     );
-    s.run_until(SimTime(at + CK)).map(|_| ())
+    s.run_until(SimTime(at + CK))
 }
 #[test]
 fn at_the_profile_rl_the_system_trtw_is_the_binding_floor() {

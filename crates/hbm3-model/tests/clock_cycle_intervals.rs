@@ -433,7 +433,7 @@ fn an_auto_precharge_cut_short_by_a_ck_stop_is_uncertified_until_a_full_count() 
         serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
     let mut c = config(2 * NS);
     c.features.push("auto_precharge".into());
-    c.auto_precharge = ap.auto_precharge.clone();
+    c.auto_precharge = ap.auto_precharge;
     c.auto_precharge.as_mut().unwrap().ras_cycles = 63;
     let gate = |d: &CommandDecision| {
         d.blockers
@@ -516,7 +516,7 @@ fn an_auto_precharge_cut_short_by_a_ck_stop_is_uncertified_until_a_full_count() 
         DecisionStatus::Allowed
     );
     // A functional reset cancels the record with everything else.
-    let mut reset = s.clone();
+    let mut reset = s;
     issue(
         &mut reset,
         60 * NS,

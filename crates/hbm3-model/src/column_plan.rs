@@ -423,7 +423,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
             pc: bank.pc,
             start: FactKey::ParityStart,
             end: FactKey::ParityEnd,
-            evidence: drive_rule.clone(),
+            evidence: drive_rule,
             span: Some(drive.1),
         });
         for index in 0..8 {
@@ -661,11 +661,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
                 )],
             )
         };
-        parameters.extend([
-            ck_binding.clone(),
-            latency_binding.clone(),
-            mode_binding("PL")?,
-        ]);
+        parameters.extend([ck_binding.clone(), latency_binding, mode_binding("PL")?]);
         let mut dependencies = vec![Dependency::Fact(FactKey::DataEnd)];
         if parity_enabled {
             dependencies.push(Dependency::Fact(FactKey::ParityEnd));
@@ -754,10 +750,10 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     }
     for request in &mut plan.requirements {
         if request.evidence.rule == "AP.future_close" {
-            request.evidence.parameters = plan.facts[&FactKey::AutoPrechargeStart]
+            request
                 .evidence
                 .parameters
-                .clone();
+                .clone_from(&plan.facts[&FactKey::AutoPrechargeStart].evidence.parameters);
         } else if request.evidence.rule == "Table33.WRITE_RDA" {
             request.evidence.parameters = vec![ck_binding.clone(), timing_binding(Timing::Rtp)];
         }
@@ -767,7 +763,6 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
 
 /// Drive occupancy (start, end) of the data pins and of DPAR for a burst
 /// accepted at `start` (see the claim in `build`). DPAR is PL x tCK later.
-#[allow(clippy::type_complexity)]
 fn drive_windows(
     config: &ValidatedConfig,
     write: bool,

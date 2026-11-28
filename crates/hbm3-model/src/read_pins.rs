@@ -51,7 +51,7 @@ pub struct ReadPinSnapshot {
     pub at: SimTime,
     pub pins: BTreeMap<String, ResolvedPin>,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReadPinBus {
     bus: PinBus,
     #[serde(default)]
@@ -213,7 +213,7 @@ impl ReadPinBus {
         {
             match action {
                 ReadPinAction::Boundary(map) => {
-                    self.boundary = map.clone();
+                    self.boundary.clone_from(map);
                 }
                 ReadPinAction::InterfaceUndefined => {
                     self.interface_undefined = true;

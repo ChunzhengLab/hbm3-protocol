@@ -16,7 +16,7 @@ pub(crate) enum CkLevel {
     Floating,
     Other,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PinInitialization {
     pub state: InitState,
     reset_level: Option<bool>,

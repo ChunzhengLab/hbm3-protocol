@@ -1513,7 +1513,7 @@ mod write_input {
             for (i, beat) in s.read_memory(address(pc)).into_iter().enumerate() {
                 assert_eq!(
                     (beat.value, beat.known_mask),
-                    (100 * (pc as u32 + 1) + i as u32, u32::MAX)
+                    (100 * (u32::from(pc) + 1) + i as u32, u32::MAX)
                 );
             }
         }
@@ -1779,7 +1779,7 @@ mod write_input {
                 for (i, beat) in restored.read_memory(address(pc)).into_iter().enumerate() {
                     assert_eq!(
                         (beat.value, beat.known_mask),
-                        (100 * (pc as u32 + 1) + i as u32, u32::MAX)
+                        (100 * (u32::from(pc) + 1) + i as u32, u32::MAX)
                     );
                 }
             }

@@ -382,7 +382,7 @@ impl DeviceState {
     pub(crate) fn settle_hbm_reset(
         &mut self,
         at: u64,
-        cores: &Cores,
+        cores: &Cores<'_>,
         observations: &[(u8, Observation)],
     ) {
         let hbm_reset = cores.values().any(|s| s.test_port().hbm_reset);
@@ -509,7 +509,7 @@ impl DeviceState {
         } else {
             match &mut self.cattrip.phase {
                 CattripPhase::PowerUp { released, .. } | CattripPhase::Hold { released, .. } => {
-                    *released = Some(at)
+                    *released = Some(at);
                 }
                 _ => {}
             }
@@ -526,7 +526,7 @@ impl DeviceState {
         });
     }
 
-    pub(crate) fn arfm_agreement(cores: &Cores) -> ArfmAgreement {
+    pub(crate) fn arfm_agreement(cores: &Cores<'_>) -> ArfmAgreement {
         let levels = Self::level_snapshot(cores);
         let known: Vec<(u8, u8)> = levels
             .iter()
@@ -546,7 +546,7 @@ impl DeviceState {
         }
     }
 
-    pub(crate) fn level_snapshot(cores: &Cores) -> BTreeMap<u8, (Option<u8>, FactRef)> {
+    pub(crate) fn level_snapshot(cores: &Cores<'_>) -> BTreeMap<u8, (Option<u8>, FactRef)> {
         cores
             .iter()
             .map(|(&c, s)| {
@@ -563,7 +563,7 @@ impl DeviceState {
         at: u64,
         levels: &BTreeMap<u8, (Option<u8>, FactRef)>,
         committed: &[(u8, Observation)],
-        cores: &Cores,
+        cores: &Cores<'_>,
     ) {
         let known: Vec<(u8, u8)> = levels
             .iter()
@@ -637,7 +637,7 @@ impl DeviceState {
     /// Table 133 note 4: the earliest hard or self repair restriction of any
     /// channel; it bars normal operation on every channel (read from the
     /// pre-step state).
-    pub(crate) fn repair_lock(cores: &Cores) -> Option<crate::ieee1500::DestructiveAccess> {
+    pub(crate) fn repair_lock(cores: &Cores<'_>) -> Option<crate::ieee1500::DestructiveAccess> {
         cores
             .values()
             .filter_map(|s| s.row_repair().reset_required.clone())
@@ -650,7 +650,7 @@ impl DeviceState {
     /// start, every channel idle while HARD_REPAIR is loaded (section
     /// 13.5.6), the selected group idle under SELF_REP and never both groups
     /// running (section 6.12).
-    pub(crate) fn row_repair_conflict(cores: &Cores) -> Result<Option<(u8, String)>> {
+    pub(crate) fn row_repair_conflict(cores: &Cores<'_>) -> Result<Option<(u8, String)>> {
         use crate::ieee1500::Instruction;
         for (&c, s) in cores {
             let Some(lock) = s.row_repair().reset_required.as_ref() else {
@@ -717,7 +717,7 @@ impl DeviceState {
         }
         Ok(None)
     }
-    pub(crate) fn hard_repair_conflict(cores: &Cores) -> Option<(u8, String)> {
+    pub(crate) fn hard_repair_conflict(cores: &Cores<'_>) -> Option<(u8, String)> {
         let repairing = cores.iter().find(|(_, s)| {
             let lanes = s.lane_repair();
             lanes.reset_required
@@ -739,7 +739,7 @@ impl DeviceState {
     }
     /// Record changes of channel-derived stack facts (CATTRIP force bits and
     /// ARFM levels) with the channel facts they come from.
-    pub(crate) fn derive_facts(&mut self, at: SimTime, cores: &Cores) {
+    pub(crate) fn derive_facts(&mut self, at: SimTime, cores: &Cores<'_>) {
         let channels: Vec<ChannelModes> = cores
             .iter()
             .map(|(&c, s)| {
@@ -1252,7 +1252,7 @@ impl Stack {
         levels: &BTreeMap<u8, (Option<u8>, FactRef)>,
         first_observation: usize,
     ) {
-        let cores: Cores = self.channels.iter().map(|(c, s)| (*c, s)).collect();
+        let cores: Cores<'_> = self.channels.iter().map(|(c, s)| (*c, s)).collect();
         let committed = &self.observations[first_observation..];
         self.device.settle_hbm_reset(at, &cores, committed);
         self.device.check_arfm(at, levels, committed, &cores);

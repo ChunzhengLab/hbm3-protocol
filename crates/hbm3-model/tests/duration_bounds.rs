@@ -100,7 +100,7 @@ fn auto_precharge_start_ends_the_row_bound() {
     c.auto_precharge = ap.auto_precharge.clone();
     c.timings = ap.timings.clone();
     c.read_latency = ap.read_latency.clone();
-    c.write_latency = ap.write_latency.clone();
+    c.write_latency = ap.write_latency;
     let (mut s, _) = opened(c);
     issue(
         &mut s,

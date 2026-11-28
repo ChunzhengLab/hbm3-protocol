@@ -517,7 +517,7 @@ fn non_access_setup(case: NonAccess, wrapper: bool, pending_access: bool) -> Sim
         match case {
             NonAccess::Pde => queue(&mut s, 1020 * CK, "exit", Command::PowerDownExit),
             NonAccess::Sre | NonAccess::SrHold => {
-                queue(&mut s, 1020 * CK, "exit", Command::SelfRefreshExit)
+                queue(&mut s, 1020 * CK, "exit", Command::SelfRefreshExit);
             }
             _ => {}
         }

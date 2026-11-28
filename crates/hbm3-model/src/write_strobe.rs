@@ -154,7 +154,7 @@ pub struct WriteStrobeBatch {
     pub edge: Option<Edge>,
     pub invalid_clock: bool,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WriteStrobeReceiver {
     sampler: ClockedSampler,
     config: WriteStrobeConfig,

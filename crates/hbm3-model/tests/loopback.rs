@@ -1702,7 +1702,7 @@ fn loopback_write_parity_is_evaluated_only_in_modes_that_use_the_data() {
             serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json"))
                 .unwrap();
         c.features.push("data_parity".into());
-        c.data_parity = parity.data_parity.clone();
+        c.data_parity = parity.data_parity;
         c.data_parity.as_mut().unwrap().latency.value = 0;
         let mut core = Core::new(c);
         core.mrs(0, 0x21); // WPAR, RDBI; WDBI off.

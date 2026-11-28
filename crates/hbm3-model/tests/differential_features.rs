@@ -661,7 +661,7 @@ fn severity_pins(outcome: Option<&ReadOutcome>, enabled: bool, index: usize) -> 
         return [Logic::Zero; 2];
     }
     let possibilities: &[u8] = match outcome.map(|e| (e.severity, e.ces_above_threshold)) {
-        Some((Severity::Ne, _)) | Some((Severity::Ces, Some(false))) => &[0],
+        Some((Severity::Ne, _) | (Severity::Ces, Some(false))) => &[0],
         Some((Severity::Ces, Some(true))) => &[1],
         Some((Severity::Ces, None)) => &[0, 1],
         Some((Severity::Cem, _)) => &[3],
@@ -993,12 +993,12 @@ fn pin_path_flips(
                 }
                 // Bind external evidence using observed committed command IDs,
                 // never inspect a compiled plan to compute an expected result.
-                outcome.transfer = ids
-                    .iter()
-                    .find(|(_, n)| **n == i)
-                    .expect("READ committed before ECC evidence")
-                    .0
-                    .clone();
+                outcome.transfer.clone_from(
+                    ids.iter()
+                        .find(|(_, n)| **n == i)
+                        .expect("READ committed before ECC evidence")
+                        .0,
+                );
                 Some(outcome)
             })
             .collect();

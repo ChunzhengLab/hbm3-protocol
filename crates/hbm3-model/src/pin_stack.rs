@@ -71,7 +71,7 @@ pub enum RepairEvidence {
     SelfRepair(crate::row_repair::SelfRepairOutcome),
     Fuse(crate::device::FuseOutcome),
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinStack {
     channels: BTreeMap<u8, ActPinSession>,
     frontier: Option<SimTime>,
@@ -779,7 +779,7 @@ impl PinStack {
         if !failures.is_empty() && !withdraw && self.isolatable(at, &failures) {
             // Limited continue: these channels' own failures stop only them.
             for (channel, error, diagnostic) in failures {
-                self.faulted.insert(channel, (at, error.clone()));
+                self.faulted.insert(channel, (at, error));
                 if let Some(diagnostic) = diagnostic {
                     self.device.diagnostics.push(StackDiagnostic {
                         channel: Some(channel),
@@ -926,7 +926,7 @@ impl PinStack {
         levels: &BTreeMap<u8, (Option<u8>, crate::contracts::FactRef)>,
         first: usize,
     ) {
-        let cores: Cores = self.channels.iter().map(|(c, s)| (*c, s.core())).collect();
+        let cores: Cores<'_> = self.channels.iter().map(|(c, s)| (*c, s.core())).collect();
         let committed = &self.observations[first..];
         self.device.settle_hbm_reset(at.0, &cores, committed);
         self.device.check_arfm(at.0, levels, committed, &cores);

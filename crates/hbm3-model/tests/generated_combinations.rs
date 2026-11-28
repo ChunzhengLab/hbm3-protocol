@@ -259,13 +259,13 @@ impl Tracker {
                 t = t
                     .max(after(self.last_column, 1))
                     .max(after(self.pc_read[pc], SAME_DIRECTION))
-                    .max(after(self.pc_write[pc], self.wl + 2 + WTR_L))
+                    .max(after(self.pc_write[pc], self.wl + 2 + WTR_L));
             }
             Op::Write | Op::WriteAp => {
                 t = t
                     .max(after(self.last_column, 1))
                     .max(after(self.pc_write[pc], SAME_DIRECTION))
-                    .max(after(self.pc_read[pc], READ_TO_WRITE))
+                    .max(after(self.pc_read[pc], READ_TO_WRITE));
             }
             Op::Pde | Op::Mrs(..) => {
                 t = t.max(after(self.last_column, COLUMN_TO_QUIET));
@@ -1401,7 +1401,7 @@ fn shrinker_reduces_to_a_minimal_counterexample() {
         if !fails(&s) {
             continue;
         }
-        let small = shrink(s.clone(), &fails);
+        let small = shrink(s, &fails);
         assert!(fails(&small));
         assert_eq!(small.len(), 2, "seed {seed}: {small:?}");
         assert_eq!(small[0].pc, 0, "PC folding");
@@ -1439,7 +1439,7 @@ fn lone(s: &Scenario, ck: u64) -> Outcome {
         Rename::identity(),
     )
 }
-fn run_stack(lanes: &[Lane], cuts: &[u64], restore: bool) -> (Stack, BTreeMap<u8, Outcome>) {
+fn run_stack(lanes: &[Lane<'_>], cuts: &[u64], restore: bool) -> (Stack, BTreeMap<u8, Outcome>) {
     let mut stack = Stack::new(
         lanes
             .iter()

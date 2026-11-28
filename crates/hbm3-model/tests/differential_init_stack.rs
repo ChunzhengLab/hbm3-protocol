@@ -230,7 +230,7 @@ fn low_power(trace: &[Step]) -> Vec<(u64, u64)> {
     for step in trace {
         match step.command {
             Command::PowerDownEnter | Command::SelfRefreshEnter if entry.is_none() => {
-                entry = Some(step.at)
+                entry = Some(step.at);
             }
             Command::PowerDownExit | Command::SelfRefreshExit => {
                 if let Some(at) = entry.take() {
@@ -895,9 +895,9 @@ fn assert_reads(trace: &[Step], log: &[Observation]) -> usize {
         .iter()
         .filter(|s| matches!(s.command, Command::Read { .. } | Command::ReadAuto { .. }))
     {
-        let (bank, column) = match read.command {
-            Command::Read { bank, column } | Command::ReadAuto { bank, column } => (bank, column),
-            _ => unreachable!(),
+        let (Command::Read { bank, column } | Command::ReadAuto { bank, column }) = read.command
+        else {
+            unreachable!()
         };
         let write = trace.iter().rev().find(|s| s.at < read.at && matches!(s.command,
             Command::Write { bank:b,column:c } | Command::WriteAuto { bank:b,column:c } if b==bank && c==column)).unwrap();

@@ -38,7 +38,7 @@ impl Simulator {
                 conditional_earliest_start: None,
                 evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
                 detail,
-            })
+            });
         };
         let load = matches!(
             event,
@@ -89,7 +89,10 @@ impl Simulator {
         }
         match after.instruction {
             Instruction::ChannelDisable { .. } if after.selected() => {
-                match after.shifted_channel_disable().and_then(|b| b.known()) {
+                match after
+                    .shifted_channel_disable()
+                    .and_then(super::super::pins::Logic::known)
+                {
                     None => block(
                         S::Indeterminate,
                         "CHANNEL_DISABLE WDR evidence",
@@ -115,7 +118,10 @@ impl Simulator {
                     }
                 }
             }
-            Instruction::WoscRun => match after.shifted_wosc_run().and_then(|b| b.known()) {
+            Instruction::WoscRun => match after
+                .shifted_wosc_run()
+                .and_then(super::super::pins::Logic::known)
+            {
                 None => block(
                     S::Indeterminate,
                     "WOSC_RUN WDR evidence",
@@ -131,7 +137,7 @@ impl Simulator {
                         .as_ref()
                         .and_then(|w| w.period.as_ref())
                         .map(|p| p.value);
-                    prepared.wosc.stop(SimTime(at), period)
+                    prepared.wosc.stop(SimTime(at), period);
                 }
             },
             _ => {}

@@ -544,7 +544,10 @@ pub fn read_lane_window(ck: u64, offset: i64) -> (i64, i64) {
 /// DQ/DBI/ECC lanes grouped by declared offset (ascending), each class's
 /// (valid, invalid) window, and DPAR's window. Without `pin_timing` every
 /// lane transitions on its RDQS edge.
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "lane offset tables built and consumed in this module"
+)]
 pub fn read_window_classes(
     pin: Option<&PinTimingConfig>,
     ck: u64,

@@ -11,7 +11,7 @@ use crate::{
 /// External input time and confirmed protocol time are deliberately distinct.
 /// The protocol frontier trails input time by hold, so confirmed commands are
 /// never inserted into an already closed protocol timestamp.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActPinSession {
     /// The last controller level on every physical bump (EXTEST_RX capture
     /// evidence, section 13.5.2), and the EXTEST_TX outputs with the time
@@ -102,7 +102,7 @@ enum ConstructionKind {
     WriteData,
     DataStrobes,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum PinWork {
     /// One timestamp of controller input (and engine evidence), at its own
     /// mission time; the joint WSP path keeps it pending until the port hold.
@@ -145,7 +145,7 @@ enum PinStage {
     Audit,
 }
 type PhysicalFaults = Vec<(crate::write_strobe::PhysicalWriteFault, String, usize)>;
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StageContext {
     at: SimTime,
     scheduled: bool,
@@ -175,14 +175,14 @@ impl StageContext {
         }
     }
 }
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct BufferedPinInput {
     drives: Vec<PinDrive>,
     outcomes: Vec<crate::ecc::ReadOutcome>,
     ecs: Vec<crate::ecs::Cycle>,
     power_stable: bool,
 }
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct OutputWork {
     controller: [Vec<PinDrive>; 2],
     actions: [Vec<crate::read_pins::ReadPinAction>; 2],
@@ -356,7 +356,7 @@ impl ActPinSession {
             .raw()
             .wsp
             .as_ref()
-            .map_or(SimDuration(0), |w| w.lag());
+            .map_or(SimDuration(0), super::wsp::WspConfig::lag);
         SimDuration(self.hold.0.max(wsp.0))
     }
     /// The host's last level on every non-common bump of this channel.
@@ -1188,10 +1188,12 @@ impl ActPinSession {
         message.map_or(Ok(()), Err)
     }
     pub fn alignment(&self) -> Option<&crate::wdqs_alignment::AlignmentView> {
-        self.alignment.as_ref().map(|a| a.view())
+        self.alignment
+            .as_ref()
+            .map(super::wdqs_alignment::Alignment::view)
     }
     pub fn duty_cycle(&self) -> Option<&crate::duty_cycle::MonitorView> {
-        self.duty.as_ref().map(|d| d.view())
+        self.duty.as_ref().map(super::duty_cycle::Monitor::view)
     }
     pub fn mode_register(&self, address: u8) -> Result<Option<u8>> {
         self.core.mode_register(address)
@@ -1256,13 +1258,13 @@ impl ActPinSession {
     pub fn drain_ca_outputs(&mut self) -> Vec<crate::ca_parity::CaParityOutput> {
         self.ca_parity
             .as_mut()
-            .map_or_else(Vec::new, |ca| ca.drain_outputs())
+            .map_or_else(Vec::new, super::ca_parity::CaParity::drain_outputs)
     }
     pub fn aerr(&self) -> Option<crate::pins::Logic> {
         self.ca_parity
             .as_ref()
             .filter(|ca| !ca.monitor_only())
-            .map(|ca| ca.level())
+            .map(super::ca_parity::CaParity::level)
     }
     pub fn pending_ca_reports(&self) -> Vec<&crate::ca_parity::CaParityReport> {
         self.ca_parity
@@ -1451,14 +1453,18 @@ impl ActPinSession {
         wakes.extend(
             held(
                 WakeSource::DutyCycleOutput,
-                self.duty.as_ref().and_then(|d| d.next_output()),
+                self.duty
+                    .as_ref()
+                    .and_then(super::duty_cycle::Monitor::next_output),
             )
             .filter(after_confirmed),
         );
         wakes.extend(
             held(
                 WakeSource::AlignmentOutput,
-                self.alignment.as_ref().and_then(|a| a.next_output()),
+                self.alignment
+                    .as_ref()
+                    .and_then(super::wdqs_alignment::Alignment::next_output),
             )
             .filter(after_confirmed),
         );
@@ -1482,7 +1488,9 @@ impl ActPinSession {
         );
         wakes.extend(held(
             WakeSource::CaParityOutput,
-            self.ca_parity.as_ref().and_then(|ca| ca.next_output()),
+            self.ca_parity
+                .as_ref()
+                .and_then(super::ca_parity::CaParity::next_output),
         ));
         wakes
     }
@@ -1759,7 +1767,7 @@ impl ActPinSession {
             at,
             kind: "PinViolation".into(),
             id: String::new(),
-            detail: error.clone(),
+            detail: error,
             beat: None,
             data_evidence: None,
             index: None,
@@ -2309,35 +2317,35 @@ impl ActPinSession {
                         match event.output {
                             ReadOutput::Rdqs(e) => work.actions[pc].push(ReadPinAction::Rdqs(e)),
                             ReadOutput::PreconditionOdd => {
-                                work.actions[pc].push(ReadPinAction::PreconditionOdd)
+                                work.actions[pc].push(ReadPinAction::PreconditionOdd);
                             }
                             ReadOutput::PreconditionEven => {
-                                work.actions[pc].push(ReadPinAction::PreconditionEven)
+                                work.actions[pc].push(ReadPinAction::PreconditionEven);
                             }
                             ReadOutput::Release => work.actions[pc].push(ReadPinAction::Release),
                             ReadOutput::ParityPrecondition => {
-                                work.actions[pc].push(ReadPinAction::ParityPrecondition)
+                                work.actions[pc].push(ReadPinAction::ParityPrecondition);
                             }
                             ReadOutput::ParityRelease => {
-                                work.actions[pc].push(ReadPinAction::ParityRelease)
+                                work.actions[pc].push(ReadPinAction::ParityRelease);
                             }
                             ReadOutput::Parity(i) => {
-                                work.required_parity.push((output_id.clone(), i, pc))
+                                work.required_parity.push((output_id.clone(), i, pc));
                             }
                             ReadOutput::Data(i) => {
-                                work.required_data.push((output_id.clone(), i, pc))
+                                work.required_data.push((output_id.clone(), i, pc));
                             }
                             ReadOutput::DataValid(c) => {
-                                work.actions[pc].push(ReadPinAction::DataValid(c))
+                                work.actions[pc].push(ReadPinAction::DataValid(c));
                             }
                             ReadOutput::DataInvalid(c) => {
-                                work.actions[pc].push(ReadPinAction::DataInvalid(c))
+                                work.actions[pc].push(ReadPinAction::DataInvalid(c));
                             }
                             ReadOutput::ParityValid => {
-                                work.actions[pc].push(ReadPinAction::ParityValid)
+                                work.actions[pc].push(ReadPinAction::ParityValid);
                             }
                             ReadOutput::ParityInvalid => {
-                                work.actions[pc].push(ReadPinAction::ParityInvalid)
+                                work.actions[pc].push(ReadPinAction::ParityInvalid);
                             }
                         }
                         self.pin_observations.push(Observation {
@@ -2795,7 +2803,7 @@ impl ActPinSession {
                                     crate::read_strobe::ReadStrobeReceiver::named_with_parity(
                                         id.clone(),
                                         command.start_rise,
-                                        config.clone(),
+                                        config,
                                         // A DWORD loopback READ has no parity
                                         // burst (section 6.8.2 g).
                                         if self
@@ -2899,7 +2907,7 @@ impl ActPinSession {
                                     crate::write_strobe::WriteStrobeReceiver::new_loopback(
                                         id.clone(),
                                         command.start_rise,
-                                        config.clone(),
+                                        config,
                                         wdbi,
                                         parity_latency,
                                     )?
@@ -2907,7 +2915,7 @@ impl ActPinSession {
                                     crate::write_strobe::WriteStrobeReceiver::new_with_metadata(
                                         id.clone(),
                                         command.start_rise,
-                                        config.clone(),
+                                        config,
                                         wdbi,
                                         parity_latency,
                                         self.core.mode_register(9)?.is_some_and(|m| m & 1 != 0),
@@ -2980,7 +2988,7 @@ impl ActPinSession {
                                 at,
                                 commands: vec![crate::device::CommandInput { id, command }],
                                 writes: vec![],
-                            })?
+                            })?;
                         }
                     }
                 }
@@ -3008,10 +3016,10 @@ impl ActPinSession {
                 for (fault, _, pc) in physical_faults.drain(..) {
                     match fault.direction {
                         crate::write_strobe::StrobeDirection::Write => {
-                            self.write_receivers[pc] = None
+                            self.write_receivers[pc] = None;
                         }
                         crate::write_strobe::StrobeDirection::Read => {
-                            self.read_receivers[pc] = None
+                            self.read_receivers[pc] = None;
                         }
                     }
                     self.pending_wsp_faults.push(fault);
@@ -3025,7 +3033,7 @@ impl ActPinSession {
                 .write_receivers
                 .iter()
                 .flatten()
-                .filter_map(|r| r.earliest_open_frame())
+                .filter_map(super::write_strobe::WriteStrobeReceiver::earliest_open_frame)
                 .min();
             if let Some(mut confirmed) =
                 at.0.checked_sub(self.hold.0)

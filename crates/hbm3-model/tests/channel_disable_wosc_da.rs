@@ -1445,7 +1445,7 @@ fn figure7_floating_release_cannot_start_the_mission_path() {
     let at = p.t + NS;
     let error = p
         .try_at(at, pde.to_vec())
-        .and_then(|_| p.try_at(at + 10 * NS, vec![]))
+        .and_then(|()| p.try_at(at + 10 * NS, vec![]))
         .unwrap_err();
     assert!(error.contains("Figure 7"), "{error}");
     // A static-CK release (the shared helper) accepts the same PDE drive.

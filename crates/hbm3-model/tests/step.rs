@@ -176,7 +176,7 @@ fn snapshots_preserve_partial_write_and_reject_corruption_or_wrong_build() {
     let mut damaged = bytes.clone();
     *damaged.last_mut().unwrap() ^= 1;
     assert!(Simulator::from_snapshot_bytes(&damaged, "test-build").is_err());
-    let mut extra = bytes.clone();
+    let mut extra = bytes;
     extra.push(0);
     assert!(Simulator::from_snapshot_bytes(&extra, "test-build").is_err());
     model.run_until(SimTime(60_000_000)).unwrap();

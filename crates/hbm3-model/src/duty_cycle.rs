@@ -124,14 +124,14 @@ pub struct Measurement {
     pub parameters: DutyConfig,
     pub source: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Lane {
     level: Option<bool>,
     last_rise: Option<SimTime>,
     accumulated_at: Option<SimTime>,
     high: u64,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Event {
     Wdqs {
         pc: usize,
@@ -155,7 +155,7 @@ pub(crate) enum Output {
     Mode { at: SimTime, enabled: bool },
     Measurement(Box<Measurement>),
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Monitor {
     config: DutyConfig,
     period: u64,

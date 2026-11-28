@@ -319,7 +319,7 @@ fn mode_change_requires_reset_and_ecsres_is_self_clearing_without_clearing_count
             SimTime(200 * CK),
             &CommandInput {
                 id: "change".into(),
-                command: c.clone()
+                command: c
             }
         )
         .unwrap()

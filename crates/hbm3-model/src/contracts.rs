@@ -1719,7 +1719,9 @@ impl Ledger {
                             });
                     }
                 }
-                data_evidence.metadata_samples = beat.metadata_reports.clone();
+                data_evidence
+                    .metadata_samples
+                    .clone_from(&beat.metadata_reports);
             } else if !beat.metadata_reports.is_empty() {
                 return Err(Failure::internal(
                     "physical metadata sampled while MD disabled",

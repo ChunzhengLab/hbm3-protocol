@@ -10,3 +10,36 @@ edition = "2024"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
 hbm3-model = { path = "crates/hbm3-model" }
+
+# Lints for all code, tests included. Adapted from BeautifulRust
+# (https://github.com/morganlinton/BeautifulRust, lints/lints.toml): only the
+# checks that pay off here. Production-only lints (unwrap, lossy casts,
+# printing) are set at the crate roots, and overflow/indexing checks on the
+# ledger and kernel modules, so tests keep their asserting style.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+rust_2018_idioms = { level = "warn", priority = -1 }
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# Suppressions must say why.
+allow_attributes_without_reason = "warn"
+# Leftovers.
+dbg_macro = "warn"
+todo = "warn"
+# Selected pedantic lints: cheap, mechanical, and worth keeping clean.
+assigning_clones = "warn"
+cast_lossless = "warn"
+ignored_unit_patterns = "warn"
+manual_let_else = "warn"
+match_wildcard_for_single_variants = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+
+# Release builds keep integer overflow checks: a wrapped femtosecond time is a
+# wrong answer, not a faster one.
+[profile.release]
+overflow-checks = true

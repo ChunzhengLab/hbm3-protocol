@@ -15,7 +15,7 @@ pub struct SampledAct {
     pub actual_activation: SimTime,
     pub confirmed_at: SimTime,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ActAssembler {
     catalog: Catalog,
     density: String,

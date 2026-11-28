@@ -62,7 +62,7 @@ impl Simulator {
                     conditional_earliest_start: earliest,
                     evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
                     detail,
-                })
+                });
             };
         // Table 134 notes 17/18: tSLREP/tHLREP run from the loading UpdateWR
         // until the instruction is invalidated (a new WIR or WRST_n). An

@@ -94,14 +94,14 @@ pub struct WsoOutput {
     pub output_valid_max: Option<Parameter>,
     pub source: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingEdge {
     at: SimTime,
     edge: Edge,
     names: Vec<String>,
     select_wir: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WspPinSession {
     core: Simulator,
     pins: WspPins,
@@ -233,7 +233,7 @@ pub(crate) fn is_input(pin: &str) -> bool {
         "WRCK" | "WRST_n" | "WSI" | "SelectWIR" | "CaptureWR" | "ShiftWR" | "UpdateWR"
     )
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct WspPins {
     config: WspConfig,
     input: SamplingBus,

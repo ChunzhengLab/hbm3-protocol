@@ -224,7 +224,7 @@ fn low_power(trace: &[Step]) -> Vec<(u64, u64)> {
     for step in trace {
         match step.command {
             Command::PowerDownEnter | Command::SelfRefreshEnter if entry.is_none() => {
-                entry = Some(step.at)
+                entry = Some(step.at);
             }
             Command::PowerDownExit | Command::SelfRefreshExit => {
                 if let Some(at) = entry.take() {
@@ -1480,11 +1480,11 @@ fn seeded_rejections_have_observed_rule_and_input_coverage() {
         for mut case in cases().into_iter().filter(|c| targets.contains(&c.name)) {
             for trace in [&mut case.bad, &mut case.good] {
                 for s in trace.iter_mut() {
-                    let bank = match &mut s.command {
-                        Command::Activate { bank, .. }
-                        | Command::Read { bank, .. }
-                        | Command::Write { bank, .. } => bank,
-                        _ => panic!("unexpected generator command"),
+                    let (Command::Activate { bank, .. }
+                    | Command::Read { bank, .. }
+                    | Command::Write { bank, .. }) = &mut s.command
+                    else {
+                        panic!("unexpected generator command")
                     };
                     bank.pc ^= pc_xor;
                     bank.bank ^= bank_xor;

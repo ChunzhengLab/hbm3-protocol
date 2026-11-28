@@ -440,7 +440,7 @@ impl RefreshAccounting {
         if !violations.is_empty() {
             return Err(violations
                 .iter()
-                .map(|v| v.message())
+                .map(AccountingViolation::message)
                 .collect::<Vec<_>>()
                 .join("; "));
         }
@@ -684,7 +684,7 @@ impl RefreshAccounting {
             Service(&'a crate::contracts::BackgroundFact),
             Pause(&'a crate::contracts::BackgroundFact),
         }
-        let mut events: Vec<(u64, u8, String, Action)> = vec![];
+        let mut events: Vec<(u64, u8, String, Action<'_>)> = vec![];
         for &(time, rate) in rates
             .iter()
             .filter(|(t, _)| *t >= self.base_epoch && *t <= at)

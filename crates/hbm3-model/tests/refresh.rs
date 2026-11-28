@@ -54,7 +54,7 @@ fn per_sid_round_order_barrier_and_resynchronization() {
     rounds.accept(bank(1, 0, 7), 1, 10).unwrap();
     for n in 0..16 {
         if n != 7 {
-            rounds.accept(bank(0, 0, n), 20 + n as u64, 10).unwrap();
+            rounds.accept(bank(0, 0, n), 20 + u64::from(n), 10).unwrap();
         }
     }
     assert_eq!(rounds.mask(0, 0), u16::MAX);

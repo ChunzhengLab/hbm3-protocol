@@ -7,12 +7,12 @@ use crate::{
     types::{SimDuration, SimTime},
 };
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Kind {
     PowerDown,
     SelfRefresh,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Episode {
     pub kind: Kind,
     pub start: SimTime,

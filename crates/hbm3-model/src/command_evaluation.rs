@@ -814,7 +814,7 @@ impl Simulator {
             plan.as_ref(),
         )?;
         if let Some(close) = plan.as_mut().and_then(|p| p.scheduled_close.as_mut()) {
-            close.dependencies = out.data.checked_facts.clone();
+            close.dependencies.clone_from(&out.data.checked_facts);
         }
         if matches!(
             issued.command,

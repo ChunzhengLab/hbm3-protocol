@@ -85,18 +85,18 @@ pub struct ManagedReadBatch {
     pub edge: Option<Edge>,
     pub invalid: bool,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Span {
     odd: SimTime,
     release: SimTime,
     parity: Option<(SimTime, SimTime)>,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Planned {
     event: ReadOutputEvent,
     burst: usize,
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ReadStrobeReceiver {
     bus: PinBus,
     receiver: DifferentialReceiver,

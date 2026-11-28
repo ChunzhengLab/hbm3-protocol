@@ -165,7 +165,7 @@ fn channel_selection_isolated_and_indeterminate_updates_are_atomic() {
         let mut s = Simulator::new(config().validate().unwrap());
         let mut at = 1;
         load(&mut s, &mut at, (channel << 8) | 14);
-        let before = s.inspect().test_port.clone();
+        let before = s.inspect().test_port;
         event(&mut s, &mut at, rising(false, true, false, Logic::Zero));
         event(&mut s, &mut at, rising(false, false, true, Logic::Zero));
         event(

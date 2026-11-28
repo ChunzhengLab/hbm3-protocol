@@ -94,7 +94,7 @@ impl Catalog {
         if a.channel != 0
             || a.pc > 1
             || a.bank >= 16
-            || a.sid as u32 >= (1u32 << p.sid_bits)
+            || u32::from(a.sid) >= (1u32 << p.sid_bits)
             || a.row >= (1u32 << p.row_bits)
         {
             return Err("address outside M0 geometry (one channel)".into());
@@ -156,7 +156,7 @@ impl Catalog {
                         return Err(format!("ACT fixed-level mismatch {phase}/R{pin}"));
                     }
                     "H" | "L" | "V" => {}
-                    "PC" => a.pc = bit as u8,
+                    "PC" => a.pc = u8::from(bit),
                     _ => {
                         let (_, n) = field_bit(f, a)?;
                         if bit {
@@ -179,8 +179,8 @@ impl Catalog {
 fn field_bit(field: &str, a: Address) -> Result<(u32, u32)> {
     for (prefix, value, max) in [
         ("RA", a.row, 14),
-        ("BA", a.bank as u32, 3),
-        ("SID", a.sid as u32, 1),
+        ("BA", u32::from(a.bank), 3),
+        ("SID", u32::from(a.sid), 1),
     ] {
         if let Some(s) = field.strip_prefix(prefix) {
             let bit = s.parse::<u32>().map_err(|_| "invalid field index")?;

@@ -8,6 +8,7 @@ use crate::{
     pins::Edge,
     types::{Address, SimDuration, SimTime},
 };
+#[derive(Debug)]
 pub enum SampledRow {
     Act(SampledAct),
     Half {
@@ -21,7 +22,7 @@ pub enum SampledRow {
         command: Command,
     },
 }
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RowAssembler {
     act: ActAssembler,
     catalog: Catalog,

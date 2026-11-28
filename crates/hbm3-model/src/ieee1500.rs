@@ -1086,7 +1086,7 @@ impl PortState {
                         }
                         Instruction::DeviceId { channel_select } if chosen(channel_select) => {
                             if capture {
-                                next.device_id_shift = next.device_identity.clone();
+                                next.device_id_shift.clone_from(&next.device_identity);
                             } else if shift {
                                 next.serial_out = next.device_id_shift.remove(0);
                                 next.device_id_shift.push(Logic::X); // Read-only: WSI is ignored (§13.3.1).
@@ -1566,7 +1566,7 @@ impl PortState {
         let functional_reset = (self.hbm_reset != next.hbm_reset).then_some(next.hbm_reset);
         // An event without visible effect keeps the fact that explains the
         // current state; only a real transition becomes the new causal origin.
-        next.origin = self.origin.clone();
+        next.origin.clone_from(&self.origin);
         if next != *self {
             next.origin = Some(crate::contracts::FactRef {
                 operation: id.into(),

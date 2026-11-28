@@ -45,7 +45,7 @@ pub(crate) enum Output {
     Mode { at: SimTime, enabled: bool },
     Sample(Box<PhaseSample>),
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Event {
     Wdqs {
         pc: usize,
@@ -68,7 +68,7 @@ enum Event {
     /// PDX/SRX: the divider returns to its predefined state (section 6.1).
     ResetDivider,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Alignment {
     config: AlignmentConfig,
     ck: u64,
@@ -302,7 +302,7 @@ impl Alignment {
                 Event::Deliver { sample, generation }
                     if generation == self.generation && self.view.output_selected =>
                 {
-                    outputs.push(Output::Sample(sample))
+                    outputs.push(Output::Sample(sample));
                 }
                 Event::ResetDivider => self.apply_reset(),
                 _ => {}

@@ -230,7 +230,7 @@ fn low_power(trace: &[Step]) -> Vec<(u64, u64)> {
     for step in trace {
         match step.command {
             Command::PowerDownEnter | Command::SelfRefreshEnter if entry.is_none() => {
-                entry = Some(step.at)
+                entry = Some(step.at);
             }
             Command::PowerDownExit | Command::SelfRefreshExit => {
                 if let Some(at) = entry.take() {

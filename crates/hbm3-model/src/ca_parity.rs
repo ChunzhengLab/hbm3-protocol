@@ -37,7 +37,7 @@ pub struct CaParityOutput {
     /// Cycle identities link the output to its sampled-input reports.
     pub cycles: Vec<SimTime>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaParity {
     ck_fs: u64,
     report_delay: Parameter,

@@ -2799,7 +2799,7 @@ fn hard_reserved_controls_missing_granularity_and_resource_evidence_reject() {
                     .device_identity
                     .as_mut()
                     .unwrap()
-                    .ppr_ignored_row_bits = None
+                    .ppr_ignored_row_bits = None;
             }
             1 => config.row_repair.as_mut().unwrap().resources_per_bank = None,
             _ => {
@@ -2810,7 +2810,7 @@ fn hard_reserved_controls_missing_granularity_and_resource_evidence_reject() {
                     .resources_per_bank
                     .as_mut()
                     .unwrap()
-                    .count = 0
+                    .count = 0;
             }
         }
         let mut c = Core::new(config);

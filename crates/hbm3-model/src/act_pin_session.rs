@@ -1922,9 +1922,9 @@ impl ActPinSession {
             // never driven has no controller drive (Z), not the old level.
             self.lane_version = version;
             changed.extend(mapping.input.keys().cloned());
-            for pc in 0..2 {
+            for (pc, bus) in self.output_buses.iter_mut().enumerate() {
                 let (out, disabled) = mapping.local_output(pc);
-                self.output_buses[pc].set_lane_map(out, disabled);
+                bus.set_lane_map(out, disabled);
             }
         }
         for bump in changed {

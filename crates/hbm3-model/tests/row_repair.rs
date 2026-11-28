@@ -3475,7 +3475,7 @@ fn shared_override_preserves_zero_and_the_last_reserved_resource() {
             } else {
                 [Logic::X; 2]
             };
-            for pair in out.chunks_exact(2) {
+            for pair in out.as_chunks::<2>().0 {
                 assert_eq!(pair, &expected);
             }
         }

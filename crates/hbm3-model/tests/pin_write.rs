@@ -628,17 +628,14 @@ fn wdqs_failures_reach_core_facts_without_erasing_confirmed_data_or_other_pc() {
                 .iter()
                 .all(|e| e.physical_failures.is_empty())
         );
-        for index in 0..8 {
+        for (index, obligation) in own.obligations.iter().enumerate().take(8) {
             let beat = s.read_memory(address(0))[index];
             if index < confirmed_count {
-                assert_eq!(own.obligations[index].status, Status::Confirmed);
+                assert_eq!(obligation.status, Status::Confirmed);
                 assert_eq!(beat.value, 100 + index as u32);
                 assert_eq!(beat.known_mask, u32::MAX);
             } else {
-                assert!(matches!(
-                    own.obligations[index].status,
-                    Status::Failed { .. }
-                ));
+                assert!(matches!(obligation.status, Status::Failed { .. }));
                 assert_eq!(beat.known_mask, 0);
             }
             assert_eq!(

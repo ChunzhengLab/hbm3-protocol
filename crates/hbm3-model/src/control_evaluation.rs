@@ -779,18 +779,16 @@ impl Simulator {
                     );
                 }
             }
-            Command::SelfRefreshHold => {
-                if self.self_refresh_entered.is_none() {
-                    gate(
-                        out,
-                        S::NeedsAction,
-                        "self refresh hold state",
-                        "JESD238B.01 section 6.3.4.2; Figure 56",
-                        None,
-                        "self refresh hold outside SRE",
-                        vec![self.source_cause(StateSubject::SelfRefresh)],
-                    );
-                }
+            Command::SelfRefreshHold if self.self_refresh_entered.is_none() => {
+                gate(
+                    out,
+                    S::NeedsAction,
+                    "self refresh hold state",
+                    "JESD238B.01 section 6.3.4.2; Figure 56",
+                    None,
+                    "self refresh hold outside SRE",
+                    vec![self.source_cause(StateSubject::SelfRefresh)],
+                );
             }
             _ => {}
         }

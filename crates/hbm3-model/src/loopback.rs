@@ -353,12 +353,13 @@ impl LoopbackState {
     /// Table 123: DWORD0 bytes [39:0], AWORD [58:40], DWORD1 [98:59].
     pub fn sticky_bits(&self) -> Vec<Logic> {
         let mut bits = Vec::with_capacity(99);
-        for b in 0..4 {
-            bits.extend((0..10).map(|l| self.dword_sticky[b].bit(l)));
+        let (dword0, dword1) = self.dword_sticky.split_at(4);
+        for byte in dword0 {
+            bits.extend((0..10).map(|l| byte.bit(l)));
         }
         bits.extend((0..19).map(|i| self.aword_sticky.bit(i)));
-        for b in 4..8 {
-            bits.extend((0..10).map(|l| self.dword_sticky[b].bit(l)));
+        for byte in dword1 {
+            bits.extend((0..10).map(|l| byte.bit(l)));
         }
         bits
     }

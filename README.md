@@ -32,7 +32,7 @@
 
 ## 快速开始
 
-需要 Rust 1.94.1（见 `rust-toolchain.toml`）。
+需要 Rust 1.100.0（见 `rust-toolchain.toml`）。
 
 ```sh
 # 构建与测试

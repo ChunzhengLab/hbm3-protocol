@@ -39,6 +39,7 @@
 cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 
 # 校验一个 profile
 cargo run -p hbm3-cli -- validate-profile profiles/synthetic.json

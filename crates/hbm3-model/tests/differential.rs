@@ -509,16 +509,17 @@ fn command_path(config: &Config, trace: &[Step], end: u64) -> Result<Projection,
                         .checked_add_signed(dqss(config))
                         .unwrap(),
                 )
-                    .writes
-                    .push(WriteInput {
-                        transfer: id.clone(),
-                        index: i as u8,
-                        beat: Beat {
-                            value: *value,
-                            known_mask: u32::MAX,
-                            ..Default::default()
-                        }, raw: None,
-                    });
+                .writes
+                .push(WriteInput {
+                    transfer: id.clone(),
+                    index: i as u8,
+                    beat: Beat {
+                        value: *value,
+                        known_mask: u32::MAX,
+                        ..Default::default()
+                    },
+                    raw: None,
+                });
             }
         }
     }
@@ -972,7 +973,11 @@ fn nonzero_strobe_offsets_keep_logical_results_and_move_read_outputs() {
             assert!(pin.drivers.contains_key(&Driver::Device), "{label}");
             assert_eq!(
                 pin.value,
-                if expected >> bit & 1 != 0 { Logic::One } else { Logic::Zero },
+                if expected >> bit & 1 != 0 {
+                    Logic::One
+                } else {
+                    Logic::Zero
+                },
                 "{label} DQ{bit}"
             );
         }
@@ -1019,10 +1024,28 @@ fn a_write_train_may_start_during_the_read_output_tail() {
         .unwrap()
         .value = 7 * CK;
     let trace = vec![
-        step(2, Command::Activate { bank: key(0, 0), row: 1 }),
-        step(6, Command::Activate { bank: key(0, 8), row: 3 }),
+        step(
+            2,
+            Command::Activate {
+                bank: key(0, 0),
+                row: 1,
+            },
+        ),
+        step(
+            6,
+            Command::Activate {
+                bank: key(0, 8),
+                row: 3,
+            },
+        ),
         write(16, key(0, 0), 1, 1),
-        step(30, Command::Read { bank: key(0, 0), column: 1 }),
+        step(
+            30,
+            Command::Read {
+                bank: key(0, 0),
+                column: 1,
+            },
+        ),
         write(37, key(0, 8), 3, 3),
     ];
     assert_same(&config, &trace, 60 * CK, "WRITE in READ output tail");
@@ -1032,9 +1055,11 @@ fn a_write_train_may_start_during_the_read_output_tail() {
     // train starts at 37 + 3 = 40 ns while RDQS still toggles (until
     // 38.75 + 2.3 ns).
     let outputs = session.drain_read_pins();
-    assert!(outputs.iter().any(|(pc, v)| *pc == 0
-        && v.at.0 > 40 * CK
-        && v.pins["RDQS_t"].changed_at == Some(v.at)));
+    assert!(
+        outputs.iter().any(|(pc, v)| *pc == 0
+            && v.at.0 > 40 * CK
+            && v.pins["RDQS_t"].changed_at == Some(v.at))
+    );
 }
 fn dense_trace() -> Vec<Step> {
     vec![
@@ -1100,7 +1125,6 @@ fn dense_trace() -> Vec<Step> {
         },
     ]
 }
-
 
 /// REFab, REFpb, RFMab and RFMpb (Table 30) between data traffic, with
 /// activations first so RFM has activity counts to service (6.3.2.7).

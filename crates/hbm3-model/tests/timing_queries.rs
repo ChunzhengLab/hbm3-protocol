@@ -309,7 +309,12 @@ fn cross_sid_read_uses_vendor_ccdr_instead_of_ccds_or_ccdl() {
     let q = s
         .evaluate_timing_constraints(SimTime(103 * CK), &candidate)
         .unwrap();
-    assert_eq!(q.assessment.violations.len(), 1, "{:?}", q.assessment.violations);
+    assert_eq!(
+        q.assessment.violations.len(),
+        1,
+        "{:?}",
+        q.assessment.violations
+    );
     assert_eq!(q.assessment.violations[0].rule, "CcdReadSid");
     assert_eq!(q.conditional_earliest_start, Some(SimTime(104 * CK)));
     assert!(

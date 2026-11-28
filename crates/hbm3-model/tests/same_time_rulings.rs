@@ -104,7 +104,8 @@ fn write_beat(s: &mut Simulator, at: u64, transfer: &str, index: u8) {
                 value: 100 + u32::from(index),
                 known_mask: u32::MAX,
                 ..Default::default()
-            }, raw: None,
+            },
+            raw: None,
         }],
     ))
     .unwrap();
@@ -554,7 +555,11 @@ fn wdqs_at_data_deadline_waits_for_hold_then_commits_the_beat() {
     }
     s.advance(SimTime(confirm - 1), &[]).unwrap();
     assert_eq!(s.read_memory(address())[0].known_mask, 0);
-    s.advance(SimTime(confirm), e.get(&confirm).map_or(&[][..], |d| d.as_slice())).unwrap();
+    s.advance(
+        SimTime(confirm),
+        e.get(&confirm).map_or(&[][..], |d| d.as_slice()),
+    )
+    .unwrap();
     let beat = s.read_memory(address())[0];
     assert_eq!((beat.value, beat.known_mask), (100, u32::MAX));
     for (at, ds) in e.range((confirm + 1)..) {

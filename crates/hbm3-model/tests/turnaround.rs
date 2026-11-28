@@ -54,7 +54,11 @@ fn config() -> Config {
     c
 }
 fn bank(b: u8) -> BankKey {
-    BankKey { pc: 0, sid: 0, bank: b }
+    BankKey {
+        pc: 0,
+        sid: 0,
+        bank: b,
+    }
 }
 fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
@@ -82,15 +86,59 @@ fn run(c: Config, mrs: &[(u8, Option<u8>)], write_pc: u8, gap: u64) -> Result<()
     for (i, (address, value)) in mrs.iter().enumerate() {
         if let Some(value) = value {
             let at = (10 + 4 * i as u64) * CK;
-            issue(&mut s, at, &format!("mrs{i}"), Command::ModeRegisterSet { address: *address, value: *value });
+            issue(
+                &mut s,
+                at,
+                &format!("mrs{i}"),
+                Command::ModeRegisterSet {
+                    address: *address,
+                    value: *value,
+                },
+            );
         }
     }
-    let target = BankKey { pc: write_pc, sid: 0, bank: 4 };
-    issue(&mut s, 30 * CK, "act0", Command::Activate { bank: bank(0), row: 1 });
-    issue(&mut s, 34 * CK, "act4", Command::Activate { bank: target, row: 1 });
-    issue(&mut s, 70 * CK, "read", Command::Read { bank: bank(0), column: 0 });
+    let target = BankKey {
+        pc: write_pc,
+        sid: 0,
+        bank: 4,
+    };
+    issue(
+        &mut s,
+        30 * CK,
+        "act0",
+        Command::Activate {
+            bank: bank(0),
+            row: 1,
+        },
+    );
+    issue(
+        &mut s,
+        34 * CK,
+        "act4",
+        Command::Activate {
+            bank: target,
+            row: 1,
+        },
+    );
+    issue(
+        &mut s,
+        70 * CK,
+        "read",
+        Command::Read {
+            bank: bank(0),
+            column: 0,
+        },
+    );
     let at = (70 + gap) * CK;
-    issue(&mut s, at, "write", Command::Write { bank: target, column: 0 });
+    issue(
+        &mut s,
+        at,
+        "write",
+        Command::Write {
+            bank: target,
+            column: 0,
+        },
+    );
     s.run_until(SimTime(at + CK)).map(|_| ())
 }
 #[test]
@@ -125,10 +173,9 @@ fn parity_latency_moves_both_dpar_drives_alike() {
     // in both directions, so the turnaround boundary after RL 8 stays at 7
     // tCK, and DPAR never contends with data pins.
     let parity = || {
-        let mut c: Config = serde_json::from_str(include_str!(
-            "../../../profiles/synthetic-data-parity.json"
-        ))
-        .unwrap();
+        let mut c: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json"))
+                .unwrap();
         let base = config();
         c.pin_timing = base.pin_timing;
         c.timings.get_mut(&Timing::Rtw).unwrap().value = 6 * CK;
@@ -138,4 +185,3 @@ fn parity_latency_moves_both_dpar_drives_alike() {
     assert!(err.contains("drive contention"), "{err}");
     run(parity(), &[(0, Some(0x30)), (2, Some(8))], 0, 7).unwrap();
 }
-

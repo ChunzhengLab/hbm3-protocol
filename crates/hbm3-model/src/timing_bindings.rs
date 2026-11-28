@@ -39,14 +39,20 @@ pub(crate) fn events(
         Command::SelfRefreshExit => K::SelfRefreshExit,
         Command::SelfRefreshHold => K::SelfRefreshHold,
         Command::RowNop | Command::ColumnNop => return Ok(vec![]),
-        Command::Initialize { .. } | Command::TestPort { .. } | Command::AwordLoopbackCycle { .. } => {
+        Command::Initialize { .. }
+        | Command::TestPort { .. }
+        | Command::AwordLoopbackCycle { .. } => {
             return Err(
                 "initialization/test-port control is outside command interval evaluation".into(),
             );
         }
     };
     // An ACT activates at the rising edge after its first one.
-    let at = SimTime(if kind == K::Activate { activation } else { start });
+    let at = SimTime(if kind == K::Activate {
+        activation
+    } else {
+        start
+    });
     let fallback = [BankKey {
         pc: 0,
         sid: 0,
@@ -150,7 +156,12 @@ pub(crate) fn ca_disable_rule(c: &ValidatedConfig) -> Option<Rule> {
         K::CaAccess,
         K::CaParityDisable,
         R::SameChannel,
-        crate::config::parity_delay_at(ca.report_delay_cycles, parameter.value, c.raw().ck_period_fs).ok()?,
+        crate::config::parity_delay_at(
+            ca.report_delay_cycles,
+            parameter.value,
+            c.raw().ck_period_fs,
+        )
+        .ok()?,
         Binding {
             field: "ca_parity.report_delay",
             parameter,

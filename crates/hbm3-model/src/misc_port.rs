@@ -40,12 +40,26 @@ impl Simulator {
                 detail,
             })
         };
-        let load = matches!(event, PortEvent::Falling { select_wir: true, update: true });
-        let update = matches!(event, PortEvent::Falling { select_wir: false, update: true });
+        let load = matches!(
+            event,
+            PortEvent::Falling {
+                select_wir: true,
+                update: true
+            }
+        );
+        let update = matches!(
+            event,
+            PortEvent::Falling {
+                select_wir: false,
+                update: true
+            }
+        );
         // Section 13.5.16: the all-channel form needs that only BYPASS or
         // DEVICE_ID were loaded since the reset, before this instruction.
         if load
-            && let Instruction::ChannelDisable { channel_select: 0x1f } = after.instruction
+            && let Instruction::ChannelDisable {
+                channel_select: 0x1f,
+            } = after.instruction
             && self.non_bypass_loaded
         {
             block(
@@ -93,7 +107,8 @@ impl Simulator {
                                 S::NeedsAction,
                                 "CHANNEL_DISABLE window",
                                 "JESD238B.01 section 13.5.16; Figure 7",
-                                "CHANNEL_DISABLE must be set before CK starts after the reset".into(),
+                                "CHANNEL_DISABLE must be set before CK starts after the reset"
+                                    .into(),
                             );
                         }
                         prepared.disable = true;

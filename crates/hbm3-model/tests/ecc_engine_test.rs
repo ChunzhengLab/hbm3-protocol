@@ -96,7 +96,8 @@ fn write(s: &mut Simulator, ck: u64, id: &str, pc: u8, vector: [Beat; 8], missin
             writes: vec![WriteInput {
                 transfer: id.into(),
                 index,
-                beat: vector[index as usize], raw: None,
+                beat: vector[index as usize],
+                raw: None,
             }],
         })
         .unwrap();
@@ -676,7 +677,8 @@ fn entering_test_drops_array_retention_guarantee_and_exiting_restores_mission_wr
             writes: vec![WriteInput {
                 transfer: "stored".into(),
                 index,
-                beat: baseline(false)[index as usize], raw: None,
+                beat: baseline(false)[index as usize],
+                raw: None,
             }],
         })
         .unwrap();

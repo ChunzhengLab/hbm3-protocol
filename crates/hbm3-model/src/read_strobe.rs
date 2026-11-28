@@ -154,7 +154,9 @@ impl ReadStrobeReceiver {
                 .classes
                 .iter()
                 .chain(&config.parity_window)
-                .any(|&(valid, invalid)| valid >= invalid || invalid >= config.ck.0 as i64 / 4 + valid)
+                .any(|&(valid, invalid)| {
+                    valid >= invalid || invalid >= config.ck.0 as i64 / 4 + valid
+                })
             || config.parity_window.is_some() == config.classes.is_empty()
         {
             return Err("invalid READ strobe contract".into());
@@ -235,8 +237,14 @@ impl ReadStrobeReceiver {
                     data.insert(time);
                     push(time, ReadOutput::Data((i - 8) as u8));
                     for (class, &(valid, invalid)) in config.classes.iter().enumerate() {
-                        push(windowed(output_at.0, valid)?, ReadOutput::DataValid(class as u8));
-                        push(windowed(output_at.0, invalid)?, ReadOutput::DataInvalid(class as u8));
+                        push(
+                            windowed(output_at.0, valid)?,
+                            ReadOutput::DataValid(class as u8),
+                        );
+                        push(
+                            windowed(output_at.0, invalid)?,
+                            ReadOutput::DataInvalid(class as u8),
+                        );
                     }
                 }
                 8..=15 => {

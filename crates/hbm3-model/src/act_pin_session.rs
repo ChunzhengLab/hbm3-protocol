@@ -299,8 +299,12 @@ impl ActPinSession {
             parity_window: Some(parity_window),
         };
         crate::read_strobe::ReadStrobeReceiver::new(SimTime(0), read.clone())?;
-        let mut session = Self::with_write_data(config, setup, hold, source.clone())?
-            .built(ConstructionKind::DataStrobes, setup, hold, source);
+        let mut session = Self::with_write_data(config, setup, hold, source.clone())?.built(
+            ConstructionKind::DataStrobes,
+            setup,
+            hold,
+            source,
+        );
         session.read_config = Some(read);
         for bus in &mut session.output_buses {
             bus.set_windows(windows.clone());
@@ -1301,9 +1305,8 @@ impl ActPinSession {
     fn cancel_boundary_outputs(&mut self, from: SimTime) {
         for (_, work) in self.output_queue.range_mut(from..) {
             for actions in &mut work.actions {
-                actions.retain(|a| {
-                    !matches!(a, crate::read_pins::ReadPinAction::Boundary(Some(_)))
-                });
+                actions
+                    .retain(|a| !matches!(a, crate::read_pins::ReadPinAction::Boundary(Some(_))));
             }
         }
     }
@@ -1475,8 +1478,7 @@ impl ActPinSession {
         );
         // The buffers turning off at tCHDIS needs no further input.
         wakes.extend(
-            held(WakeSource::ChannelDisableBuffers, self.buffers_off_at)
-                .filter(after_confirmed),
+            held(WakeSource::ChannelDisableBuffers, self.buffers_off_at).filter(after_confirmed),
         );
         wakes.extend(held(
             WakeSource::CaParityOutput,
@@ -1798,8 +1800,9 @@ impl ActPinSession {
         if disabled && self.buffers_off_at.is_none() {
             self.buffers_off_at = Some(at);
             for pc in 0..2 {
-                self.output_queue.entry(at).or_default().actions[pc]
-                    .push(crate::read_pins::ReadPinAction::Boundary(Some(Default::default())));
+                self.output_queue.entry(at).or_default().actions[pc].push(
+                    crate::read_pins::ReadPinAction::Boundary(Some(Default::default())),
+                );
             }
         }
         if !disabled && let Some(off) = self.buffers_off_at.take() {

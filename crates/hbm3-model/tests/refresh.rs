@@ -358,7 +358,14 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
     };
     let mut at = 10;
     let step = |s: &mut Simulator, at: u64, b: u8| {
-        issue(s, at, &format!("refpb-{at}"), Command::RefreshBank { bank: bank(0, 0, b) });
+        issue(
+            s,
+            at,
+            &format!("refpb-{at}"),
+            Command::RefreshBank {
+                bank: bank(0, 0, b),
+            },
+        );
         s.run_until(SimTime(at * CK)).unwrap();
     };
     // Counts 1–16: banks 0000..1111 at n.
@@ -409,13 +416,18 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
 }
 #[test]
 fn refab_advances_only_its_pc_and_self_refresh_makes_the_counter_unknown() {
-    let c: Config =
-        serde_json::from_str(include_str!("../../../profiles/synthetic-self-refresh.json")).unwrap();
+    let c: Config = serde_json::from_str(include_str!(
+        "../../../profiles/synthetic-self-refresh.json"
+    ))
+    .unwrap();
     let mut s = Simulator::new(c.validate().unwrap());
     issue(&mut s, 10, "refab", Command::RefreshAll { pc: 0 });
     s.run_until(SimTime(10 * CK)).unwrap();
     let r = s.inspect().refresh_rounds;
-    assert!(r.iter().any(|r| (r.pc, r.sid, r.generation) == (0, 0, Some(1))));
+    assert!(
+        r.iter()
+            .any(|r| (r.pc, r.sid, r.generation) == (0, 0, Some(1)))
+    );
     // PC1 is untouched by a REFab to PC0.
     assert!(r.iter().all(|r| r.pc != 1));
     issue(&mut s, 100, "sre", Command::SelfRefreshEnter);
@@ -445,8 +457,23 @@ fn trrefd_takes_the_later_of_three_ck_and_eight_ns() {
     assert!(config(8 * CK - 1, CK).validate().is_err());
     let run = |act: u64| {
         let mut s = Simulator::new(config(8 * CK, 4 * CK).validate().unwrap());
-        issue(&mut s, 0, "r", Command::RefreshBank { bank: bank(0, 0, 0) });
-        issue(&mut s, act, "a", Command::Activate { bank: bank(0, 0, 4), row: 0 });
+        issue(
+            &mut s,
+            0,
+            "r",
+            Command::RefreshBank {
+                bank: bank(0, 0, 0),
+            },
+        );
+        issue(
+            &mut s,
+            act,
+            "a",
+            Command::Activate {
+                bank: bank(0, 0, 4),
+                row: 0,
+            },
+        );
         s.run_until(SimTime((act + 4) * CK))
     };
     let err = run(4).unwrap_err();

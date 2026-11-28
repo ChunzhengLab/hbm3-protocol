@@ -123,7 +123,11 @@ impl ClockEdges {
             let available = match segment.end {
                 None => None,
                 Some(end) if end <= first_tick => Some(0),
-                Some(end) => Some((end - first_tick).div_ceil(segment.period).saturating_sub(k0)),
+                Some(end) => Some(
+                    (end - first_tick)
+                        .div_ceil(segment.period)
+                        .saturating_sub(k0),
+                ),
             };
             if available.is_none_or(|a| remaining <= a) {
                 let k = k0

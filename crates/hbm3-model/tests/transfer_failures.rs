@@ -61,7 +61,8 @@ fn payload(id: &str, index: u8) -> WriteInput {
             value: 100 + u32::from(index),
             known_mask: u32::MAX,
             ..Default::default()
-        }, raw: None,
+        },
+        raw: None,
     }
 }
 fn data(s: &mut Simulator, id: &str, start: u64, omit: Option<u8>) {

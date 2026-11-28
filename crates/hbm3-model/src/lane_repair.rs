@@ -106,7 +106,10 @@ impl LaneVector {
             .chain(["APAR".into(), "ARFU".into()])
             .collect();
         let row_index = (self.0[AWORD_ROW] != 0xf)
-            .then(|| row.iter().position(|n| *n == format!("R{}", self.0[AWORD_ROW])))
+            .then(|| {
+                row.iter()
+                    .position(|n| *n == format!("R{}", self.0[AWORD_ROW]))
+            })
             .flatten();
         let column_index = (self.0[AWORD_CA] != 0xf).then_some(self.0[AWORD_CA] as usize);
         let with_tail = |lanes: &Vec<String>, tail: &str| {
@@ -302,7 +305,11 @@ impl LaneRepairState {
     /// Vendor evidence for the fuses a cut hard store left (outside the
     /// standard): each field is either the stored one or the one being
     /// blown. The shadow is untouched: only a chip reset reloads it.
-    pub(crate) fn declare_fuses(&mut self, interrupted_by: &FactRef, image: LaneVector) -> crate::Result<()> {
+    pub(crate) fn declare_fuses(
+        &mut self,
+        interrupted_by: &FactRef,
+        image: LaneVector,
+    ) -> crate::Result<()> {
         if self.hard_unknown.as_ref() != Some(interrupted_by) {
             return Err("no hard lane store was cut by that reset".into());
         }

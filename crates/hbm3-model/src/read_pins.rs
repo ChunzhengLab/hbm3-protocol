@@ -151,7 +151,10 @@ impl ReadPinBus {
     /// Physical byte parity of a DWORD bump (section 6.7.2: RD0 sits in an
     /// even byte, RD1 in an odd one); None for non-DWORD pins.
     fn physical_odd(pin: &str) -> Option<bool> {
-        let number = |prefix: &str| pin.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok());
+        let number = |prefix: &str| {
+            pin.strip_prefix(prefix)
+                .and_then(|n| n.parse::<usize>().ok())
+        };
         number("DQ")
             .map(|i| (i / 8) % 2 == 1)
             .or_else(|| number("DBI").map(|b| b % 2 == 1))
@@ -346,7 +349,11 @@ impl ReadPinBus {
                     for byte in 0..4 {
                         values.insert(
                             format!("DBI{byte}"),
-                            if self.rdbi { bit(raw.dbi_known, raw.dbi, byte) } else { Logic::Z },
+                            if self.rdbi {
+                                bit(raw.dbi_known, raw.dbi, byte)
+                            } else {
+                                Logic::Z
+                            },
                         );
                     }
                     for lane in 0..2 {
@@ -362,14 +369,22 @@ impl ReadPinBus {
                     }
                 }
                 ReadPinAction::DataValid(class) => {
-                    for lane in self.windows.get(usize::from(*class)).ok_or("unknown READ window class")? {
+                    for lane in self
+                        .windows
+                        .get(usize::from(*class))
+                        .ok_or("unknown READ window class")?
+                    {
                         if let Some(value) = self.pending.get(lane) {
                             device.insert(lane.clone(), *value);
                         }
                     }
                 }
                 ReadPinAction::DataInvalid(class) => {
-                    for lane in self.windows.get(usize::from(*class)).ok_or("unknown READ window class")? {
+                    for lane in self
+                        .windows
+                        .get(usize::from(*class))
+                        .ok_or("unknown READ window class")?
+                    {
                         if self.pending.get(lane).is_some_and(|v| *v != Logic::Z) {
                             device.insert(lane.clone(), Logic::X);
                         }
@@ -537,7 +552,10 @@ impl ReadPinBus {
         // Boundary scan acts on the bumps themselves, repaired ones included.
         if let Some(boundary) = &self.boundary {
             for name in dword_pins().chain(["RDQS_t", "RDQS_c", "DERR"].map(str::to_owned)) {
-                physical.insert(name.clone(), boundary.get(&name).copied().unwrap_or(Logic::Z));
+                physical.insert(
+                    name.clone(),
+                    boundary.get(&name).copied().unwrap_or(Logic::Z),
+                );
             }
         }
         let mut updates = controller.to_vec();

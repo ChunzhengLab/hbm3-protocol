@@ -75,11 +75,11 @@ fn read_output_offset_range_follows_table_93() {
     for (actual, min, max, ok) in [
         (500 * PS, 500 * PS, 2 * NS, true),
         (2_500 * PS, NS, 2_500 * PS, true),
-        (499 * PS, 499 * PS, NS, false),          // below 0.5 ns
-        (2 * NS, NS, 2_501 * PS, false),          // above 2.5 ns
-        (NS, 500 * PS, 2_001 * PS, false),        // range > 1.5 ns (note 35)
-        (900 * PS, NS, 2 * NS, false),            // actual below declared min
-        (2_100 * PS, NS, 2 * NS, false),          // actual above declared max
+        (499 * PS, 499 * PS, NS, false),   // below 0.5 ns
+        (2 * NS, NS, 2_501 * PS, false),   // above 2.5 ns
+        (NS, 500 * PS, 2_001 * PS, false), // range > 1.5 ns (note 35)
+        (900 * PS, NS, 2 * NS, false),     // actual below declared min
+        (2_100 * PS, NS, 2 * NS, false),   // actual above declared max
     ] {
         let result = with(pin(0, actual, min, max));
         assert_eq!(result.is_ok(), ok, "{actual} {min} {max}: {result:?}");
@@ -124,8 +124,7 @@ fn read_to_write_turnaround_covers_the_read_output_offset() {
 #[test]
 fn shipped_offsets_profile_is_valid_and_carries_the_offsets() {
     let c: Config =
-        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-offsets.json"))
-            .unwrap();
+        serde_json::from_str(include_str!("../../../profiles/synthetic-pin-offsets.json")).unwrap();
     let p = c.pin_timing.clone().unwrap();
     assert_eq!(p.dqss_fs, 150_000);
     assert!(p.read_output.value > 2 * c.ck_period_fs);
@@ -202,7 +201,10 @@ mod read_lanes {
             let result = c.validate();
             assert_eq!(result.is_ok(), ok, "{offset}: {:?}", result.err());
         }
-        assert_eq!(hbm3_model::config::read_data_window(500 * PS), (105_000, 96_250));
+        assert_eq!(
+            hbm3_model::config::read_data_window(500 * PS),
+            (105_000, 96_250)
+        );
         // At 1 ns the same offsets are inside the window.
         assert!(with(lanes(&shifted(-20_000))).is_ok());
     }

@@ -49,7 +49,8 @@ fn writes(s: &mut Simulator, t: u64, id: &str) {
                     value: u32::from(i) + 100,
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();

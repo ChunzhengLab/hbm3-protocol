@@ -149,14 +149,21 @@ impl Simulator {
             .lane_repair
             .pending
             .as_ref()
-            .map(|p| (p.until, p.origin.clone(), format!("{:?} lane repair", p.kind)))
+            .map(|p| {
+                (
+                    p.until,
+                    p.origin.clone(),
+                    format!("{:?} lane repair", p.kind),
+                )
+            })
             .into_iter()
-            .chain(
-                self.row_repair
-                    .pending
-                    .as_ref()
-                    .map(|p| (p.until, p.origin.clone(), format!("{:?} row repair", p.kind))),
-            )
+            .chain(self.row_repair.pending.as_ref().map(|p| {
+                (
+                    p.until,
+                    p.origin.clone(),
+                    format!("{:?} row repair", p.kind),
+                )
+            }))
             .chain(match &self.row_repair.self_repair.run {
                 crate::row_repair::SelfRepairRun::Running { until, origin, .. } => {
                     Some((*until, origin.clone(), "self repair".to_string()))
@@ -235,7 +242,10 @@ impl Simulator {
                 S::NeedsAction,
                 "chip reset after hard or self repair",
                 lock.lock_rule().0,
-                &format!("{} requires RESET_n LOW before normal operation", lock.instruction),
+                &format!(
+                    "{} requires RESET_n LOW before normal operation",
+                    lock.instruction
+                ),
                 self.lifecycle.configuration_origin(),
             );
         }

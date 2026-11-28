@@ -334,7 +334,8 @@ fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset
                     value: index.into(),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();

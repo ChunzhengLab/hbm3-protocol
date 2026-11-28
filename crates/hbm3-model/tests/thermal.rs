@@ -719,7 +719,11 @@ fn functional_reset_holds_high_or_low_until_tinit3_and_default_op7_is_known() {
             release + INIT3 - 1,
         ] {
             s.run_until(SimTime(at)).unwrap();
-            assert_eq!(s.cattrip(), during, "Figure5 holds even a LOW value, at {at}");
+            assert_eq!(
+                s.cattrip(),
+                during,
+                "Figure5 holds even a LOW value, at {at}"
+            );
             assert!(s.drain_thermal_outputs().is_empty());
         }
         let after = if trip_during { One } else { Zero };
@@ -975,7 +979,7 @@ fn pin_reset_drive(s: &mut PinStack, at: u64, low: bool, power_stable: bool) {
                 (ch, drives)
             })
             .collect(),
-            ..Default::default()
+        ..Default::default()
     })
     .unwrap();
 }

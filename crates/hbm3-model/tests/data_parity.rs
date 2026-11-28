@@ -98,7 +98,8 @@ fn supply(s: &mut Simulator, pl: u64, errors: &[u8], dbi: bool, omit: Option<u8>
                 value: 100 + u32::from(index),
                 known_mask: u32::MAX,
                 ..Default::default()
-            }, raw: None,
+            },
+            raw: None,
         });
         if omit == Some(index) {
             continue;
@@ -521,7 +522,8 @@ fn unknown_parity_is_not_a_clean_result_and_small_report_delay_respects_causalit
                     value: data,
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
             ecc_reads: vec![],
             ecs_cycles: vec![],
@@ -852,15 +854,71 @@ fn write_to_read_turnaround_resets_read_dbi_history_of_its_own_pc_only() {
     let mut c = config(4);
     c.features.extend(["write_dbi".into(), "read_dbi".into()]);
     let mut s = Simulator::new(c.validate().unwrap());
-    command(&mut s, 0, "enable", Command::ModeRegisterSet { address: 0, value: 0x37 });
-    command(&mut s, 12, "act", Command::Activate { bank: bank(), row: 7 });
-    command(&mut s, 14, "act1", Command::Activate { bank: other, row: 7 });
-    command(&mut s, 24, "w", Command::Write { bank: bank(), column: 3 });
+    command(
+        &mut s,
+        0,
+        "enable",
+        Command::ModeRegisterSet {
+            address: 0,
+            value: 0x37,
+        },
+    );
+    command(
+        &mut s,
+        12,
+        "act",
+        Command::Activate {
+            bank: bank(),
+            row: 7,
+        },
+    );
+    command(
+        &mut s,
+        14,
+        "act1",
+        Command::Activate {
+            bank: other,
+            row: 7,
+        },
+    );
+    command(
+        &mut s,
+        24,
+        "w",
+        Command::Write {
+            bank: bank(),
+            column: 3,
+        },
+    );
     write_burst(&mut s, "w", 28);
-    command(&mut s, 44, "r1", Command::Read { bank: bank(), column: 3 });
-    command(&mut s, 60, "w1", Command::Write { bank: other, column: 3 });
+    command(
+        &mut s,
+        44,
+        "r1",
+        Command::Read {
+            bank: bank(),
+            column: 3,
+        },
+    );
+    command(
+        &mut s,
+        60,
+        "w1",
+        Command::Write {
+            bank: other,
+            column: 3,
+        },
+    );
     write_burst(&mut s, "w1", 64);
-    command(&mut s, 80, "r2", Command::Read { bank: bank(), column: 3 });
+    command(
+        &mut s,
+        80,
+        "r2",
+        Command::Read {
+            bank: bank(),
+            column: 3,
+        },
+    );
     s.run_until(SimTime(100 * CK)).unwrap();
     assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
     let parity = read_parity_values(&mut s);
@@ -887,18 +945,58 @@ fn self_refresh_exit_resets_read_dbi_history() {
         c.features.push("refresh".into());
     }
     let mut s = Simulator::new(c.validate().unwrap());
-    command(&mut s, 0, "enable", Command::ModeRegisterSet { address: 0, value: 0x37 });
-    command(&mut s, 12, "act", Command::Activate { bank: bank(), row: 7 });
-    command(&mut s, 24, "w", Command::Write { bank: bank(), column: 3 });
+    command(
+        &mut s,
+        0,
+        "enable",
+        Command::ModeRegisterSet {
+            address: 0,
+            value: 0x37,
+        },
+    );
+    command(
+        &mut s,
+        12,
+        "act",
+        Command::Activate {
+            bank: bank(),
+            row: 7,
+        },
+    );
+    command(
+        &mut s,
+        24,
+        "w",
+        Command::Write {
+            bank: bank(),
+            column: 3,
+        },
+    );
     write_burst(&mut s, "w", 28);
     let read = |s: &mut Simulator, ck: u64, id: &str| {
-        command(s, ck, id, Command::Read { bank: bank(), column: 3 })
+        command(
+            s,
+            ck,
+            id,
+            Command::Read {
+                bank: bank(),
+                column: 3,
+            },
+        )
     };
     read(&mut s, 44, "r1");
     command(&mut s, 70, "pre", Command::Precharge { bank: bank() });
     command(&mut s, 100, "sre", Command::SelfRefreshEnter);
     command(&mut s, 200, "srx", Command::SelfRefreshExit);
-    command(&mut s, 400, "act2", Command::Activate { bank: bank(), row: 7 });
+    command(
+        &mut s,
+        400,
+        "act2",
+        Command::Activate {
+            bank: bank(),
+            row: 7,
+        },
+    );
     read(&mut s, 420, "r2");
     s.run_until(SimTime(450 * CK)).unwrap();
     assert!(s.diagnostics().is_empty(), "{:?}", s.diagnostics());
@@ -940,4 +1038,3 @@ fn tpardq_cycles_and_analog_part_bind_derr_and_the_wpar_disable_bound() {
         SimTime(30 * CK + 1_500_000)
     );
 }
-

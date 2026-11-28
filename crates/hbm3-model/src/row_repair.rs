@@ -4,13 +4,7 @@
 //! A soft repair maps a row group (PPR_RA ignored bits, Table 120) onto a
 //! spare row without copying data; a hard repair is permanent once tHREP has
 //! elapsed; self repair runs vendor patterns whose outcome is never invented.
-use crate::{
-    Result,
-    contracts::FactRef,
-    device::BankKey,
-    pins::Logic,
-    types::SimTime,
-};
+use crate::{Result, contracts::FactRef, device::BankKey, pins::Logic, types::SimTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -275,16 +269,22 @@ impl RowRepairState {
             out.repairs.push(pending);
         }
         if let SelfRepairRun::Running {
-            sid, until, ref origin, ..
+            sid,
+            until,
+            ref origin,
+            ..
         } = self.self_repair.run
             && at < until
         {
             out.self_repair = Some((origin.clone(), until));
             self.self_repair.results[usize::from(sid)] = None;
             self.self_repair.declared = None;
-            self.self_repair.remaining.retain(|&i, _| i / 32 != u16::from(sid));
-            self.capacity_unknown
-                .extend(std::mem::take(&mut self.self_repair.capacity_unknown_on_completion));
+            self.self_repair
+                .remaining
+                .retain(|&i, _| i / 32 != u16::from(sid));
+            self.capacity_unknown.extend(std::mem::take(
+                &mut self.self_repair.capacity_unknown_on_completion,
+            ));
             self.self_repair.run = SelfRepairRun::Interrupted {
                 at,
                 origin: origin.clone(),
@@ -314,7 +314,10 @@ impl RowRepairState {
             self.hard.push(group);
         }
         if let SelfRepairRun::Running {
-            until, sid, rep_type, ..
+            until,
+            sid,
+            rep_type,
+            ..
         } = self.self_repair.run
             && until <= at
         {
@@ -322,8 +325,9 @@ impl RowRepairState {
                 self.apply_self_repair(sid, rep_type, &outcome);
             }
             self.self_repair.run = SelfRepairRun::Complete;
-            self.capacity_unknown
-                .extend(std::mem::take(&mut self.self_repair.capacity_unknown_on_completion));
+            self.capacity_unknown.extend(std::mem::take(
+                &mut self.self_repair.capacity_unknown_on_completion,
+            ));
         }
     }
     /// Vendor evidence for a cut hard repair (outside the standard): whether
@@ -389,7 +393,9 @@ impl RowRepairState {
             ));
         }
         if now >= until {
-            return Err("the SELF_REP already completed; its outcome comes before completion".into());
+            return Err(
+                "the SELF_REP already completed; its outcome comes before completion".into(),
+            );
         }
         if self.self_repair.declared.is_some() {
             return Err("this SELF_REP's outcome was already declared".into());
@@ -398,15 +404,24 @@ impl RowRepairState {
             return Err("a self-repair outcome needs its vendor source".into());
         }
         if self.self_repair.run_shared != Some(true) {
-            return Err("self-repair outcomes are modeled only with shared resources (Table 68)".into());
+            return Err(
+                "self-repair outcomes are modeled only with shared resources (Table 68)".into(),
+            );
         }
         let mut seen = BTreeSet::new();
         let tested_before = rep_type & 1 != 0 || self.self_repair.tested[usize::from(sid)];
         for b in &outcome.banks {
             if b.pc > 1 || b.bank > 15 || !seen.insert((b.pc, b.bank)) {
-                return Err(format!("bank PC{} {} is out of range or repeated", b.pc, b.bank));
+                return Err(format!(
+                    "bank PC{} {} is out of range or repeated",
+                    b.pc, b.bank
+                ));
             }
-            let key = BankKey { pc: b.pc, sid, bank: b.bank };
+            let key = BankKey {
+                pc: b.pc,
+                sid,
+                bank: b.bank,
+            };
             if b.repaired > b.fails {
                 return Err(format!("{key:?}: more repairs than fails"));
             }
@@ -463,7 +478,11 @@ impl RowRepairState {
             .remaining
             .retain(|&i, _| i / 32 != u16::from(sid));
         for b in &outcome.banks {
-            let key = BankKey { pc: b.pc, sid, bank: b.bank };
+            let key = BankKey {
+                pc: b.pc,
+                sid,
+                bank: b.bank,
+            };
             let index = bank_index(key);
             let left = b.fails - b.repaired;
             let after = self.known_capacity(key).map(|r| {

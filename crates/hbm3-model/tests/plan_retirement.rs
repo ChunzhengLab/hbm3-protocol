@@ -73,7 +73,8 @@ fn stream(count: usize) -> Simulator {
                         value: 100 * n as u32 + u32::from(index),
                         known_mask: u32::MAX,
                         ..Default::default()
-                    }, raw: None,
+                    },
+                    raw: None,
                 }],
             })
             .unwrap();

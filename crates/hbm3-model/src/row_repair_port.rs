@@ -32,7 +32,9 @@ impl Simulator {
                 let close = self.scheduled_close(bank)?;
                 let busy = match self.bank(bank) {
                     BankState::Active { .. } => close.is_none_or(|t| t > at),
-                    BankState::Precharging { until } | BankState::Refreshing { until } => until > at,
+                    BankState::Precharging { until } | BankState::Refreshing { until } => {
+                        until > at
+                    }
                     _ => close.is_some_and(|t| t > at),
                 };
                 if busy {
@@ -72,7 +74,9 @@ impl Simulator {
                 operation: plan.id.clone(),
                 fact: close.completion,
             };
-            let at = if self.contracts.projection_status(&reference, SimTime(self.now))?
+            let at = if self
+                .contracts
+                .projection_status(&reference, SimTime(self.now))?
                 == crate::contracts::EvaluationStatus::Allowed
             {
                 done.at.0
@@ -97,18 +101,19 @@ impl Simulator {
         };
         let mut next = self.row_repair.clone();
         let mut invalidate = vec![];
-        let mut block = |status: S, rule: &str, source: &str, earliest: Option<SimTime>, detail: String| {
-            out.blockers.push(Blocker {
-                facts: vec![],
-                status,
-                scope: Scope::Channel,
-                rule: RuleRef::new(rule, source),
-                at: SimTime(at),
-                conditional_earliest_start: earliest,
-                evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
-                detail,
-            })
-        };
+        let mut block =
+            |status: S, rule: &str, source: &str, earliest: Option<SimTime>, detail: String| {
+                out.blockers.push(Blocker {
+                    facts: vec![],
+                    status,
+                    scope: Scope::Channel,
+                    rule: RuleRef::new(rule, source),
+                    at: SimTime(at),
+                    conditional_earliest_start: earliest,
+                    evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
+                    detail,
+                })
+            };
         let loads = matches!(
             event,
             PortEvent::Falling {
@@ -124,7 +129,11 @@ impl Simulator {
             // A repair whose minimum time ends exactly now has completed.
             next.settle(SimTime(at));
             let cut = next.interrupt(SimTime(at));
-            invalidate.extend(cut.groups.iter().map(|g| (*g, "repair interrupted by WRST_n")));
+            invalidate.extend(
+                cut.groups
+                    .iter()
+                    .map(|g| (*g, "repair interrupted by WRST_n")),
+            );
             let mut interrupted: Vec<_> = cut
                 .repairs
                 .into_iter()
@@ -140,8 +149,12 @@ impl Simulator {
                         cancelled_until: p.until,
                         persistent: hard,
                         detail: match (p.hard, p.soft) {
-                            (Some(g), _) => format!("fuses of {g:?} unknown; bank resources unknown"),
-                            (None, Some(g)) => format!("soft mapping of {g:?} unknown until RESET_n"),
+                            (Some(g), _) => {
+                                format!("fuses of {g:?} unknown; bank resources unknown")
+                            }
+                            (None, Some(g)) => {
+                                format!("soft mapping of {g:?} unknown until RESET_n")
+                            }
                             (None, None) => "no repair mapping was changed".into(),
                         },
                     }
@@ -186,7 +199,10 @@ impl Simulator {
                 "SELF_REP kept in WIR",
                 "JESD238B.01 section 6.12; Table 67",
                 Some(until),
-                format!("self repair may run until {} fs; SELF_REP must stay in the WIR", until.0),
+                format!(
+                    "self repair may run until {} fs; SELF_REP must stay in the WIR",
+                    until.0
+                ),
             );
         }
         next.settle(SimTime(at));
@@ -217,9 +233,10 @@ impl Simulator {
         // selected group (section 6.12). Loading checks the state; ACT is
         // refused while the instruction stays loaded.
         let idle_rule = match after.instruction {
-            Instruction::SoftRepair { .. } if selected => {
-                Some(("JESD238B.01 section 13.5.5; Table 133 note 5", "SOFT_REPAIR"))
-            }
+            Instruction::SoftRepair { .. } if selected => Some((
+                "JESD238B.01 section 13.5.5; Table 133 note 5",
+                "SOFT_REPAIR",
+            )),
             Instruction::HardRepair { .. } => Some(("JESD238B.01 section 13.5.6", "HARD_REPAIR")),
             Instruction::SelfRep { .. } if selected => {
                 Some(("JESD238B.01 section 6.12", "SELF_REP"))
@@ -314,7 +331,8 @@ impl Simulator {
                         "HS_REP_CAP before repair",
                         "JESD238B.01 section 13.5.20",
                         None,
-                        "the host shall use HS_REP_CAP before performing a hard or soft repair".into(),
+                        "the host shall use HS_REP_CAP before performing a hard or soft repair"
+                            .into(),
                     );
                 }
                 let catalog = crate::act::Catalog::embedded()?;
@@ -382,7 +400,10 @@ impl Simulator {
                         "repair state after WRST_n interruption",
                         "JESD238B.01 Table 134 notes 9/10; Table 106",
                         None,
-                        format!("{:?}: an interrupted repair left the bank's repair state unknown", vector.target),
+                        format!(
+                            "{:?}: an interrupted repair left the bank's repair state unknown",
+                            vector.target
+                        ),
                     );
                     return Ok(Some(PreparedRows {
                         state: next,
@@ -403,7 +424,10 @@ impl Simulator {
                     .filter(|(_, s)| s.group.contains(vector.target, vector.row))
                     .map(|(i, _)| i)
                     .collect();
-                let hard_repaired = next.hard.iter().any(|g| g.contains(vector.target, vector.row));
+                let hard_repaired = next
+                    .hard
+                    .iter()
+                    .any(|g| g.contains(vector.target, vector.row));
                 if hard {
                     if vector.lock || vector.undo {
                         block(
@@ -496,7 +520,8 @@ impl Simulator {
                             "soft repair resource identity",
                             "JESD238B.01 section 13.5.5",
                             None,
-                            "UNDO/LOCK without exactly one matching soft repair is vendor specific".into(),
+                            "UNDO/LOCK without exactly one matching soft repair is vendor specific"
+                                .into(),
                         );
                         return Ok(Some(PreparedRows {
                             state: next,
@@ -528,7 +553,8 @@ impl Simulator {
                             "repair resources",
                             "JESD238B.01 sections 13.5.5/13.5.20",
                             None,
-                            "the bank's repair resources are vendor specific and not declared".into(),
+                            "the bank's repair resources are vendor specific and not declared"
+                                .into(),
                         ),
                         // Section 13.5.5: without a resource the DRAM ignores
                         // the programming sequence.
@@ -627,7 +653,8 @@ impl Simulator {
                             "cancel during auto-repair",
                             "JESD238B.01 Table 131 note 1",
                             None,
-                            "the effect of cancel on an auto-repair-only run is not specified".into(),
+                            "the effect of cancel on an auto-repair-only run is not specified"
+                                .into(),
                         );
                     }
                     return Ok(Some(PreparedRows {
@@ -698,7 +725,8 @@ impl Simulator {
                 // Section 6.12: auto-repair without a previous self-test has
                 // no failing addresses and reports 00b; any other outcome is
                 // the vendor's.
-                let repairs = rep_type & 0b10 != 0 && (rep_type & 1 != 0 || next.self_repair.tested[sid_index]);
+                let repairs = rep_type & 0b10 != 0
+                    && (rep_type & 1 != 0 || next.self_repair.tested[sid_index]);
                 next.self_repair.results[sid_index] = (!repairs && rep_type == 0b10).then_some(0);
                 if rep_type & 1 != 0 {
                     next.self_repair.tested[sid_index] = true;
@@ -712,7 +740,11 @@ impl Simulator {
                         for bank in 0..16 {
                             let key = BankKey { pc, sid, bank };
                             let known = (!next.capacity_unknown.contains(&key))
-                                .then(|| next.capacity.get(&crate::row_repair::bank_index(key)).copied())
+                                .then(|| {
+                                    next.capacity
+                                        .get(&crate::row_repair::bank_index(key))
+                                        .copied()
+                                })
                                 .flatten();
                             let fixed = match known {
                                 Some(0) => true,

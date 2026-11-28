@@ -1151,7 +1151,10 @@ fn capture_with(p: &mut Physical, drives: &[(i64, PinDrive)]) -> u64 {
     r
 }
 fn captured(p: &Physical, pin: &str) -> Logic {
-    let index = names(0).iter().position(|n| n.as_deref() == Some(pin)).unwrap();
+    let index = names(0)
+        .iter()
+        .position(|n| n.as_deref() == Some(pin))
+        .unwrap();
     p.s.inspect_core().test_port.boundary_bits()[index]
 }
 #[test]
@@ -1222,7 +1225,11 @@ fn capture_without_declared_window_certifies_no_bump() {
     p.cycle(false, None, true, false);
     let bits = p.s.inspect_core().test_port.boundary_bits().to_vec();
     for (bit, name) in names(0).iter().enumerate() {
-        let expected = if name.is_some() { Logic::X } else { Logic::Zero };
+        let expected = if name.is_some() {
+            Logic::X
+        } else {
+            Logic::Zero
+        };
         assert_eq!(bits[bit], expected, "{name:?}");
     }
     // A half-declared window is rejected.
@@ -1230,7 +1237,13 @@ fn capture_without_declared_window_certifies_no_bump() {
     c.extest.as_mut().unwrap().input_hold = None;
     assert!(c.validate().is_err());
     let mut c = config();
-    c.extest.as_mut().unwrap().input_hold.as_mut().unwrap().value = 20 * NS;
+    c.extest
+        .as_mut()
+        .unwrap()
+        .input_hold
+        .as_mut()
+        .unwrap()
+        .value = 20 * NS;
     assert!(c.validate().is_err());
 }
 #[test]
@@ -1242,7 +1255,8 @@ fn snapshot_inside_the_hold_window_keeps_the_open_capture() {
     p.r = p.r.max(p.t + 3 * NS);
     let r = p.r;
     let events = cycle(r, false, None, true, false);
-    let (early, late): (Vec<_>, Vec<_>) = events.into_iter().partition(|(at, _)| *at <= r + 600_000);
+    let (early, late): (Vec<_>, Vec<_>) =
+        events.into_iter().partition(|(at, _)| *at <= r + 600_000);
     for (at, ds) in early {
         p.at(at, ds);
     }
@@ -1315,7 +1329,13 @@ fn extest_only(hold: u64, output_delay: u64) -> Physical {
     c.lane_repair = None;
     c.extest.as_mut().unwrap().output_valid.value = output_delay;
     // tHEXT below every probe offset these tests use after a capture edge.
-    c.extest.as_mut().unwrap().input_hold.as_mut().unwrap().value = 10_000;
+    c.extest
+        .as_mut()
+        .unwrap()
+        .input_hold
+        .as_mut()
+        .unwrap()
+        .value = 10_000;
     c.wsp.as_mut().unwrap().rising_hold.value = 10_000;
     c.wsp.as_mut().unwrap().falling_hold.value = 10_000;
     Physical::with_session(
@@ -1536,7 +1556,10 @@ fn overlapping_shifts_keep_bumps_unknown_until_the_last_one_settles() {
     p.at(last + delay, vec![]);
     p.r = p.r.max(p.t + 3 * NS);
     assert_outputs(&p, 0, &alternating, p.t);
-    let dq0 = names(0).iter().position(|n| n.as_deref() == Some("DQ0")).unwrap();
+    let dq0 = names(0)
+        .iter()
+        .position(|n| n.as_deref() == Some("DQ0"))
+        .unwrap();
     p.s.drain_read_pins();
     let (s1, _) = p.shift(&[Logic::Zero]);
     let (s2, _) = p.shift(&[Logic::One]);
@@ -1544,10 +1567,7 @@ fn overlapping_shifts_keep_bumps_unknown_until_the_last_one_settles() {
     let final_bits = p.s.inspect_core().test_port.boundary_bits().to_vec();
     for at in [s1, s1 + delay - 1, s1 + delay, s2 + delay - 1] {
         p.at(at.max(p.t + 1), vec![]);
-        assert!(
-            p.outputs(at).iter().all(|(_, v)| *v == Logic::X),
-            "at {at}"
-        );
+        assert!(p.outputs(at).iter().all(|(_, v)| *v == Logic::X), "at {at}");
     }
     p.at(s2 + delay, vec![]);
     assert_outputs(&p, 0, &final_bits, s2 + delay);

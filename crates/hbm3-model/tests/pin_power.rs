@@ -519,11 +519,7 @@ fn fractional_cpded_checks_last_active_rising_edge_without_inventing_falling_inp
         } else {
             result.unwrap();
             assert!(s.drain_ca_reports().is_empty());
-            assert!(
-                s.drain_ca_outputs()
-                    .iter()
-                    .all(|o| o.value == Logic::Zero)
-            );
+            assert!(s.drain_ca_outputs().iter().all(|o| o.value == Logic::Zero));
         }
     }
 }
@@ -613,9 +609,10 @@ fn cnop_falling_edge_allows_valid_low_bits_during_entry_exit_and_recovery() {
 /// (predefined 0, never toggled) is unchanged.
 #[test]
 fn power_down_and_self_refresh_exit_reset_the_wdqs_divider() {
-    let align: Config =
-        serde_json::from_str(include_str!("../../../profiles/synthetic-wdqs-alignment.json"))
-            .unwrap();
+    let align: Config = serde_json::from_str(include_str!(
+        "../../../profiles/synthetic-wdqs-alignment.json"
+    ))
+    .unwrap();
     for sr in [false, true] {
         let mut c = config();
         let mut a = align.wdqs_alignment.clone().unwrap();
@@ -640,8 +637,16 @@ fn power_down_and_self_refresh_exit_reset_the_wdqs_divider() {
         run(&mut s, e.clone(), 5 * CK).unwrap();
         assert_eq!(divided(&s), (Some(false), Some(false)), "sr {sr}");
         run(&mut s, e.clone().split_off(&(5 * CK + 1)), 76 * CK - 1).unwrap();
-        assert_eq!(divided(&s), (Some(false), Some(false)), "sr {sr}: before exit");
+        assert_eq!(
+            divided(&s),
+            (Some(false), Some(false)),
+            "sr {sr}: before exit"
+        );
         run(&mut s, e.split_off(&(76 * CK)), 90 * CK).unwrap();
-        assert_eq!(divided(&s), (Some(false), Some(true)), "sr {sr}: after exit");
+        assert_eq!(
+            divided(&s),
+            (Some(false), Some(true)),
+            "sr {sr}: after exit"
+        );
     }
 }

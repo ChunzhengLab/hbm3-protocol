@@ -101,7 +101,8 @@ fn write(s: &mut Simulator, ck: u64, id: &str, automatic: bool, unknown: Option<
                         value: index % 4,
                         known_mask: if unknown == Some(index) { 0 } else { 3 },
                     }),
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();
@@ -411,7 +412,8 @@ fn metadata_configuration_and_two_bit_representation_fail_explicitly() {
                     value: 4,
                     known_mask: 3,
                 }),
-            }, raw: None,
+            },
+            raw: None,
         }],
     })
     .unwrap();

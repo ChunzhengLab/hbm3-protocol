@@ -60,7 +60,8 @@ fn supply(s: &mut Simulator, id: &str, first: u64) {
                     value: index.into(),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();

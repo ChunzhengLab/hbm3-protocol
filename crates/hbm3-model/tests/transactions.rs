@@ -275,7 +275,8 @@ fn explicit_pre_at_implicit_ap_start_preserves_both_compatible_effects() {
                     value: u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();
@@ -448,7 +449,8 @@ fn rejected_new_commands_preserve_evidence_for_an_already_accepted_write() {
                         writes: vec![WriteInput {
                             transfer: "write".into(),
                             index,
-                            beat: beats[index as usize], raw: None,
+                            beat: beats[index as usize],
+                            raw: None,
                         }],
                     })
                     .unwrap();
@@ -560,7 +562,8 @@ fn invalid_data_evidence_is_prevalidated_without_selecting_a_partial_payload() {
                         value: 1,
                         known_mask: u32::MAX,
                         ..Default::default()
-                    }, raw: None,
+                    },
+                    raw: None,
                 },
                 WriteInput {
                     transfer: if unknown_transfer { "unknown" } else { "write" }.into(),
@@ -569,7 +572,8 @@ fn invalid_data_evidence_is_prevalidated_without_selecting_a_partial_payload() {
                         value: 2,
                         known_mask: u32::MAX,
                         ..Default::default()
-                    }, raw: None,
+                    },
+                    raw: None,
                 },
             ];
             if reverse {

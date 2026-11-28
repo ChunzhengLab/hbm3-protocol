@@ -491,6 +491,10 @@ fn table108_note1_every_rfu_opcode_updates_to_bypass() {
             ),
         )
         .unwrap();
-        assert_eq!(s.inspect().test_port.instruction, Instruction::Bypass, "{opcode:#x}");
+        assert_eq!(
+            s.inspect().test_port.instruction,
+            Instruction::Bypass,
+            "{opcode:#x}"
+        );
     }
 }

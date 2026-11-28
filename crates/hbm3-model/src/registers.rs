@@ -222,9 +222,7 @@ impl ModeRegisters {
                             Logic::Zero
                         }
                         None => Logic::X,
-                        Some(_) if self.reset_unknown[address] & (1 << (bit % 8)) != 0 => {
-                            Logic::X
-                        }
+                        Some(_) if self.reset_unknown[address] & (1 << (bit % 8)) != 0 => Logic::X,
                         Some(value) if value & (1 << (bit % 8)) == 0 => Logic::Zero,
                         Some(_) => Logic::One,
                     }
@@ -374,13 +372,22 @@ impl ModeRegisters {
                 .as_ref()
                 .and_then(|m| m.range(address))
                 .filter(|[min, max]| !(*min..=*max).contains(&u64::from(value)))
-                .map(|[min, max]| format!("MR{address} {value} outside the supported {min}..={max}"))
+                .map(|[min, max]| {
+                    format!("MR{address} {value} outside the supported {min}..={max}")
+                })
         };
         // Section 6.5 / Tables 12-13: RL, WL and (where declared) PL must be
         // codes the device supports at the tCK in force.
-        let speed_bin = |field: &str, code: u64, pick: fn(&crate::config::LatencyRange) -> Option<[u64; 2]>| -> Option<(RegisterFailure, String)> {
+        let speed_bin = |field: &str,
+                         code: u64,
+                         pick: fn(&crate::config::LatencyRange) -> Option<[u64; 2]>|
+         -> Option<(RegisterFailure, String)> {
             let ck = config.raw().ck_period_fs;
-            let range = config.raw().clock_epochs.as_ref().and_then(|e| e.range_at(ck));
+            let range = config
+                .raw()
+                .clock_epochs
+                .as_ref()
+                .and_then(|e| e.range_at(ck));
             match range {
                 Some(range) => match pick(range) {
                     Some([min, max]) if !(min..=max).contains(&code) => Some((
@@ -477,7 +484,9 @@ impl ModeRegisters {
                 if !(4..=90).contains(&value) {
                     return issue(ReservedEncoding, "MR2 RL reserved", None);
                 }
-                if let Some((kind, detail)) = speed_bin("RL", u64::from(value), |r| Some(r.read_latency)) {
+                if let Some((kind, detail)) =
+                    speed_bin("RL", u64::from(value), |r| Some(r.read_latency))
+                {
                     return issue(kind, &detail, None);
                 }
             }
@@ -562,7 +571,11 @@ impl ModeRegisters {
             // Table 18: OP6/OP2 RFU; OP[5:3] 101-111 reserved; DWORD
             // loopback (OP0, OP1, OP[5:3]) needs the declared test timings.
             7 if value & 0x44 != 0 || (value >> 3) & 7 > 4 => {
-                return issue(ReservedEncoding, "MR7 RFU or reserved DWORD MISR control", None);
+                return issue(
+                    ReservedEncoding,
+                    "MR7 RFU or reserved DWORD MISR control",
+                    None,
+                );
             }
             7 if config.raw().loopback.is_some() => {}
             7 | 11 => {
@@ -576,7 +589,11 @@ impl ModeRegisters {
             // effect; any one is a reserved encoding.
             13 if value == 0 => {}
             13 => {
-                return issue(ReservedEncoding, "MR13 is wholly RFU (Table 25); its bits must be zero", None);
+                return issue(
+                    ReservedEncoding,
+                    "MR13 is wholly RFU (Table 25); its bits must be zero",
+                    None,
+                );
             }
             14 | 15 if value & 0x81 == 0 => {} // Numeric VREF; analog receivers are outside the digital model.
             14 | 15 => {
@@ -631,7 +648,11 @@ impl ModeRegisters {
                     );
                 }
                 let supported = if config.raw().rfm.is_some() { 0x30 } else { 0 }
-                    | if config.raw().direct_access.is_some() { 1 } else { 0 }
+                    | if config.raw().direct_access.is_some() {
+                        1
+                    } else {
+                        0
+                    }
                     | if config.raw().ecs.is_some() { 4 } else { 0 }
                     | if config.raw().duty_cycle.is_some() {
                         2

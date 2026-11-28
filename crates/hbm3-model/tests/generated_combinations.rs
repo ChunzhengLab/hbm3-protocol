@@ -658,7 +658,8 @@ fn batches_ck(s: &Scenario, flip: bool, ck: u64) -> Vec<InputBatch> {
                             value: beat_value(c.name, index),
                             known_mask: u32::MAX,
                             ..Default::default()
-                        }, raw: None,
+                        },
+                        raw: None,
                     });
             }
         }

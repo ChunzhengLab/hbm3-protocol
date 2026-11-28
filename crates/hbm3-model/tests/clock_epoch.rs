@@ -249,7 +249,10 @@ fn non_mrs_commands_follow_txs_while_a_longer_txsmrsf_holds_mrs() {
         let sr = c.self_refresh.as_mut().unwrap();
         // tXS = MAX(10 tCK, 50 ns) = 50 ns; tXSMRSF 60 ns (synthetic).
         if declared {
-            sr.exit_mrs_delay_after_frequency_change.as_mut().unwrap().value = 60 * NS;
+            sr.exit_mrs_delay_after_frequency_change
+                .as_mut()
+                .unwrap()
+                .value = 60 * NS;
         } else {
             sr.exit_mrs_delay_after_frequency_change = None;
         }
@@ -600,7 +603,11 @@ mod pins {
         let (restart, t) = (71 * NS, 2 * NS);
         let events = wave(true, &edges(restart, t, 120), 24 + 10, &[]);
         let mut c = config();
-        c.ca_input.as_mut().unwrap().periods.retain(|p| p.period_fs != t);
+        c.ca_input
+            .as_mut()
+            .unwrap()
+            .periods
+            .retain(|p| p.period_fs != t);
         let mut s = ActPinSession::with_data_strobes(
             c.validate().unwrap(),
             SimDuration(10_000),
@@ -609,7 +616,10 @@ mod pins {
         )
         .unwrap();
         let err = run(&mut s, events.clone()).unwrap_err();
-        assert!(err.contains("Indeterminate") && err.contains("Table 92"), "{err}");
+        assert!(
+            err.contains("Indeterminate") && err.contains("Table 92"),
+            "{err}"
+        );
         assert!(!err.contains("parity"), "{err}");
         // Nothing decodes on the new grid: SRX never commits.
         assert!(exits(&mut s).is_empty());

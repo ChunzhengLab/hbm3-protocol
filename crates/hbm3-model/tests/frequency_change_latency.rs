@@ -148,7 +148,11 @@ fn known_misfit_needs_mrs_and_mrs_restores_applicability() {
     // needs no PRE, and the READ's own bank-state blocker is separate.
     let at = srx + 10 * t;
     let d = decide(&s, at, read());
-    assert_eq!(applicability(&d), Some(DecisionStatus::NeedsAction), "{d:?}");
+    assert_eq!(
+        applicability(&d),
+        Some(DecisionStatus::NeedsAction),
+        "{d:?}"
+    );
     let write = Command::Write {
         bank: bank(),
         column: 1,
@@ -186,7 +190,11 @@ fn auto_precharge_cycles_must_cover_twr_and_tras_at_the_new_tck() {
     auto.wr_cycles = 5;
     auto.ras_cycles = 10;
     for range in &mut c.clock_epochs.as_mut().unwrap().latency_ranges {
-        range.period_fs = if range.period_fs == 2 * NS { NS } else { range.period_fs };
+        range.period_fs = if range.period_fs == 2 * NS {
+            NS
+        } else {
+            range.period_fs
+        };
     }
     let mut s = Simulator::new(c.clone().validate().unwrap());
     // tCPDED = MAX(10 tCK, 10 ns) = 20 ns; tCKSRE = RU(20 / 2) + 1 = 11
@@ -229,7 +237,10 @@ fn auto_precharge_cycles_must_cover_twr_and_tras_at_the_new_tck() {
             .any(|(s, d)| *s == DecisionStatus::NeedsAction && d.contains("MR3 WR")),
         "{details:?}"
     );
-    assert!(details.iter().any(|(_, d)| d.contains("MR4 RAS")), "{details:?}");
+    assert!(
+        details.iter().any(|(_, d)| d.contains("MR4 RAS")),
+        "{details:?}"
+    );
     // A plain WRITE has no AP cycle field to check.
     assert_eq!(
         applicability(&decide(
@@ -285,7 +296,11 @@ fn mode_rule(d: &CommandDecision) -> Option<DecisionStatus> {
 fn mrs_programs_only_latencies_of_the_current_speed_bin() {
     let mut c = config();
     let ranges = &mut c.clock_epochs.as_mut().unwrap().latency_ranges;
-    ranges.iter_mut().find(|r| r.period_fs == 8 * NS).unwrap().read_latency = [7, 10];
+    ranges
+        .iter_mut()
+        .find(|r| r.period_fs == 8 * NS)
+        .unwrap()
+        .read_latency = [7, 10];
     let t = 8 * NS;
     let (s, srx) = change(c.clone(), t);
     let at = srx + 10 * t;
@@ -295,7 +310,11 @@ fn mrs_programs_only_latencies_of_the_current_speed_bin() {
         (10, None),
         (11, Some(DecisionStatus::NeedsAction)),
     ] {
-        assert_eq!(mode_rule(&decide(&s, at, mrs(2, value))), status, "RL {value}");
+        assert_eq!(
+            mode_rule(&decide(&s, at, mrs(2, value))),
+            status,
+            "RL {value}"
+        );
     }
     // MR1 WL (PL 0): 8 fits, 9 does not.
     assert_eq!(mode_rule(&decide(&s, at, mrs(1, 8))), None);
@@ -321,11 +340,19 @@ fn the_profile_configuration_must_fit_its_own_declared_speed_bin() {
     let own = c.clock_epochs.as_ref().unwrap().latency_ranges[0].clone();
     let mut range = own.clone();
     range.period_fs = NS;
-    for (rl, wl, ok) in [([6, 6], [4, 4], true), ([7, 10], [4, 4], false), ([4, 10], [5, 8], false)] {
+    for (rl, wl, ok) in [
+        ([6, 6], [4, 4], true),
+        ([7, 10], [4, 4], false),
+        ([4, 10], [5, 8], false),
+    ] {
         range.read_latency = rl;
         range.write_latency = wl;
         let mut c = c.clone();
-        c.clock_epochs.as_mut().unwrap().latency_ranges.push(range.clone());
+        c.clock_epochs
+            .as_mut()
+            .unwrap()
+            .latency_ranges
+            .push(range.clone());
         assert_eq!(c.validate().is_ok(), ok, "{rl:?} {wl:?}");
     }
     c.clock_epochs.as_mut().unwrap().latency_ranges[0].parity_latency = Some([2, 1]);
@@ -363,11 +390,23 @@ fn parity_latency_follows_the_speed_bin_of_the_current_tck() {
     issue(&mut s, srx, "srx", Command::SelfRefreshExit);
     s.run_until(SimTime(srx)).unwrap();
     let act = srx + 10 * t;
-    issue(&mut s, act, "act", Command::Activate { bank: bank(), row: 3 });
+    issue(
+        &mut s,
+        act,
+        "act",
+        Command::Activate {
+            bank: bank(),
+            row: 3,
+        },
+    );
     s.run_until(SimTime(act + 2 * t)).unwrap();
     let at = act + 3 * t;
     let d = decide(&s, at, read());
-    assert_eq!(applicability(&d), Some(DecisionStatus::NeedsAction), "{d:?}");
+    assert_eq!(
+        applicability(&d),
+        Some(DecisionStatus::NeedsAction),
+        "{d:?}"
+    );
     assert!(d.blockers.iter().any(|b| b.detail.contains("PL 2")));
     // MRS may program PL 1, not PL 2, at 8 ns.
     assert_eq!(mode_rule(&decide(&s, at, mrs(1, 1 << 5 | 4))), None);
@@ -399,10 +438,21 @@ fn a_period_without_a_pl_range_leaves_a_nonzero_pl_uncertified() {
     issue(&mut s, srx, "srx", Command::SelfRefreshExit);
     s.run_until(SimTime(srx)).unwrap();
     let act = align(origin, t, srx + 50 * NS);
-    issue(&mut s, act, "act", Command::Activate { bank: bank(), row: 3 });
+    issue(
+        &mut s,
+        act,
+        "act",
+        Command::Activate {
+            bank: bank(),
+            row: 3,
+        },
+    );
     s.run_until(SimTime(act + 2 * t)).unwrap();
     let at = align(origin, t, act + t + 10 * NS);
-    assert_eq!(applicability(&decide(&s, at, read())), Some(DecisionStatus::Indeterminate));
+    assert_eq!(
+        applicability(&decide(&s, at, read())),
+        Some(DecisionStatus::Indeterminate)
+    );
     assert_eq!(
         mode_rule(&decide(&s, at, mrs(1, 2 << 5 | 4))),
         Some(DecisionStatus::Indeterminate)
@@ -430,7 +480,11 @@ fn mr3_mr4_mr5_codes_must_be_vendor_supported() {
         },
     };
     let a = ap.auto_precharge.clone().unwrap();
-    c.mr_support = Some(support([a.wr_cycles, 40], [a.ras_cycles, 40], [a.rtp_cycles, 8]));
+    c.mr_support = Some(support(
+        [a.wr_cycles, 40],
+        [a.ras_cycles, 40],
+        [a.rtp_cycles, 8],
+    ));
     let s = Simulator::new(c.clone().validate().unwrap());
     for (address, value, ok) in [
         (3, 40, true),
@@ -443,7 +497,11 @@ fn mr3_mr4_mr5_codes_must_be_vendor_supported() {
         let status = mode_rule(&decide(&s, 2 * NS, mrs(address, value)));
         assert_eq!(
             status,
-            if ok { None } else { Some(DecisionStatus::Unsupported) },
+            if ok {
+                None
+            } else {
+                Some(DecisionStatus::Unsupported)
+            },
             "MR{address} {value}"
         );
     }
@@ -513,18 +571,54 @@ fn tccdr_follows_the_period_and_defaults_to_its_supported_maximum() {
             .ccdr = declared;
         let (mut s, srx) = change(c, t);
         let act = align(TCKSRE, t, srx + (10 * t).max(50 * NS));
-        let other = BankKey { pc: 0, sid: 1, bank: 4 };
-        issue(&mut s, act, "act0", Command::Activate { bank: bank(), row: 3 });
-        issue(&mut s, act + 2 * t, "act1", Command::Activate { bank: other, row: 3 });
+        let other = BankKey {
+            pc: 0,
+            sid: 1,
+            bank: 4,
+        };
+        issue(
+            &mut s,
+            act,
+            "act0",
+            Command::Activate {
+                bank: bank(),
+                row: 3,
+            },
+        );
+        issue(
+            &mut s,
+            act + 2 * t,
+            "act1",
+            Command::Activate {
+                bank: other,
+                row: 3,
+            },
+        );
         let read = align(TCKSRE, t, act + 3 * t + 10 * NS);
-        issue(&mut s, read, "rd0", Command::Read { bank: bank(), column: 0 });
+        issue(
+            &mut s,
+            read,
+            "rd0",
+            Command::Read {
+                bank: bank(),
+                column: 0,
+            },
+        );
         s.run_until(SimTime(read + t)).unwrap();
         let candidate = CommandInput {
             id: "rd1".into(),
-            command: Command::Read { bank: other, column: 0 },
+            command: Command::Read {
+                bank: other,
+                column: 0,
+            },
         };
-        let q = s.evaluate_timing_constraints(SimTime(read + 3 * t), &candidate).unwrap();
-        q.assessment.violations.iter().any(|v| v.rule == "CcdReadSid")
+        let q = s
+            .evaluate_timing_constraints(SimTime(read + 3 * t), &candidate)
+            .unwrap();
+        q.assessment
+            .violations
+            .iter()
+            .any(|v| v.rule == "CcdReadSid")
     };
     // Declared 3 at 2 ns: 3 tCK later is legal; undeclared: 4 applies.
     assert!(!probe(Some(3)));
@@ -540,13 +634,44 @@ fn trrefd_cycle_term_binds_after_a_change_to_a_slow_tck() {
     let t = 8 * NS;
     let (mut s, srx) = change(config(), t);
     let refpb = align(TCKSRE, t, srx + (10 * t).max(50 * NS));
-    issue(&mut s, refpb, "refpb", Command::RefreshBank { bank: bank() });
+    issue(
+        &mut s,
+        refpb,
+        "refpb",
+        Command::RefreshBank { bank: bank() },
+    );
     s.run_until(SimTime(refpb)).unwrap();
-    let other = BankKey { pc: 0, sid: 0, bank: 4 };
+    let other = BankKey {
+        pc: 0,
+        sid: 0,
+        bank: 4,
+    };
     let rrefd = |d: &CommandDecision| d.timing.violations.iter().any(|v| v.rule == "tRREFD.nCK");
     // ACT issued one tCK earlier activates on its second rising edge.
-    assert!(rrefd(&decide(&s, refpb + t, Command::Activate { bank: other, row: 1 })));
-    assert!(!rrefd(&decide(&s, refpb + 2 * t, Command::Activate { bank: other, row: 1 })));
-    let pc1 = BankKey { pc: 1, sid: 0, bank: 4 };
-    assert!(!rrefd(&decide(&s, refpb + t, Command::Activate { bank: pc1, row: 1 })));
+    assert!(rrefd(&decide(
+        &s,
+        refpb + t,
+        Command::Activate {
+            bank: other,
+            row: 1
+        }
+    )));
+    assert!(!rrefd(&decide(
+        &s,
+        refpb + 2 * t,
+        Command::Activate {
+            bank: other,
+            row: 1
+        }
+    )));
+    let pc1 = BankKey {
+        pc: 1,
+        sid: 0,
+        bank: 4,
+    };
+    assert!(!rrefd(&decide(
+        &s,
+        refpb + t,
+        Command::Activate { bank: pc1, row: 1 }
+    )));
 }

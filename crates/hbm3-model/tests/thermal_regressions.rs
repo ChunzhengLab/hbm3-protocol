@@ -2,6 +2,8 @@
 //! JESD238B.01 §6.3.2.5/6、§6.6.1/Table 44、§6.6.2/Table 18 NOTE 1、
 //! §4.1/Table 7、§4.3、§6.9.6、§13.5.4/Table 133。
 //! 所有时间参数均为 synthetic；测试通过不代表真实器件合规。
+use Logic::{One, X, Zero};
+use RefreshBand::{Base, Double, Quadruple};
 use hbm3_model::{
     act_pin_session::ActPinSession,
     config::{Config, Startup, TemperatureRefresh},
@@ -16,8 +18,6 @@ use hbm3_model::{
     types::{SimDuration, SimTime},
 };
 use std::collections::BTreeMap;
-use Logic::{One, Zero, X};
-use RefreshBand::{Base, Double, Quadruple};
 
 const NS: u64 = 1_000_000;
 const BASE: u64 = 4_000 * NS;
@@ -180,7 +180,7 @@ fn reset_pins(p: &mut PinStack, at: u64, low: bool, power_stable: bool) {
                 (ch, d)
             })
             .collect(),
-            ..Default::default()
+        ..Default::default()
     })
     .unwrap();
 }
@@ -577,9 +577,11 @@ fn regression_6_unpowered_band_cannot_contaminate_core_or_later_refresh_epoch() 
             assert_eq!(core.initialization_state(), InitState::Ready);
             let obligations = core.inspect().refresh_obligations;
             assert_eq!(obligations.len(), 32);
-            assert!(obligations
-                .iter()
-                .all(|o| o.deadline == Some(SimTime(ready + 9 * BASE))));
+            assert!(
+                obligations
+                    .iter()
+                    .all(|o| o.deadline == Some(SimTime(ready + 9 * BASE)))
+            );
         }
         model.run_until(SimTime(ready + 9 * BASE - 1)).unwrap();
         assert!(model.run_until(SimTime(ready + 9 * BASE)).is_err());
@@ -595,10 +597,11 @@ fn regression_6_unpowered_band_cannot_contaminate_core_or_later_refresh_epoch() 
     p.thermal(SimTime(NS), band_evidence(Quadruple)).unwrap();
     advance(&mut p, NS);
     assert_eq!(p.temp(), [X, X]);
-    assert!(!p
-        .drain_observations()
-        .iter()
-        .any(|(_, o)| o.kind == "RefreshBandChanged"));
+    assert!(
+        !p.drain_observations()
+            .iter()
+            .any(|(_, o)| o.kind == "RefreshBandChanged")
+    );
 }
 
 #[test]
@@ -682,10 +685,11 @@ fn regression_8_enqueue_band_immediately_updates_pin_session_wakeup() {
     // 核心时刻 at 经 CA hold 确认；宿主必须无需额外 advance 即可看到唤醒。
     assert_eq!(s.next_completion(), Some(SimTime(at + HOLD)));
     s.advance(SimTime(at + HOLD), &[]).unwrap();
-    assert!(s
-        .drain_observations()
-        .iter()
-        .any(|o| o.kind == "RefreshBandChanged" && o.at == SimTime(at)));
+    assert!(
+        s.drain_observations()
+            .iter()
+            .any(|o| o.kind == "RefreshBandChanged" && o.at == SimTime(at))
+    );
 }
 
 #[test]

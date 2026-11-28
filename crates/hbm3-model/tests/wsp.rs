@@ -162,7 +162,8 @@ fn write(s: &mut WspPinSession, at: u64, count: u8) {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         ))
         .unwrap();
@@ -274,7 +275,8 @@ fn physical_mbist_then_functional_reset_initialization_and_write_read_returns_to
                     value: 200 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         ))
         .unwrap();

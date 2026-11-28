@@ -85,7 +85,8 @@ fn pin_and_command_writes_confirm_the_same_logical_operation_facts() {
                             value: 100 + u32::from(lane) * 100 + u32::from(index),
                             known_mask: u32::MAX,
                             ..Default::default()
-                        }, raw: None,
+                        },
+                        raw: None,
                     });
             }
         }
@@ -1114,7 +1115,10 @@ fn physical_write_samples_bind_hold_confirmation_to_the_same_beat_obligation() {
                         .min()
                         .unwrap();
                     assert!(earliest <= own);
-                    assert!(s.next_completion().is_some_and(|t| t <= earliest), "at {at}");
+                    assert!(
+                        s.next_completion().is_some_and(|t| t <= earliest),
+                        "at {at}"
+                    );
                 }
                 PhysicalSampleState::WaitingForEdge => {
                     assert!(at < sample.window.at.0);
@@ -1453,7 +1457,11 @@ mod write_input {
         let mut out = BTreeMap::<u64, Vec<PinDrive>>::new();
         for (at, drives) in events(false, false) {
             for d in drives {
-                let t = if d.pin.starts_with("DQ") { at + shift } else { at };
+                let t = if d.pin.starts_with("DQ") {
+                    at + shift
+                } else {
+                    at
+                };
                 out.entry(t).or_default().push(d);
             }
         }
@@ -1471,7 +1479,12 @@ mod write_input {
     }
     #[test]
     fn twdqs2dq_i_is_checked_against_table_92() {
-        for (value, ok) in [(149_999, false), (150_000, true), (900_000, true), (900_001, false)] {
+        for (value, ok) in [
+            (149_999, false),
+            (150_000, true),
+            (900_000, true),
+            (900_001, false),
+        ] {
             let mut c: Config =
                 serde_json::from_str(include_str!("../../../profiles/synthetic.json")).unwrap();
             c.write_input.as_mut().unwrap().wdqs2dq_i.value = value;
@@ -1501,7 +1514,10 @@ mod write_input {
         run(&mut s, shifted(900_000 - 105_000)).unwrap();
         for pc in 0..2 {
             for (i, beat) in s.read_memory(address(pc)).into_iter().enumerate() {
-                assert_eq!((beat.value, beat.known_mask), (100 * (pc as u32 + 1) + i as u32, u32::MAX));
+                assert_eq!(
+                    (beat.value, beat.known_mask),
+                    (100 * (pc as u32 + 1) + i as u32, u32::MAX)
+                );
             }
         }
         // The edge-aligned waveform instead latches the level driven
@@ -1556,15 +1572,23 @@ mod write_input {
         let latch = 17 * CK + 150_000;
         let lead = 17 * CK - 20_000 + 1;
         let rise = latch - HALF_DIVW;
-        for (fall, ok) in [(rise + DIPW, true), (rise + DIPW - 1, false), (latch + HALF_DIVW, false)] {
+        for (fall, ok) in [
+            (rise + DIPW, true),
+            (rise + DIPW - 1, false),
+            (latch + HALF_DIVW, false),
+        ] {
             let (result, a, s) = beat0(&[(lead, false), (rise, true), (fall, false)]);
             assert_eq!(result.is_ok(), ok, "width {}: {result:?}", fall - rise);
             if !ok {
                 let state = s.inspect_core();
                 let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
                 let fault = plan.obligations[0].failure.as_ref().unwrap();
-                assert!(fault.sampling.iter().any(|r| r.pin == "DQ2"
-                    && r.faults.iter().any(|f| matches!(f, SampleFault::PulseWidth { .. }))));
+                assert!(fault.sampling.iter().any(|r| {
+                    r.pin == "DQ2"
+                        && r.faults
+                            .iter()
+                            .any(|f| matches!(f, SampleFault::PulseWidth { .. }))
+                }));
                 assert_eq!(s.read_memory(a)[0].known_mask, !4);
             }
         }
@@ -1661,26 +1685,52 @@ mod write_input {
         let latch = 17 * CK + 7 * UI + 150_000;
         let rise = latch - HALF_DIVW;
         e.entry(rise).or_default().push(drive("DQ2".into(), true));
-        e.entry(rise + DIPW - 1).or_default().push(drive("DQ2".into(), false));
+        e.entry(rise + DIPW - 1)
+            .or_default()
+            .push(drive("DQ2".into(), false));
         assert!(run(&mut s, e).is_err());
         let state = s.inspect_core();
         let plan = state.operations.iter().find(|p| p.address.pc == 0).unwrap();
         assert!(plan.scheduled_close.is_some());
         for (i, beat) in plan.obligations.iter().enumerate() {
-            assert_eq!(matches!(beat.status, Status::Failed { .. }), i == 7, "beat {i}");
+            assert_eq!(
+                matches!(beat.status, Status::Failed { .. }),
+                i == 7,
+                "beat {i}"
+            );
         }
         let fault = plan.obligations[7].failure.as_ref().unwrap();
-        assert!(fault.sampling.iter().all(|r| r.pin == "DQ2"
-            && r.faults.iter().all(|f| matches!(f, SampleFault::PulseWidth { .. }))));
-        for key in [FactKey::DataEnd, FactKey::AutoPrechargeStart, FactKey::AutoPrechargeDone] {
-            assert!(matches!(plan.fact(key).status, Status::Failed { .. }), "{key:?}");
+        assert!(fault.sampling.iter().all(|r| {
+            r.pin == "DQ2"
+                && r.faults
+                    .iter()
+                    .all(|f| matches!(f, SampleFault::PulseWidth { .. }))
+        }));
+        for key in [
+            FactKey::DataEnd,
+            FactKey::AutoPrechargeStart,
+            FactKey::AutoPrechargeDone,
+        ] {
+            assert!(
+                matches!(plan.fact(key).status, Status::Failed { .. }),
+                "{key:?}"
+            );
         }
         let beats = s.read_memory(address(0));
         assert!(beats[..7].iter().all(|b| b.known_mask == u32::MAX));
         assert_eq!(beats[7].known_mask, !4);
-        assert!(!s.drain_observations().iter().any(|o| o.kind == "AutoPrechargeStarted"));
+        assert!(
+            !s.drain_observations()
+                .iter()
+                .any(|o| o.kind == "AutoPrechargeStarted")
+        );
         let other = state.operations.iter().find(|p| p.address.pc == 1).unwrap();
-        assert!(other.obligations.iter().all(|b| !matches!(b.status, Status::Failed { .. })));
+        assert!(
+            other
+                .obligations
+                .iter()
+                .all(|b| !matches!(b.status, Status::Failed { .. }))
+        );
     }
     #[test]
     fn snapshots_between_edge_latch_and_confirmation_resume_like_the_continuous_run() {
@@ -1786,11 +1836,15 @@ mod read_window {
                     .iter()
                     .filter(|(p, s)| *p == pc && s.at.0 > edge && s.at.0 < edge + QH)
                 {
-                    let held = sample_dword(std::array::from_fn(|i| &inside.pins[&format!("DQ{i}")]));
+                    let held =
+                        sample_dword(std::array::from_fn(|i| &inside.pins[&format!("DQ{i}")]));
                     assert_eq!((held.value, held.known_mask), (value, u32::MAX));
                 }
                 let invalid = pins(&snapshots, pc, edge + QH);
-                assert!((0..32).all(|i| bit(&invalid, i) == Logic::X), "PC{pc} beat {beat}");
+                assert!(
+                    (0..32).all(|i| bit(&invalid, i) == Logic::X),
+                    "PC{pc} beat {beat}"
+                );
                 assert_eq!(invalid["DBI0"].value, Logic::Z);
             }
             // After the last beat the lanes stay X until the release.
@@ -1861,12 +1915,7 @@ mod read_window {
         assert_eq!(bit(&t0, 0), Logic::X);
     }
     /// Events in (from, to] with the session's own wakeups in between.
-    fn step(
-        s: &mut ActPinSession,
-        e: &BTreeMap<u64, Vec<PinDrive>>,
-        from: Option<u64>,
-        to: u64,
-    ) {
+    fn step(s: &mut ActPinSession, e: &BTreeMap<u64, Vec<PinDrive>>, from: Option<u64>, to: u64) {
         let first = from.map_or(0, |f| f + 1);
         for (at, d) in e.range(first..=to) {
             while let Some(t) = s.next_completion().filter(|t| t.0 < *at) {
@@ -1950,7 +1999,13 @@ mod read_window {
             let strobes: BTreeMap<u64, Vec<PinDrive>> = e
                 .range(reset + 1..)
                 .map(|(at, d)| {
-                    (*at, d.iter().filter(|d| d.pin.starts_with("WDQS")).cloned().collect())
+                    (
+                        *at,
+                        d.iter()
+                            .filter(|d| d.pin.starts_with("WDQS"))
+                            .cloned()
+                            .collect(),
+                    )
                 })
                 .collect();
             let end = *strobes.keys().last().unwrap() + 4 * CK;
@@ -1962,7 +2017,9 @@ mod read_window {
                 if snapshot.at.0 >= reset {
                     checked += 1;
                     for i in 0..32 {
-                        let device = snapshot.pins[&format!("DQ{i}")].drivers.get(&Driver::Device);
+                        let device = snapshot.pins[&format!("DQ{i}")]
+                            .drivers
+                            .get(&Driver::Device);
                         assert!(
                             device.is_none_or(|v| *v == Logic::X),
                             "restore {restore}: PC{pc} DQ{i} {device:?} at {}",
@@ -1975,4 +2032,3 @@ mod read_window {
         }
     }
 }
-

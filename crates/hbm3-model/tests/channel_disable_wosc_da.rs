@@ -21,11 +21,7 @@ const OPEN: u64 = RELEASE + 4_000_000 * NS;
 const PERIOD: u64 = 10_000;
 const SNAP: &str = "synthetic-l6";
 fn bit(v: bool) -> Logic {
-    if v {
-        Logic::One
-    } else {
-        Logic::Zero
-    }
+    if v { Logic::One } else { Logic::Zero }
 }
 fn bits(v: u64, n: usize) -> Vec<Logic> {
     (0..n).map(|i| bit(v & (1 << i) != 0)).collect()
@@ -637,27 +633,24 @@ fn try_pin_mrs(stack: &mut PinStack, channel: u8, base: u64, value: bool) -> Res
                     .map(|(i, b)| d(format!("C{i}"), bit(b))),
             )
             .collect();
-        stack
-            .advance(PinStackStep {
-                at: SimTime(at - 20_000),
-                channels: BTreeMap::from([(channel, drives)]),
-                ..Default::default()
-            })?;
-        stack
-            .advance(PinStackStep {
-                at: SimTime(at),
-                channels: BTreeMap::from([(
-                    channel,
-                    vec![d("CK_t", bit(half % 2 == 0)), d("CK_c", bit(half % 2 != 0))],
-                )]),
-                ..Default::default()
-            })?;
-    }
-    stack
-        .advance(PinStackStep {
-            at: SimTime(base + 3 * NS / 2 + 10_000),
+        stack.advance(PinStackStep {
+            at: SimTime(at - 20_000),
+            channels: BTreeMap::from([(channel, drives)]),
             ..Default::default()
-        })
+        })?;
+        stack.advance(PinStackStep {
+            at: SimTime(at),
+            channels: BTreeMap::from([(
+                channel,
+                vec![d("CK_t", bit(half % 2 == 0)), d("CK_c", bit(half % 2 != 0))],
+            )]),
+            ..Default::default()
+        })?;
+    }
+    stack.advance(PinStackStep {
+        at: SimTime(base + 3 * NS / 2 + 10_000),
+        ..Default::default()
+    })
 }
 fn ready_session(channel: u8) -> ActPinSession {
     ActPinSession::with_columns(
@@ -1436,7 +1429,10 @@ fn figure7_floating_release_cannot_start_the_mission_path() {
     // The same floating release without a disable is not a tINIT2 release:
     // the first PDE/CNOP of the normal sequence is refused.
     let mut p = floating_physical();
-    p.at(p.t + NS, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]);
+    p.at(
+        p.t + NS,
+        vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)],
+    );
     let pde = [
         d("R0", Logic::Zero),
         d("R1", Logic::One),
@@ -1488,7 +1484,12 @@ fn figure7_floating_release_cannot_start_the_mission_path() {
             action: InitAction::FunctionalReset { wrst_low: false },
         },
     );
-    c.send(OPEN + NS, Command::Initialize { action: InitAction::ClockStatic });
+    c.send(
+        OPEN + NS,
+        Command::Initialize {
+            action: InitAction::ClockStatic,
+        },
+    );
     c.send(
         OPEN + 2_000 * NS,
         Command::Initialize {
@@ -1535,7 +1536,13 @@ fn tchdis_keeps_buffers_on_until_the_declared_maximum() {
     c.channel_disable.as_mut().unwrap().buffer_disable = Some(Parameter {
         value: chdis,
         unit: Unit::Fs,
-        evidence: c.channel_disable.as_ref().unwrap().all_channels.clone().unwrap(),
+        evidence: c
+            .channel_disable
+            .as_ref()
+            .unwrap()
+            .all_channels
+            .clone()
+            .unwrap(),
     });
     let mut p = Physical::with_session(session_with(c));
     p.load(0x14);
@@ -1550,10 +1557,18 @@ fn tchdis_keeps_buffers_on_until_the_declared_maximum() {
         // The destructive CHANNEL_DISABLE load left the interface
         // undefined (X), but still driven until tCHDIS.
         for pin in ["RDQS_t", "RDQS_c", "DERR"] {
-            assert_ne!(device_level(&log, pc, pin, u + chdis - 1), Logic::Z, "pc{pc}/{pin}");
+            assert_ne!(
+                device_level(&log, pc, pin, u + chdis - 1),
+                Logic::Z,
+                "pc{pc}/{pin}"
+            );
         }
         for pin in ["RDQS_t", "RDQS_c", "DERR", "DQ0"] {
-            assert_eq!(device_level(&log, pc, pin, u + chdis), Logic::Z, "pc{pc}/{pin}");
+            assert_eq!(
+                device_level(&log, pc, pin, u + chdis),
+                Logic::Z,
+                "pc{pc}/{pin}"
+            );
         }
     }
     // Before tCHDIS the receivers still see the host; after, only the
@@ -1567,7 +1582,13 @@ fn tchdis_snapshot_inside_the_window_turns_the_buffers_off_on_time() {
     c.channel_disable.as_mut().unwrap().buffer_disable = Some(Parameter {
         value: chdis,
         unit: Unit::Fs,
-        evidence: c.channel_disable.as_ref().unwrap().all_channels.clone().unwrap(),
+        evidence: c
+            .channel_disable
+            .as_ref()
+            .unwrap()
+            .all_channels
+            .clone()
+            .unwrap(),
     });
     let mut p = Physical::with_session(session_with(c));
     p.load(0x14);
@@ -1602,14 +1623,23 @@ fn reenable_before_tchdis_cancels_the_pending_buffer_off() {
     c.channel_disable.as_mut().unwrap().buffer_disable = Some(Parameter {
         value: chdis,
         unit: Unit::Fs,
-        evidence: c.channel_disable.as_ref().unwrap().all_channels.clone().unwrap(),
+        evidence: c
+            .channel_disable
+            .as_ref()
+            .unwrap()
+            .all_channels
+            .clone()
+            .unwrap(),
     });
     let mut p = Physical::with_session(session_with(c));
     p.load(0x14);
     p.shift(&[Logic::One]);
     let u = p.cycle(false, None, false, true) + 10 * NS;
     p.cycle(false, None, false, false);
-    p.at(p.t + NS, vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)]);
+    p.at(
+        p.t + NS,
+        vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)],
+    );
     p.at(p.t + NS, vec![]);
     assert!(!p.s.inspect_core().test_port.disabled);
     p.s.drain_read_pins();
@@ -1637,9 +1667,18 @@ fn reenabled_receivers_see_the_level_held_during_disable() {
     p.cycle(false, None, false, false);
     assert!(p.s.inspect_core().test_port.disabled);
     // Dropped by the off buffers, but held by the host.
-    p.at(p.t + NS, vec![d("CK_t", Logic::One), d("CK_c", Logic::Zero)]);
-    p.at(p.t + NS, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)]);
-    p.at(p.t + NS, vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)]);
+    p.at(
+        p.t + NS,
+        vec![d("CK_t", Logic::One), d("CK_c", Logic::Zero)],
+    );
+    p.at(
+        p.t + NS,
+        vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)],
+    );
+    p.at(
+        p.t + NS,
+        vec![d("RESET_n", Logic::Zero), d("WRST_n", Logic::Zero)],
+    );
     p.at(p.t + NS, vec![]);
     assert!(!p.s.inspect_core().test_port.disabled);
     let release = p.t + 2_000 * NS;
@@ -1695,14 +1734,22 @@ fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
     let port = stack.channel(0).unwrap().inspect_core().test_port;
     // A valid level, but which one the standard leaves open: not certified.
     assert_eq!(stack.wso(0), Logic::X);
-    assert_eq!(stack.wso(3), Logic::Zero, "an unavailable channel stays LOW");
+    assert_eq!(
+        stack.wso(3),
+        Logic::Zero,
+        "an unavailable channel stays LOW"
+    );
     assert_eq!(stack.temp(), [Logic::X, Logic::X]);
     assert_eq!(stack.cattrip(), Logic::X);
     // WSP activity is Don't Care: no sampling, no violation, no effect.
     for (i, level) in [Logic::One, Logic::X, Logic::Zero].into_iter().enumerate() {
         let at = 2 * NS + i as u64 * 300_000;
-        shared_at(&mut stack, at, vec![d("WRCK", level), d("SelectWIR", level), d("WRST_n", level)])
-            .unwrap();
+        shared_at(
+            &mut stack,
+            at,
+            vec![d("WRCK", level), d("SelectWIR", level), d("WRST_n", level)],
+        )
+        .unwrap();
     }
     // WRST_n HIGH is held but not seen: the wrapper stays in reset.
     shared_at(&mut stack, 2 * NS + 900_000, vec![d("WRST_n", Logic::One)]).unwrap();
@@ -1720,7 +1767,10 @@ fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
     shared_at(&mut mrs, 200 * NS, vec![d("DA0", Logic::Z)]).unwrap();
     assert!(!mrs.da_selected());
     let err = try_pin_mrs(&mut mrs, 0, 210 * NS, true).unwrap_err();
-    assert!(err.contains("DA test port requires external RESET_n"), "{err}");
+    assert!(
+        err.contains("DA test port requires external RESET_n"),
+        "{err}"
+    );
     // A RESET_n LOW inside the session does not satisfy the exit
     // obligation: the exit sets the lock again.
     shared_at(&mut stack, 4 * NS, vec![d("RESET_n", Logic::Zero)]).unwrap();
@@ -1735,7 +1785,14 @@ fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
     // The wrapper receivers return at the held WRST_n HIGH.
     // DA[39:1] are ignored again while DA0 is LOW.
     shared_at(&mut stack, exit + NS, vec![d("DA39", Logic::One)]).unwrap();
-    assert!(!stack.channel(0).unwrap().inspect_core().test_port.reset_asserted);
+    assert!(
+        !stack
+            .channel(0)
+            .unwrap()
+            .inspect_core()
+            .test_port
+            .reset_asserted
+    );
     assert_eq!(stack.da_lock(), Some(&lock));
     shared_at(&mut stack, exit + 2 * NS, vec![d("RESET_n", Logic::Zero)]).unwrap();
     assert!(stack.da_lock().is_none());
@@ -1753,7 +1810,10 @@ fn da_enable_needs_stable_power_and_tinit1() {
             .advance(PinStackStep {
                 at: SimTime(0),
                 shared: ds,
-                channels: BTreeMap::from([(0, vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)])]),
+                channels: BTreeMap::from([(
+                    0,
+                    vec![d("CK_t", Logic::Zero), d("CK_c", Logic::One)],
+                )]),
                 power_stable: true,
                 ..Default::default()
             })
@@ -1792,8 +1852,9 @@ fn pin_stack_power_off_clears_lockout_da_session_and_pending_work() {
         s.channel(0).unwrap().inspect_core().initialization,
         hbm3_model::lifecycle::InitState::Unpowered
     );
-    assert!(s.facts().iter().any(|f| f.at == SimTime(off)
-        && matches!(f.event, StackFactEvent::Power { stable: false })));
+    assert!(s.facts().iter().any(
+        |f| f.at == SimTime(off) && matches!(f.event, StackFactEvent::Power { stable: false })
+    ));
     let restored = PinStack::from_snapshot_bytes(&s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
     let mut branches = [s, restored];
     let on = off + NS;
@@ -1813,7 +1874,10 @@ fn pin_stack_power_off_clears_lockout_da_session_and_pending_work() {
         assert!(b.da_selected(), "the lockout ended with the power");
     }
     let [a, b] = branches;
-    assert_eq!(a.channel(0).unwrap().inspect_core(), b.channel(0).unwrap().inspect_core());
+    assert_eq!(
+        a.channel(0).unwrap().inspect_core(),
+        b.channel(0).unwrap().inspect_core()
+    );
     // The host held CK static through the power cycle without re-driving
     // it: the released reset is a static-CK (tINIT2) release, so the
     // initial PDE/CNOP is accepted (a floating CK would be Figure 7).

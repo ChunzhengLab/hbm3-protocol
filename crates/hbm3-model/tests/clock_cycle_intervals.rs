@@ -127,7 +127,12 @@ fn power_down_stop_pauses_cycle_intervals_while_time_intervals_elapse() {
     // Executing the PRE at the boundary is accepted; one edge earlier is not.
     let mut early = s.clone();
     issue(&mut early, before, "pre-early", pre(0));
-    assert!(early.run_until(SimTime(before)).unwrap_err().contains("Ppd"));
+    assert!(
+        early
+            .run_until(SimTime(before))
+            .unwrap_err()
+            .contains("Ppd")
+    );
     issue(&mut s, earliest, "pre1", pre(0));
     s.run_until(SimTime(earliest)).unwrap();
 }
@@ -440,8 +445,24 @@ fn an_auto_precharge_cut_short_by_a_ck_stop_is_uncertified_until_a_full_count() 
         let mut c = c.clone();
         c.auto_precharge.as_mut().unwrap().ras_cycles = ras;
         let mut s = Simulator::new(c.validate().unwrap());
-        issue(&mut s, 2 * NS, "act", Command::Activate { bank: bank(0, 0), row: 1 });
-        issue(&mut s, 13 * NS, "rda", Command::ReadAuto { bank: bank(0, 0), column: 0 });
+        issue(
+            &mut s,
+            2 * NS,
+            "act",
+            Command::Activate {
+                bank: bank(0, 0),
+                row: 1,
+            },
+        );
+        issue(
+            &mut s,
+            13 * NS,
+            "rda",
+            Command::ReadAuto {
+                bank: bank(0, 0),
+                column: 0,
+            },
+        );
         issue(&mut s, 23 * NS, "pde", Command::PowerDownEnter);
         if stop {
             s.stop_clock(SimTime(34 * NS)).unwrap();
@@ -453,30 +474,47 @@ fn an_auto_precharge_cut_short_by_a_ck_stop_is_uncertified_until_a_full_count() 
         s
     };
     let build = |stop: bool| build_with(stop, 63);
-    let act = |b: u8| Command::Activate { bank: bank(0, b), row: 2 };
+    let act = |b: u8| Command::Activate {
+        bank: bank(0, b),
+        row: 2,
+    };
     let s = build(true);
-    assert_eq!(gate(&decide(&s, 100 * NS, act(0))), Some(DecisionStatus::Indeterminate));
-    assert_eq!(gate(&decide(&s, 122 * NS, act(0))), Some(DecisionStatus::Indeterminate));
+    assert_eq!(
+        gate(&decide(&s, 100 * NS, act(0))),
+        Some(DecisionStatus::Indeterminate)
+    );
+    assert_eq!(
+        gate(&decide(&s, 122 * NS, act(0))),
+        Some(DecisionStatus::Indeterminate)
+    );
     assert_eq!(gate(&decide(&s, 123 * NS, act(0))), None);
     assert_eq!(gate(&decide(&s, 100 * NS, act(1))), None);
     assert_eq!(
         gate(&decide(&s, 100 * NS, Command::RefreshAll { pc: 0 })),
         Some(DecisionStatus::Indeterminate)
     );
-    assert_eq!(gate(&decide(&s, 100 * NS, Command::RefreshAll { pc: 1 })), None);
+    assert_eq!(
+        gate(&decide(&s, 100 * NS, Command::RefreshAll { pc: 1 })),
+        None
+    );
     // Executing it stops as Indeterminate, not as a host violation.
     let mut run = s.clone();
     issue(&mut run, 100 * NS, "act2", act(0));
     let err = run.run_until(SimTime(102 * NS)).unwrap_err();
     assert!(err.contains("CK stop"), "{err}");
     // A snapshot keeps the window.
-    let restored =
-        Simulator::from_snapshot_bytes(&s.snapshot_bytes("ap").unwrap(), "ap").unwrap();
-    assert_eq!(gate(&decide(&restored, 122 * NS, act(0))), Some(DecisionStatus::Indeterminate));
+    let restored = Simulator::from_snapshot_bytes(&s.snapshot_bytes("ap").unwrap(), "ap").unwrap();
+    assert_eq!(
+        gate(&decide(&restored, 122 * NS, act(0))),
+        Some(DecisionStatus::Indeterminate)
+    );
     // Without the stop the AP completes as planned (66 + 10 ns).
     let free = build(false);
     assert_eq!(gate(&decide(&free, 100 * NS, act(0))), None);
-    assert_eq!(decide(&free, 100 * NS, act(0)).status, DecisionStatus::Allowed);
+    assert_eq!(
+        decide(&free, 100 * NS, act(0)).status,
+        DecisionStatus::Allowed
+    );
     // A functional reset cancels the record with everything else.
     let mut reset = s.clone();
     issue(

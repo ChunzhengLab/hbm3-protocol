@@ -17,13 +17,20 @@ pub(crate) enum ResetSource {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InitAction {
-    PowerStable { reset_low: bool, wrst_low: bool },
-    FunctionalReset { wrst_low: bool },
+    PowerStable {
+        reset_low: bool,
+        wrst_low: bool,
+    },
+    FunctionalReset {
+        wrst_low: bool,
+    },
     ClockStatic,
     ReleaseReset,
     DrivePdeCnop,
     StartClock,
-    ExitPowerDown { wdqs_static: bool },
+    ExitPowerDown {
+        wdqs_static: bool,
+    },
     Complete,
     ClockUnstable,
     /// CK_t and CK_c both High-Z while reset is held (Figure 7 note 1).

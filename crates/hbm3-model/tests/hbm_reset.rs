@@ -399,7 +399,8 @@ fn mbist_then_hbm_reset_initialization_and_write_read_survive_snapshot() {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();
@@ -480,7 +481,8 @@ fn hbm_reset_cancels_only_pending_write_obligations_and_preserves_confirmed_hist
                 value: 123,
                 known_mask: u32::MAX,
                 ..Default::default()
-            }, raw: None,
+            },
+            raw: None,
         }],
     })
     .unwrap();

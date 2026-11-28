@@ -2,9 +2,7 @@
 //! parameters of the pin path: tIS/tIH bound each CA sample and tCIPW the
 //! narrowest CA level. Values are synthetic. The pin file header or the
 //! constructor may restate tIS/tIH but never override them.
-use hbm3_model::{
-    act_pin_session::ActPinSession, config::Config, types::SimDuration,
-};
+use hbm3_model::{act_pin_session::ActPinSession, config::Config, types::SimDuration};
 fn config() -> Config {
     serde_json::from_str(include_str!("../../../profiles/synthetic-pin-power.json")).unwrap()
 }
@@ -88,7 +86,10 @@ mod window {
         first.extend((0..8).map(|i| level(&format!("C{i}"), true)));
         first.extend([level("ARFU", false), level("APAR", false)]);
         first.extend(["CK"].iter().flat_map(|p| {
-            [level(&format!("{p}_t"), false), level(&format!("{p}_c"), true)]
+            [
+                level(&format!("{p}_t"), false),
+                level(&format!("{p}_c"), true),
+            ]
         }));
         e.insert(0, first);
         for k in 0..edges {
@@ -133,12 +134,19 @@ mod window {
             for k in [4, 5] {
                 let setup = -(TIS as i64);
                 let hold = TIH as i64;
-                for (offset, ok) in [(setup, true), (setup + 1, false), (hold, true), (hold - 1, false)] {
+                for (offset, ok) in [
+                    (setup, true),
+                    (setup + 1, false),
+                    (hold, true),
+                    (hold - 1, false),
+                ] {
                     let (result, _) = run(with_change(pin, k, offset));
                     match (ok, result) {
                         (true, Ok(())) => {}
                         (false, Err(e)) => assert!(e.contains(&format!("{what} sample")), "{e}"),
-                        (ok, r) => panic!("{pin} edge {k} offset {offset}: expected ok={ok}, got {r:?}"),
+                        (ok, r) => {
+                            panic!("{pin} edge {k} offset {offset}: expected ok={ok}, got {r:?}")
+                        }
                     }
                 }
             }
@@ -150,22 +158,39 @@ mod window {
     fn power_down(exit: u64, lead: u64) -> Events {
         let mut e = base(exit + 20);
         // Low power also holds both WDQS static LOW/HIGH (Tables 40/41).
-        e.get_mut(&0).unwrap().extend(["WDQS0", "WDQS1"].iter().flat_map(|p| {
-            [level(&format!("{p}_t"), false), level(&format!("{p}_c"), true)]
-        }));
+        e.get_mut(&0)
+            .unwrap()
+            .extend(["WDQS0", "WDQS1"].iter().flat_map(|p| {
+                [
+                    level(&format!("{p}_t"), false),
+                    level(&format!("{p}_c"), true),
+                ]
+            }));
         let edge = |k: u64| NS + k * NS / 2;
-        let mut entry: Vec<_> = (0..10).map(|i| level(&format!("R{i}"), !matches!(i, 0 | 2))).collect();
+        let mut entry: Vec<_> = (0..10)
+            .map(|i| level(&format!("R{i}"), !matches!(i, 0 | 2)))
+            .collect();
         entry.push(level("APAR", false));
         e.entry(edge(0) - 100_000).or_default().extend(entry);
         let mut idle: Vec<_> = (1..10)
-            .map(|i| PinDrive { pin: format!("R{i}"), driver: Driver::Controller, value: Logic::X })
+            .map(|i| PinDrive {
+                pin: format!("R{i}"),
+                driver: Driver::Controller,
+                value: Logic::X,
+            })
             .collect();
-        idle.extend((0..8).map(|i| PinDrive { pin: format!("C{i}"), driver: Driver::Controller, value: Logic::X }));
+        idle.extend((0..8).map(|i| PinDrive {
+            pin: format!("C{i}"),
+            driver: Driver::Controller,
+            value: Logic::X,
+        }));
         e.entry(edge(22) - 100_000).or_default().extend(idle);
         let mut back: Vec<_> = (1..10).map(|i| level(&format!("R{i}"), true)).collect();
         back.extend((0..8).map(|i| level(&format!("C{i}"), true)));
         e.entry(edge(exit) - 100_000).or_default().extend(back);
-        e.entry(edge(exit) - lead).or_default().push(level("R0", true));
+        e.entry(edge(exit) - lead)
+            .or_default()
+            .push(level("R0", true));
         e
     }
     #[test]
@@ -235,8 +260,12 @@ mod window {
     fn pulse(from: i64, to: i64) -> Events {
         let mut e = base(16);
         let edge = NS + 4 * NS / 2;
-        e.entry(edge.checked_add_signed(from).unwrap()).or_default().push(level("R5", false));
-        e.entry(edge.checked_add_signed(to).unwrap()).or_default().push(level("R5", true));
+        e.entry(edge.checked_add_signed(from).unwrap())
+            .or_default()
+            .push(level("R5", false));
+        e.entry(edge.checked_add_signed(to).unwrap())
+            .or_default()
+            .push(level("R5", true));
         e
     }
     #[test]
@@ -269,7 +298,8 @@ mod window {
         let mut s = session(super::wide_pulse(super::config_plain()), TIS, TIH).unwrap();
         drive(&mut s, before).unwrap();
         let mut restored =
-            ActPinSession::from_snapshot_bytes(&s.snapshot_bytes("tcipw").unwrap(), "tcipw").unwrap();
+            ActPinSession::from_snapshot_bytes(&s.snapshot_bytes("tcipw").unwrap(), "tcipw")
+                .unwrap();
         let continuous = drive(&mut s, after.clone()).unwrap_err();
         assert_eq!(drive(&mut restored, after).unwrap_err(), continuous);
     }
@@ -279,9 +309,13 @@ mod window {
         // waits for C5's tCIPW and both decode as RNOP/CNOP on time.
         let mut e = base(16);
         let edge = NS + 4 * NS / 2;
-        e.entry(edge - 300_000).or_default().push(level("R5", false));
+        e.entry(edge - 300_000)
+            .or_default()
+            .push(level("R5", false));
         e.entry(edge - TIS).or_default().push(level("C5", false));
-        e.entry(edge - TIS + TCIPW).or_default().push(level("C5", true));
+        e.entry(edge - TIS + TCIPW)
+            .or_default()
+            .push(level("C5", true));
         run_wide(e).unwrap();
     }
     #[test]
@@ -298,11 +332,15 @@ mod window {
         let mut start = e.remove(&0).unwrap();
         start.push(level("RESET_n", true));
         e.insert(0, start);
-        e.entry(edge + 20_000).or_default().push(level("RESET_n", false));
+        e.entry(edge + 20_000)
+            .or_default()
+            .push(level("RESET_n", false));
         let mut s = session(c.clone(), TIS, TIH).unwrap();
         drive(&mut s, e.clone()).unwrap();
         // Without the reset the same waveform fails.
-        e.get_mut(&(edge + 20_000)).unwrap().retain(|d| d.pin != "RESET_n");
+        e.get_mut(&(edge + 20_000))
+            .unwrap()
+            .retain(|d| d.pin != "RESET_n");
         let mut s = session(c, TIS, TIH).unwrap();
         assert!(drive(&mut s, e).is_err());
     }
@@ -315,7 +353,9 @@ mod window {
             result.unwrap();
             let reports = s.drain_ca_reports();
             assert_eq!(
-                reports.iter().any(|r| r.invalid_apar && r.cycle == SimTime(NS + 2 * NS)),
+                reports
+                    .iter()
+                    .any(|r| r.invalid_apar && r.cycle == SimTime(NS + 2 * NS)),
                 invalid,
                 "{offset}: {reports:?}"
             );

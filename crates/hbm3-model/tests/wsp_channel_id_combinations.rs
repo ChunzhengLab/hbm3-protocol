@@ -244,7 +244,11 @@ fn assert_default_outputs(l: &Log, at: u64) {
     }
 }
 fn restored(s: &ActPinSession) -> ActPinSession {
-    ActPinSession::from_snapshot_bytes(&s.snapshot_bytes("wsp-channel-id").unwrap(), "wsp-channel-id").unwrap()
+    ActPinSession::from_snapshot_bytes(
+        &s.snapshot_bytes("wsp-channel-id").unwrap(),
+        "wsp-channel-id",
+    )
+    .unwrap()
 }
 fn assert_same(a: &mut ActPinSession, b: &mut ActPinSession, la: &Log, lb: &Log) {
     assert_eq!(a.inspect_core(), b.inspect_core());

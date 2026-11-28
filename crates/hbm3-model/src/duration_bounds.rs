@@ -49,7 +49,10 @@ impl DurationBound {
         self.deadline = limit.map(|limit| {
             let left = u128::from(limit).saturating_sub(self.progress);
             let steps = left.div_ceil(u128::from(self.rate));
-            SimTime(self.anchor.saturating_add(u64::try_from(steps).unwrap_or(u64::MAX)))
+            SimTime(
+                self.anchor
+                    .saturating_add(u64::try_from(steps).unwrap_or(u64::MAX)),
+            )
         });
     }
 }
@@ -107,7 +110,12 @@ impl DurationBounds {
     }
     /// A Table 44 rate change at `at`: open bounds keep their progress and
     /// accrue at the new rate. Returns the moved bounds for rescheduling.
-    pub(crate) fn set_rate(&mut self, at: u64, rate: u64, limit: Option<u64>) -> Vec<DurationBound> {
+    pub(crate) fn set_rate(
+        &mut self,
+        at: u64,
+        rate: u64,
+        limit: Option<u64>,
+    ) -> Vec<DurationBound> {
         for bound in &mut self.open {
             bound.settle(at);
             bound.rate = rate.max(1);
@@ -124,13 +132,18 @@ mod tests {
     fn deadline_is_inclusive_and_rate_changes_keep_progress() {
         let mut b = DurationBounds::default();
         // 9 x tREFI = 90 fs at rate 1 from t = 10: deadline 100.
-        let bound = b.start(BoundKind::PowerDown, "pde", 10, 1, Some(90)).unwrap();
+        let bound = b
+            .start(BoundKind::PowerDown, "pde", 10, 1, Some(90))
+            .unwrap();
         assert_eq!(bound.deadline, Some(SimTime(100)));
         assert!(b.end(BoundKind::PowerDown, 100).is_none());
-        b.start(BoundKind::PowerDown, "pde", 10, 1, Some(90)).unwrap();
+        b.start(BoundKind::PowerDown, "pde", 10, 1, Some(90))
+            .unwrap();
         assert!(b.end(BoundKind::PowerDown, 101).is_some());
         // Half the limit at rate 1, then rate 2: 45 left at 2 per fs.
-        let bound = b.start(BoundKind::PowerDown, "pde", 0, 1, Some(90)).unwrap();
+        let bound = b
+            .start(BoundKind::PowerDown, "pde", 0, 1, Some(90))
+            .unwrap();
         let moved = b.set_rate(45, 2, Some(90));
         assert_eq!(moved[0].deadline, Some(SimTime(68)));
         assert!(b.due(bound.id, 68).is_none());

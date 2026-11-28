@@ -104,13 +104,21 @@ impl Simulator {
             && modes
                 .as_ref()
                 .and_then(|p| p.registers.as_ref())
-                .is_some_and(|r| r.read(7).ok().flatten().is_some_and(crate::loopback::enabled))
+                .is_some_and(|r| {
+                    r.read(7)
+                        .ok()
+                        .flatten()
+                        .is_some_and(crate::loopback::enabled)
+                })
         {
             decision.blockers.push(Blocker {
                 facts: vec![],
                 status: S::NeedsAction,
                 scope: Scope::Channel,
-                rule: RuleRef::new("AWORD and DWORD MISR modes exclusive", "JESD238B.01 section 6.8.2 a"),
+                rule: RuleRef::new(
+                    "AWORD and DWORD MISR modes exclusive",
+                    "JESD238B.01 section 6.8.2 a",
+                ),
                 at: SimTime(at),
                 conditional_earliest_start: None,
                 evidence: Evidence::References(vec![Cause::Fact(self.test_port.evidence_ref())]),
@@ -225,7 +233,8 @@ impl Simulator {
         if let Some(rows) = &mut rows {
             interrupted.append(&mut rows.interrupted);
         }
-        let loopback = self.prepare_wrapper_loopback(at, &before_port, &port, event, &mut decision)?;
+        let loopback =
+            self.prepare_wrapper_loopback(at, &before_port, &port, event, &mut decision)?;
         let misc = self.prepare_wrapper_misc(at, &before_port, &port, event, &mut decision)?;
         if misc.disable {
             port.disabled = true;

@@ -154,7 +154,11 @@ fn offsets_profile_moves_read_outputs_in_vcd_and_replays_exactly() {
         .arg(&trace)
         .output()
         .unwrap();
-    assert!(replay.status.success(), "{}", String::from_utf8_lossy(&replay.stderr));
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
     let result: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
     assert_eq!(result["verified"], true);
     fs::remove_dir_all(dir).unwrap();
@@ -215,7 +219,8 @@ fn header_window_is_optional_and_must_match_the_profile_ca_input() {
             .collect()
     };
     let write = |h: &serde_json::Value, tag: &str| {
-        let path = std::env::temp_dir().join(format!("hbm3-header-{tag}-{}.jsonl", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("hbm3-header-{tag}-{}.jsonl", std::process::id()));
         fs::write(&path, format!("{h}\n{body}")).unwrap();
         path
     };
@@ -224,7 +229,11 @@ fn header_window_is_optional_and_must_match_the_profile_ca_input() {
     object.remove("hold_fs");
     let path = write(&header, "omitted");
     let omitted = run(&path, &[]);
-    assert!(omitted.status.success(), "{}", String::from_utf8_lossy(&omitted.stderr));
+    assert!(
+        omitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&omitted.stderr)
+    );
     assert_eq!(rows(&omitted), rows(&base));
     header["hold_fs"] = serde_json::json!(20000);
     let path = write(&header, "mismatch");

@@ -248,7 +248,8 @@ impl Core {
                     value: row + u32::from(i),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             });
             self.inputs.push(b.clone());
             self.s.enqueue_batch(b).unwrap();
@@ -632,12 +633,17 @@ fn repair_invalidation_timing_minus_one_exact_plus_one_fs() {
                 if delta < 0 && reset {
                     // WRST_n is asynchronous (Table 106 L12684): it resets
                     // the port, and the repair's outcome is unknown.
-                    c.s.enqueue_batch(batch(at, Command::TestPort { event })).unwrap();
+                    c.s.enqueue_batch(batch(at, Command::TestPort { event }))
+                        .unwrap();
                     assert!(c.s.run_until(SimTime(at)).is_err());
                     assert!(c.s.inspect().test_port.reset_asserted);
                     let rows = c.s.row_repair();
                     assert!(rows.pending.is_none());
-                    let unknown = if op == 8 { &rows.hard_unknown } else { &rows.soft_unknown };
+                    let unknown = if op == 8 {
+                        &rows.hard_unknown
+                    } else {
+                        &rows.soft_unknown
+                    };
                     assert_eq!(unknown.len(), 1);
                     assert!(rows.hard.is_empty() && rows.soft.is_empty());
                 } else if delta < 0 {
@@ -1260,15 +1266,12 @@ fn self_rep_table_131_progress_and_table_132_results_at_maximum() {
     for (kind, delay) in [(1, TEST), (2, REPAIR), (3, HEAL)] {
         let mut config = cfg();
         config.density_code = "0010".into();
-        config.timings.insert(
-            Timing::CcdReadSid,
-            {
-                // Table 93 note 17: tCCDS + 1 nCK.
-                let mut p = config.timings[&Timing::CcdShort].clone();
-                p.value += 1;
-                p
-            },
-        );
+        config.timings.insert(Timing::CcdReadSid, {
+            // Table 93 note 17: tCCDS + 1 nCK.
+            let mut p = config.timings[&Timing::CcdShort].clone();
+            p.value += 1;
+            p
+        });
         let mut c = Core::new(config);
         c.load(0x1c1a);
         assert_eq!(c.capture(2, Logic::One), vec![Logic::Zero; 2]);
@@ -1380,7 +1383,10 @@ fn self_running_rejects_unload_ambiguous_cancel_and_reserved_rate() {
         .unwrap();
         assert!(c.s.run_until(SimTime(c.t + 1)).is_err());
         let rows = c.s.row_repair();
-        assert!(matches!(rows.self_repair.run, SelfRepairRun::Interrupted { .. }));
+        assert!(matches!(
+            rows.self_repair.run,
+            SelfRepairRun::Interrupted { .. }
+        ));
         assert_eq!(rows.self_repair.results[0], None);
         assert_eq!(rows.progress_bits(), [Logic::X; 2]);
     }
@@ -2668,7 +2674,8 @@ fn failed_auto_precharge_does_not_make_bank_idle_for_soft_repair_loading() {
                         value: 100 + u32::from(index),
                         known_mask: u32::MAX,
                         ..Default::default()
-                    }, raw: None,
+                    },
+                    raw: None,
                 });
                 c.s.enqueue_batch(b).unwrap();
             }
@@ -2729,15 +2736,12 @@ fn row_sid_pc_bank_bit_positions_and_capacity_order_are_independent() {
     // L15963–15992. Table 4 density 0011 = 16H: SID[1:0] both supported.
     let mut config = cfg();
     config.density_code = "0011".into();
-    config.timings.insert(
-        Timing::CcdReadSid,
-        {
-                // Table 93 note 17: tCCDS + 1 nCK.
-                let mut p = config.timings[&Timing::CcdShort].clone();
-                p.value += 1;
-                p
-            },
-    );
+    config.timings.insert(Timing::CcdReadSid, {
+        // Table 93 note 17: tCCDS + 1 nCK.
+        let mut p = config.timings[&Timing::CcdShort].clone();
+        p.value += 1;
+        p
+    });
     for op in [7, 8] {
         let mut c = Core::new(config.clone());
         let target = BankKey {
@@ -3494,15 +3498,12 @@ fn unshared_override_is_dont_care_and_shared_soft_conflict_is_sid_scoped() {
     for shared in [false, true] {
         let mut config = cfg();
         config.density_code = "0011".into();
-        config.timings.insert(
-            Timing::CcdReadSid,
-            {
-                // Table 93 note 17: tCCDS + 1 nCK.
-                let mut p = config.timings[&Timing::CcdShort].clone();
-                p.value += 1;
-                p
-            },
-        );
+        config.timings.insert(Timing::CcdReadSid, {
+            // Table 93 note 17: tCCDS + 1 nCK.
+            let mut p = config.timings[&Timing::CcdShort].clone();
+            p.value += 1;
+            p
+        });
         config
             .device_identity
             .as_mut()
@@ -3782,12 +3783,21 @@ fn probe(s: &Simulator, at: u64, command: Command) -> hbm3_model::decision::Comm
     .unwrap()
     .decision
 }
-fn has_blocker(d: &hbm3_model::decision::CommandDecision, status: DecisionStatus, rule: &str) -> bool {
+fn has_blocker(
+    d: &hbm3_model::decision::CommandDecision,
+    status: DecisionStatus,
+    rule: &str,
+) -> bool {
     d.blockers
         .iter()
         .any(|b| b.status == status && b.rule.rule.contains(rule))
 }
-fn interruption(s: &Simulator) -> (hbm3_model::response::RepairInterruption, hbm3_model::response::HostAction) {
+fn interruption(
+    s: &Simulator,
+) -> (
+    hbm3_model::response::RepairInterruption,
+    hbm3_model::response::HostAction,
+) {
     let d = s.diagnostics().last().unwrap();
     let hbm3_model::response::DeviceConsequence::RepairInterrupted(i) = &d.consequence else {
         panic!("{d:?}")
@@ -3808,7 +3818,12 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
         let at = u + H - 1;
         let before = c.s.snapshot_bytes(SNAP).unwrap();
         let inputs = c.inputs.clone();
-        let reset = batch(at, Command::TestPort { event: PortEvent::Reset });
+        let reset = batch(
+            at,
+            Command::TestPort {
+                event: PortEvent::Reset,
+            },
+        );
         c.s.enqueue_batch(reset.clone()).unwrap();
         assert_eq!(c.s.run_until(SimTime(at)).is_err(), strict);
         c.t = at;
@@ -3817,7 +3832,14 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
             (i.repair, i.persistent, i.cancelled_until),
             (InterruptedRepair::HardRow, true, SimTime(u + H))
         );
-        assert_eq!(action, if strict { HostAction::Stop } else { HostAction::Continue });
+        assert_eq!(
+            action,
+            if strict {
+                HostAction::Stop
+            } else {
+                HostAction::Continue
+            }
+        );
         // The reset executed under either policy.
         assert!(c.s.inspect().test_port.reset_asserted);
         assert_eq!(c.s.inspect().test_port.instruction, Instruction::Bypass);
@@ -3832,7 +3854,8 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
         r.run_until(SimTime(at)).unwrap();
         assert_eq!(r.row_repair(), c.s.row_repair());
         assert_eq!(r.diagnostics(), c.s.diagnostics());
-        let mut r = Simulator::from_snapshot_bytes(&c.s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
+        let mut r =
+            Simulator::from_snapshot_bytes(&c.s.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
         // No revival past the old deadline.
         for s in [&mut c.s, &mut r] {
             s.run_until(SimTime(u + H + NS)).unwrap();
@@ -3850,7 +3873,13 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
         c.load(8);
         c.shift(&bits(row_word(bank(), 0x140, false, false), 26));
         assert!(has_blocker(
-            &probe(&c.s, c.t + 1, Command::TestPort { event: update(false) }),
+            &probe(
+                &c.s,
+                c.t + 1,
+                Command::TestPort {
+                    event: update(false)
+                }
+            ),
             DecisionStatus::Indeterminate,
             "repair state after WRST_n interruption"
         ));
@@ -3877,7 +3906,13 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
                 .unwrap();
         }
         stack_step(&mut stack, at, None, BTreeMap::from([(0, reset)])).unwrap();
-        stack_step(&mut stack, u + H + NS, Some(StackEvent::PowerOff), BTreeMap::new()).unwrap();
+        stack_step(
+            &mut stack,
+            u + H + NS,
+            Some(StackEvent::PowerOff),
+            BTreeMap::new(),
+        )
+        .unwrap();
         let rows = stack.channel(0).unwrap().row_repair();
         assert!(rows.hard.is_empty());
         assert_eq!(rows.hard_unknown.len(), 1);
@@ -3893,9 +3928,17 @@ fn wrst_cuts_soft_repair_mapping_and_data_unknown_until_reset_n() {
     let mut c = Core::new(continuing(cfg()));
     c.store(0x121);
     let u = c.program(7, row_word(bank(), 0x120, false, false), 26);
-    c.send(u + S - 1, Command::TestPort { event: PortEvent::Reset });
+    c.send(
+        u + S - 1,
+        Command::TestPort {
+            event: PortEvent::Reset,
+        },
+    );
     let (i, action) = interruption(&c.s);
-    assert_eq!((i.repair, i.persistent, action), (InterruptedRepair::SoftRow, false, HostAction::Continue));
+    assert_eq!(
+        (i.repair, i.persistent, action),
+        (InterruptedRepair::SoftRow, false, HostAction::Continue)
+    );
     c.port(PortEvent::ReleaseReset);
     c.wait(u + S + NS);
     let rows = c.s.row_repair().clone();
@@ -3907,7 +3950,13 @@ fn wrst_cuts_soft_repair_mapping_and_data_unknown_until_reset_n() {
     c.load(7);
     c.shift(&bits(row_word(bank(), 0x120, false, true), 26));
     assert!(has_blocker(
-        &probe(&c.s, c.t + 1, Command::TestPort { event: update(false) }),
+        &probe(
+            &c.s,
+            c.t + 1,
+            Command::TestPort {
+                event: update(false)
+            }
+        ),
         DecisionStatus::Indeterminate,
         "repair state after WRST_n interruption"
     ));
@@ -3931,16 +3980,31 @@ fn wrst_cuts_self_repair_progress_and_result_unknown_never_complete() {
     // shared resources unknown at once, and no later completion.
     use hbm3_model::response::InterruptedRepair;
     let mut config = continuing(cfg());
-    config.device_identity.as_mut().unwrap().shared_repair_resources = Some(true);
+    config
+        .device_identity
+        .as_mut()
+        .unwrap()
+        .shared_repair_resources = Some(true);
     let mut c = Core::new(config);
     let u = c.program(0x1c1a, self_word(3, 0, 0, false), 9);
     assert!(c.s.row_repair().capacity_unknown.is_empty());
-    c.send(u + HEAL / 2, Command::TestPort { event: PortEvent::Reset });
+    c.send(
+        u + HEAL / 2,
+        Command::TestPort {
+            event: PortEvent::Reset,
+        },
+    );
     let (i, _) = interruption(&c.s);
-    assert_eq!((i.repair, i.cancelled_until), (InterruptedRepair::SelfRepair, SimTime(u + HEAL)));
+    assert_eq!(
+        (i.repair, i.cancelled_until),
+        (InterruptedRepair::SelfRepair, SimTime(u + HEAL))
+    );
     c.wait(u + HEAL + NS);
     let rows = c.s.row_repair();
-    assert!(matches!(rows.self_repair.run, SelfRepairRun::Interrupted { .. }));
+    assert!(matches!(
+        rows.self_repair.run,
+        SelfRepairRun::Interrupted { .. }
+    ));
     assert_eq!(rows.progress_bits(), [Logic::X; 2]);
     assert_eq!(rows.self_repair.results[0], None);
     assert!(rows.self_repair.capacity_unknown_on_completion.is_empty());
@@ -3961,7 +4025,12 @@ fn wrst_cuts_self_repair_progress_and_result_unknown_never_complete() {
     let mut c = Core::new(continuing(cfg()));
     let u = c.program(0x1c1a, self_word(2, 0, 0, false), 9);
     assert_eq!(c.s.row_repair().self_repair.results[0], Some(0));
-    c.send(u + REPAIR / 2, Command::TestPort { event: PortEvent::Reset });
+    c.send(
+        u + REPAIR / 2,
+        Command::TestPort {
+            event: PortEvent::Reset,
+        },
+    );
     assert_eq!(c.s.row_repair().self_repair.results[0], None);
 }
 #[test]
@@ -4034,7 +4103,12 @@ fn table66_self_rep_covers_each_stack_height_with_two_instructions_per_sid() {
     // SID and channel group (1Ch, 1Dh). Heights by Table 4 density code.
     // The fixture's vendor groups are 1Ch = channels 0–7, 1Dh = 8–15.
     let groups = cfg().row_repair.unwrap().self_repair.unwrap();
-    let mut all: Vec<u8> = groups.group_1c.iter().chain(&groups.group_1d).copied().collect();
+    let mut all: Vec<u8> = groups
+        .group_1c
+        .iter()
+        .chain(&groups.group_1d)
+        .copied()
+        .collect();
     all.sort();
     assert_eq!(all, (0..16).collect::<Vec<u8>>());
     for (code, sids, instructions) in [
@@ -4048,21 +4122,21 @@ fn table66_self_rep_covers_each_stack_height_with_two_instructions_per_sid() {
             let mut config = cfg();
             config.density_code = code.into();
             if code != "0000" {
-                config.timings.insert(
-                    Timing::CcdReadSid,
-                    {
-                // Table 93 note 17: tCCDS + 1 nCK.
-                let mut p = config.timings[&Timing::CcdShort].clone();
-                p.value += 1;
-                p
-            },
-                );
+                config.timings.insert(Timing::CcdReadSid, {
+                    // Table 93 note 17: tCCDS + 1 nCK.
+                    let mut p = config.timings[&Timing::CcdShort].clone();
+                    p.value += 1;
+                    p
+                });
             }
             let present = sids.contains(&sid);
             // Channel 0 is in 1Ch: 1Dh does not select it.
             let mut other = Core::new(config.clone());
             other.program(0x1d1a, self_word(1, u32::from(sid), 0, false), 9);
-            assert_eq!(other.s.row_repair().self_repair.run, SelfRepairRun::NotRunning);
+            assert_eq!(
+                other.s.row_repair().self_repair.run,
+                SelfRepairRun::NotRunning
+            );
             let mut c = Core::new(config);
             c.load(0x1c1a);
             c.shift(&bits(self_word(1, u32::from(sid), 0, false), 9));
@@ -4154,9 +4228,14 @@ fn table68_six_rows_from_declared_vendor_outcomes() {
     ] {
         let mut c = shared_core(r);
         let u = c.program(0x1c1a, self_word(3, 0, 0, over), 9);
-        c.s.declare_self_repair_outcome(sid0_outcome(u, f, k)).unwrap();
+        c.s.declare_self_repair_outcome(sid0_outcome(u, f, k))
+            .unwrap();
         c.wait(u + HEAL - 1);
-        assert_eq!(c.s.row_repair().capacity[&bank0], r, "updated only at completion");
+        assert_eq!(
+            c.s.row_repair().capacity[&bank0],
+            r,
+            "updated only at completion"
+        );
         c.wait(u + HEAL);
         let rows = c.s.row_repair();
         assert_eq!(rows.capacity[&bank0], after, "{r}/{f}/{over}/{k}");
@@ -4175,23 +4254,42 @@ fn self_repair_outcomes_outside_table68_or_unbound_are_refused() {
         let mut c = shared_core(r);
         let u = c.program(0x1c1a, self_word(3, 0, 0, over), 9);
         let before = c.s.row_repair().clone();
-        assert!(c.s.declare_self_repair_outcome(sid0_outcome(u, f, k)).is_err());
+        assert!(
+            c.s.declare_self_repair_outcome(sid0_outcome(u, f, k))
+                .is_err()
+        );
         assert_eq!(c.s.row_repair(), &before);
     }
     let mut c = shared_core(2);
     let u = c.program(0x1c1a, self_word(3, 0, 0, true), 9);
     // Wrong run, then a correct one only once, and never after completion.
-    assert!(c.s.declare_self_repair_outcome(sid0_outcome(u + 1, 2, 1)).is_err());
-    c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).unwrap();
-    assert!(c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).is_err());
+    assert!(
+        c.s.declare_self_repair_outcome(sid0_outcome(u + 1, 2, 1))
+            .is_err()
+    );
+    c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1))
+        .unwrap();
+    assert!(
+        c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1))
+            .is_err()
+    );
     let mut late = shared_core(2);
     let u = late.program(0x1c1a, self_word(3, 0, 0, true), 9);
     late.wait(u + HEAL);
-    assert!(late.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).is_err());
+    assert!(
+        late.s
+            .declare_self_repair_outcome(sid0_outcome(u, 2, 1))
+            .is_err()
+    );
     // Unshared resources: Table 68 does not apply; not modeled.
     let mut unshared = Core::fresh();
     let u = unshared.program(0x1c1a, self_word(3, 0, 0, false), 9);
-    assert!(unshared.s.declare_self_repair_outcome(sid0_outcome(u, 1, 1)).is_err());
+    assert!(
+        unshared
+            .s
+            .declare_self_repair_outcome(sid0_outcome(u, 1, 1))
+            .is_err()
+    );
 }
 #[test]
 fn auto_repair_consumes_the_latched_fails_and_partial_evidence_stays_unknown() {
@@ -4200,7 +4298,8 @@ fn auto_repair_consumes_the_latched_fails_and_partial_evidence_stays_unknown() {
     let bank0 = hbm3_model::row_repair::bank_index(bank());
     let mut c = shared_core(3);
     let u = c.program(0x1c1a, self_word(3, 0, 0, true), 9);
-    c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).unwrap();
+    c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1))
+        .unwrap();
     c.wait(u + HEAL);
     assert_eq!(sid0_result(&mut c), code(0b01));
     c.load(0x1c1a);
@@ -4208,8 +4307,12 @@ fn auto_repair_consumes_the_latched_fails_and_partial_evidence_stays_unknown() {
     c.port(update(false));
     let u = c.t;
     // The latched count is binding: one fail left, not two.
-    assert!(c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1)).is_err());
-    c.s.declare_self_repair_outcome(sid0_outcome(u, 1, 1)).unwrap();
+    assert!(
+        c.s.declare_self_repair_outcome(sid0_outcome(u, 2, 1))
+            .is_err()
+    );
+    c.s.declare_self_repair_outcome(sid0_outcome(u, 1, 1))
+        .unwrap();
     // The pending evidence is part of the state: a restored snapshot
     // completes the run the same way.
     let mut restored = Core {
@@ -4248,7 +4351,12 @@ fn declared_row_fuse_outcome_resolves_only_that_cut_store() {
         let mut c = Core::new(continuing(cfg()));
         let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
         let at = u + H - 1;
-        c.send(at, Command::TestPort { event: PortEvent::Reset });
+        c.send(
+            at,
+            Command::TestPort {
+                event: PortEvent::Reset,
+            },
+        );
         let group = c.s.row_repair().hard_unknown[0];
         let evidence = |interrupted_at: u64| FuseOutcome {
             fuse: FuseTarget::Row {
@@ -4264,7 +4372,10 @@ fn declared_row_fuse_outcome_resolves_only_that_cut_store() {
         assert!(rows.hard_unknown.is_empty());
         assert_eq!(rows.hard.contains(&group), blown);
         assert!(rows.capacity_unknown.contains(&bank()));
-        assert!(c.s.declare_fuse_outcome(evidence(at)).is_err(), "consumed once");
+        assert!(
+            c.s.declare_fuse_outcome(evidence(at)).is_err(),
+            "consumed once"
+        );
     }
 }
 fn shared_count_cfg(count: u8) -> Config {
@@ -4306,15 +4417,27 @@ fn stack_and_pin_stack_forward_self_repair_and_fuse_evidence_per_channel() {
     }
     broadcast(&mut stack, &mut t, update(false));
     let u = t;
-    assert!(stack.declare_self_repair_outcome(2, sid0_outcome(u, 2, 1)).is_err());
-    stack.declare_self_repair_outcome(0, sid0_outcome(u, 2, 1)).unwrap();
-    stack.declare_self_repair_outcome(1, sid0_outcome(u, 2, 2)).unwrap();
+    assert!(
+        stack
+            .declare_self_repair_outcome(2, sid0_outcome(u, 2, 1))
+            .is_err()
+    );
+    stack
+        .declare_self_repair_outcome(0, sid0_outcome(u, 2, 1))
+        .unwrap();
+    stack
+        .declare_self_repair_outcome(1, sid0_outcome(u, 2, 2))
+        .unwrap();
     stack.run_until(SimTime(u + HEAL)).unwrap();
     let bank0 = hbm3_model::row_repair::bank_index(bank());
     for (channel, after, result) in [(0, 1, 1), (1, 0, 0)] {
         let rows = stack.channel(channel).unwrap().row_repair();
         assert_eq!(rows.capacity[&bank0], after, "channel {channel}");
-        assert_eq!(rows.self_repair.results[0], Some(result), "channel {channel}");
+        assert_eq!(
+            rows.self_repair.results[0],
+            Some(result),
+            "channel {channel}"
+        );
     }
     let fuse = hbm3_model::device::FuseOutcome {
         fuse: hbm3_model::device::FuseTarget::Row {
@@ -4328,10 +4451,12 @@ fn stack_and_pin_stack_forward_self_repair_and_fuse_evidence_per_channel() {
         },
         source: "synthetic vendor fuse readout".into(),
     };
-    assert!(stack
-        .declare_fuse_outcome(0, fuse.clone())
-        .unwrap_err()
-        .contains("no hard repair"));
+    assert!(
+        stack
+            .declare_fuse_outcome(0, fuse.clone())
+            .unwrap_err()
+            .contains("no hard repair")
+    );
     // PinStack: evidence rides a step for its channel; for a channel with
     // no running SELF_REP it is that channel's input error.
     let mut pins = PinStack::new(BTreeMap::from([(
@@ -4352,9 +4477,14 @@ fn stack_and_pin_stack_forward_self_repair_and_fuse_evidence_per_channel() {
     };
     let error = pins
         .clone()
-        .advance(step(hbm3_model::pin_stack::RepairEvidence::SelfRepair(sid0_outcome(0, 1, 1))))
+        .advance(step(hbm3_model::pin_stack::RepairEvidence::SelfRepair(
+            sid0_outcome(0, 1, 1),
+        )))
         .unwrap_err();
-    assert!(error.contains("channel 0") && error.contains("no SELF_REP"), "{error}");
+    assert!(
+        error.contains("channel 0") && error.contains("no SELF_REP"),
+        "{error}"
+    );
     let error = pins
         .advance(step(hbm3_model::pin_stack::RepairEvidence::Fuse(fuse)))
         .unwrap_err();

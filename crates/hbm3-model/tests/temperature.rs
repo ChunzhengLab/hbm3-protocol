@@ -237,15 +237,12 @@ fn channel_capture_obeys_all_sixteen_density_geometries() {
     for density in 0..16 {
         let mut c = config();
         c.density_code = format!("{density:04b}");
-        c.timings.insert(
-            hbm3_model::config::Timing::CcdReadSid,
-            {
-                // Table 93 note 17: tCCDS + 1 nCK.
-                let mut p = c.timings[&hbm3_model::config::Timing::CcdShort].clone();
-                p.value += 1;
-                p
-            },
-        );
+        c.timings.insert(hbm3_model::config::Timing::CcdReadSid, {
+            // Table 93 note 17: tCCDS + 1 nCK.
+            let mut p = c.timings[&hbm3_model::config::Timing::CcdShort].clone();
+            p.value += 1;
+            p
+        });
         let mut s = Simulator::new(c.validate().unwrap());
         let count = match density % 4 {
             0 => 1,
@@ -311,7 +308,8 @@ fn mid_write_temperature_capture_and_snapshot_preserve_future_read() {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();

@@ -298,7 +298,8 @@ fn channel_id_cancels_pending_write_preserves_receipt_history_and_marks_data_unk
                     value: u32::from(i),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();

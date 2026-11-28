@@ -535,8 +535,9 @@ fn an_extra_wdqs_edge_during_the_read_output_tail_is_a_typed_fault() {
     assert_eq!(error.as_ref().map(|e| e.0), Some(at), "{error:?}");
     let state = s.inspect_core();
     let read = state.operations.iter().find(|p| !p.is_write()).unwrap();
-    assert!(read
-        .physical_failures
-        .iter()
-        .any(|f| f.kind == StrobeFaultKind::ExtraEdge));
+    assert!(
+        read.physical_failures
+            .iter()
+            .any(|f| f.kind == StrobeFaultKind::ExtraEdge)
+    );
 }

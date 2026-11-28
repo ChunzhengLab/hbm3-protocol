@@ -26,14 +26,14 @@ mod ecs_execution;
 mod initialization_evaluation;
 #[path = "lane_repair_port.rs"]
 mod lane_repair_port;
-#[path = "row_repair_port.rs"]
-mod row_repair_port;
 #[path = "loopback_port.rs"]
 mod loopback_port;
 #[path = "misc_port.rs"]
 mod misc_port;
 #[path = "mode_register_port.rs"]
 mod mode_register_port;
+#[path = "row_repair_port.rs"]
+mod row_repair_port;
 #[path = "test_port_evaluation.rs"]
 mod test_port_evaluation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -907,7 +907,12 @@ impl Simulator {
             .chain(self.row_repair.next_completion(self.now))
             .min()
     }
-    fn invalidate_row_group(&mut self, group: crate::row_repair::RowGroup, cause: &str, operation: &str) {
+    fn invalidate_row_group(
+        &mut self,
+        group: crate::row_repair::RowGroup,
+        cause: &str,
+        operation: &str,
+    ) {
         self.memory.invalidate_rows(
             crate::memory::RowMask {
                 pc: group.bank.pc,
@@ -1227,7 +1232,11 @@ impl Simulator {
                 "CA parity {:?} for cycle {} fs{}; commands executed",
                 report.value,
                 report.cycle.0,
-                if report.invalid_apar { ", APAR not valid" } else { "" }
+                if report.invalid_apar {
+                    ", APAR not valid"
+                } else {
+                    ""
+                }
             ),
             timing: vec![],
             decision: None,
@@ -1347,7 +1356,12 @@ impl Simulator {
             .checked_mul(256)
             .and_then(|margin| span.checked_add(margin))
             .ok_or("retention horizon overflow")?;
-        Ok((time, cycles.checked_add(256).ok_or("retention horizon overflow")?))
+        Ok((
+            time,
+            cycles
+                .checked_add(256)
+                .ok_or("retention horizon overflow")?,
+        ))
     }
     /// Keep only state that a later decision can consult: commands inside the
     /// horizon plus the latest ACT of each bank (it anchors the open row for
@@ -1478,8 +1492,7 @@ impl Simulator {
     ) -> Result<()> {
         if self.stopped || self.closed.is_some_and(|t| at.0 <= t) || end > at {
             return Err(
-                "clock stop at closed frontier, after its detection or in a stopped session"
-                    .into(),
+                "clock stop at closed frontier, after its detection or in a stopped session".into(),
             );
         }
         self.schedule(
@@ -1646,7 +1659,12 @@ impl Simulator {
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| vec![crate::pins::Logic::X; crate::boundary::WBR_BITS]);
         let pins = crate::boundary::wbr_pins(self.test_port.channel());
-        let Some((setup, hold)) = self.config.raw().extest.as_ref().and_then(|e| e.input_window())
+        let Some((setup, hold)) = self
+            .config
+            .raw()
+            .extest
+            .as_ref()
+            .and_then(|e| e.input_window())
         else {
             for (value, pin) in view.iter_mut().zip(&pins) {
                 if pin.is_some() {
@@ -1657,18 +1675,17 @@ impl Simulator {
         };
         let start = at.0.saturating_sub(setup);
         let end = at.0.saturating_add(hold);
-        for (time, changed) in self
-            .boundary_views
-            .range((
-                std::ops::Bound::Excluded(SimTime(start)),
-                std::ops::Bound::Excluded(SimTime(end)),
-            ))
-        {
-            let previous = self.boundary_views.range(..*time).next_back().map(|(_, v)| v);
+        for (time, changed) in self.boundary_views.range((
+            std::ops::Bound::Excluded(SimTime(start)),
+            std::ops::Bound::Excluded(SimTime(end)),
+        )) {
+            let previous = self
+                .boundary_views
+                .range(..*time)
+                .next_back()
+                .map(|(_, v)| v);
             for (bit, value) in view.iter_mut().enumerate() {
-                if pins[bit].is_some()
-                    && previous.is_none_or(|p| p.get(bit) != changed.get(bit))
-                {
+                if pins[bit].is_some() && previous.is_none_or(|p| p.get(bit) != changed.get(bit)) {
                     *value = crate::pins::Logic::X;
                 }
             }
@@ -1801,8 +1818,7 @@ impl Simulator {
             return Ok(());
         }
         let permitted = self.clock_stop_permitted_after()?;
-        let power_down_level =
-            self.self_refresh_entered.is_none() && !self.grid().rising(end);
+        let power_down_level = self.self_refresh_entered.is_none() && !self.grid().rising(end);
         if permitted.is_none_or(|t| end < t.0) || power_down_level {
             return self.fail_clock(crate::clock_monitor::ClockFault {
                 kind: crate::clock_monitor::ClockFaultKind::MissingEdge,
@@ -2109,7 +2125,12 @@ impl Simulator {
                     None
                 } else if let Some(mr7) = loopback_mr7 {
                     // DWORD loopback data go to the MISR, never the array.
-                    self.loopback_lose_write(&reference.operation, address.pc, reference.index, mr7);
+                    self.loopback_lose_write(
+                        &reference.operation,
+                        address.pc,
+                        reference.index,
+                        mr7,
+                    );
                     None
                 } else {
                     self.transfer_memory_mut(&reference.operation)?
@@ -3196,7 +3217,10 @@ impl Simulator {
             Event::RefreshBand { band, source } => {
                 self.refresh_band = Some(band);
                 let limit = self.duration_limit();
-                for bound in self.duration_bounds.set_rate(self.now, band.multiplier(), limit) {
+                for bound in self
+                    .duration_bounds
+                    .set_rate(self.now, band.multiplier(), limit)
+                {
                     self.schedule_duration_audit(&bound)
                         .map_err(Failure::internal)?;
                 }
@@ -3321,7 +3345,8 @@ impl Simulator {
             }
             Event::DurationBoundDue { id } => {
                 if let Some(bound) = self.duration_bounds.due(id, self.now) {
-                    self.report_duration_bound(bound).map_err(Failure::internal)?;
+                    self.report_duration_bound(bound)
+                        .map_err(Failure::internal)?;
                 }
                 Ok(())
             }
@@ -3357,7 +3382,12 @@ impl Simulator {
                     }
                     if loopback && write {
                         // Missing input never completes a MISR update.
-                        let mr7 = self.contracts.get(&operation).map_err(Failure::internal)?.mode.mr7;
+                        let mr7 = self
+                            .contracts
+                            .get(&operation)
+                            .map_err(Failure::internal)?
+                            .mode
+                            .mr7;
                         self.loopback_lose_write(&operation, address.pc, index, mr7);
                     }
                     return Ok(());
@@ -3916,8 +3946,11 @@ impl Simulator {
         }
         if let Some(loopback) = prepared.loopback {
             if loopback.memory_loss {
-                self.memory
-                    .invalidate_for_ieee1500("AWORD_MISR_CONFIG", &input.id, SimTime(self.now));
+                self.memory.invalidate_for_ieee1500(
+                    "AWORD_MISR_CONFIG",
+                    &input.id,
+                    SimTime(self.now),
+                );
             }
             if loopback.state != self.loopback {
                 self.loopback = loopback.state;
@@ -3990,7 +4023,11 @@ impl Simulator {
                 .partition(|s| s.locked);
             self.row_repair.soft = kept;
             for soft in reverted {
-                self.invalidate_row_group(soft.group, "SOFT_REPAIR reverted by HBM_RESET", &input.id);
+                self.invalidate_row_group(
+                    soft.group,
+                    "SOFT_REPAIR reverted by HBM_RESET",
+                    &input.id,
+                );
             }
             // A soft mapping left unknown by WRST_n may revert now, or (if
             // locked) not; it stays unknown until RESET_n.
@@ -4143,7 +4180,10 @@ impl Simulator {
     }
     /// A tRAS(max)/tPD(max) bound expired. Only the obligation fails: the
     /// standard defines no data consequence, so none is invented.
-    fn report_duration_bound(&mut self, bound: crate::duration_bounds::DurationBound) -> Result<()> {
+    fn report_duration_bound(
+        &mut self,
+        bound: crate::duration_bounds::DurationBound,
+    ) -> Result<()> {
         let strict = self.config.raw().violation_policy == ViolationPolicy::StrictStop;
         let host_action = if strict {
             HostAction::Stop
@@ -4288,26 +4328,32 @@ impl Simulator {
                 || !batch.ecs_cycles.is_empty()
                 || !batch.ecc_reads.is_empty()
             {
-                return Err("normalized AWORD loopback cycle requires its own timestamp batch".into());
+                return Err(
+                    "normalized AWORD loopback cycle requires its own timestamp batch".into(),
+                );
             }
             let input = &batch.commands[0];
             let Command::AwordLoopbackCycle { rise, fall } = &input.command else {
                 unreachable!()
             };
             if !self.loopback.aword_config.enabled {
-                return Err("AWORD loopback cycle while the AWORD MISR modes are disabled; section 6.8.2 b".into());
+                return Err(
+                    "AWORD loopback cycle while the AWORD MISR modes are disabled; section 6.8.2 b"
+                        .into(),
+                );
             }
             let lanes = |v: &Vec<crate::pins::Logic>| -> ExecutionResult<[crate::pins::Logic; 19]> {
-                v.as_slice()
-                    .try_into()
-                    .map_err(|_| Failure::from("AWORD loopback cycle needs 19 lanes; Table 117".to_string()))
+                v.as_slice().try_into().map_err(|_| {
+                    Failure::from("AWORD loopback cycle needs 19 lanes; Table 117".to_string())
+                })
             };
             let (rise, fall) = (lanes(rise)?, lanes(fall)?);
             self.loopback_aword_cycle(SimTime(self.now), rise, fall);
             self.observe(
                 "AwordLoopbackCycle",
                 &input.id,
-                serde_json::to_string(&self.loopback.aword).map_err(|e| Failure::internal(e.to_string()))?,
+                serde_json::to_string(&self.loopback.aword)
+                    .map_err(|e| Failure::internal(e.to_string()))?,
                 None,
                 None,
             );
@@ -4357,7 +4403,10 @@ impl Simulator {
                 && self.lifecycle.state() != crate::lifecycle::InitState::Ready
                 && matches!(
                     input.command,
-                    Command::Read { .. } | Command::Write { .. } | Command::ReadAuto { .. } | Command::WriteAuto { .. }
+                    Command::Read { .. }
+                        | Command::Write { .. }
+                        | Command::ReadAuto { .. }
+                        | Command::WriteAuto { .. }
                 )
             {
                 decision.coverage.unsupported_command = true;
@@ -4910,10 +4959,7 @@ impl Simulator {
                     }
                     // Table 18: with loopback enabled, OP[5:3]=000 presets the
                     // DWORD MISR and clears the DWORD sticky bits.
-                    if *address == 7
-                        && crate::loopback::enabled(*value)
-                        && (*value >> 3) & 7 == 0
-                    {
+                    if *address == 7 && crate::loopback::enabled(*value) && (*value >> 3) & 7 == 0 {
                         self.loopback.dword_preset();
                     }
                 }
@@ -5058,7 +5104,11 @@ impl Simulator {
                     // pulse bind the WRITE's own tCK.
                     let p = self.config.raw().data_parity.as_ref().unwrap();
                     let ck = plan.mode.ck_fs;
-                    let delay = crate::config::parity_delay_at(p.report_delay_cycles, p.report_delay.value, ck)?;
+                    let delay = crate::config::parity_delay_at(
+                        p.report_delay_cycles,
+                        p.report_delay.value,
+                        ck,
+                    )?;
                     for group in 0..2 {
                         let start = Self::add(
                             plan.fact(FactKey::ParityStart).at.0,
@@ -5972,7 +6022,8 @@ mod response_tests {
                             value: 0x1234,
                             known_mask: u32::MAX,
                             ..Default::default()
-                        }, raw: None,
+                        },
+                        raw: None,
                     }],
                 })
                 .unwrap();
@@ -6212,9 +6263,15 @@ mod background_tests {
             serde_json::from_str(include_str!("../../../profiles/synthetic-ecs.json")).unwrap();
         let mut s = Simulator::new(config.validate().unwrap());
         // No marker: nothing to verify.
-        assert!(s.verify_reset_truncation(SimTime(10), [None].into_iter()).is_ok());
+        assert!(
+            s.verify_reset_truncation(SimTime(10), [None].into_iter())
+                .is_ok()
+        );
         // A claimed reset that is not queued is rejected.
-        assert!(s.verify_reset_truncation(SimTime(10), [Some(SimTime(20))].into_iter()).is_err());
+        assert!(
+            s.verify_reset_truncation(SimTime(10), [Some(SimTime(20))].into_iter())
+                .is_err()
+        );
         s.queue
             .schedule(
                 SimTime(20),
@@ -6232,10 +6289,19 @@ mod background_tests {
                 },
             )
             .unwrap();
-        assert!(s.verify_reset_truncation(SimTime(10), [Some(SimTime(20))].into_iter()).is_ok());
+        assert!(
+            s.verify_reset_truncation(SimTime(10), [Some(SimTime(20))].into_iter())
+                .is_ok()
+        );
         // The sample must precede the reset.
-        assert!(s.verify_reset_truncation(SimTime(20), [Some(SimTime(20))].into_iter()).is_err());
-        assert!(s.verify_reset_truncation(SimTime(10), [Some(SimTime(21))].into_iter()).is_err());
+        assert!(
+            s.verify_reset_truncation(SimTime(20), [Some(SimTime(20))].into_iter())
+                .is_err()
+        );
+        assert!(
+            s.verify_reset_truncation(SimTime(10), [Some(SimTime(21))].into_iter())
+                .is_err()
+        );
     }
     #[test]
     fn functional_reset_clears_current_assessment_reference_and_keeps_fact_history() {

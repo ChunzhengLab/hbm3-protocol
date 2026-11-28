@@ -724,9 +724,11 @@ fn snapshots_preserve_partial_samples_pending_and_active_aerr() {
         host_control(&mut s, HostControl::Policy(ReportPolicy::Continue));
         assert_eq!(s.snapshot_bytes("host-control").unwrap(), before);
         run(&mut s, &e, 0, cut).unwrap();
-        let mut restored =
-            ActPinSession::from_snapshot_bytes(&s.snapshot_bytes("ca-parity").unwrap(), "ca-parity")
-                .unwrap();
+        let mut restored = ActPinSession::from_snapshot_bytes(
+            &s.snapshot_bytes("ca-parity").unwrap(),
+            "ca-parity",
+        )
+        .unwrap();
         for v in [&mut s, &mut restored] {
             run(v, &e, cut + 1, 30 * CK + HOLD).unwrap();
         }

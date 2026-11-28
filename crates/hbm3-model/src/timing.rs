@@ -206,12 +206,14 @@ pub fn evaluate_with_clock(
                     let earliest = match (rule.cycle_count(), clock) {
                         // A stopped CK supplies no more ticks: the stop
                         // itself is the only known lower bound.
-                        (Some(n), Some(clock)) => SimTime(
-                            match clock.after_ticks(previous.at.0, n)? {
+                        (Some(n), Some(clock)) => {
+                            SimTime(match clock.after_ticks(previous.at.0, n)? {
                                 Some(t) => t,
-                                None => clock.stopped().unwrap_or(previous.at.0).max(event.at.0 + 1),
-                            },
-                        ),
+                                None => {
+                                    clock.stopped().unwrap_or(previous.at.0).max(event.at.0 + 1)
+                                }
+                            })
+                        }
                         _ => previous.at.checked_add(*minimum)?,
                     };
                     (event.at < earliest).then(|| Violation {

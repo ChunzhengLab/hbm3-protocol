@@ -45,7 +45,9 @@ pub(crate) fn ca_window(header: &Header, c: &Config) -> Result<(u64, u64), Strin
         .as_ref()
         .and_then(|ca| ca.at(c.ck_period_fs, c.ck_period_fs))
         .ok_or("pin input requires the profile's ca_input (Table 92 tIS/tIH/tCIPW)")?;
-    if header.setup_fs.is_some_and(|v| v != ca.setup) || header.hold_fs.is_some_and(|v| v != ca.hold) {
+    if header.setup_fs.is_some_and(|v| v != ca.setup)
+        || header.hold_fs.is_some_and(|v| v != ca.hold)
+    {
         return Err(format!(
             "pin header setup_fs/hold_fs differ from the profile's ca_input tIS/tIH {}/{} fs (Table 92)",
             ca.setup, ca.hold

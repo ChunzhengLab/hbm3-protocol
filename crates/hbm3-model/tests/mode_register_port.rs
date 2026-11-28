@@ -145,7 +145,8 @@ fn seed() -> Simulator {
                 value: 100 + i as u32,
                 known_mask: u32::MAX,
                 metadata: None,
-            }, raw: None,
+            },
+            raw: None,
         });
         s.enqueue_batch(b).unwrap();
     }

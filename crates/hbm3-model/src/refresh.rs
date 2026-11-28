@@ -648,7 +648,9 @@ impl RefreshAccounting {
             return Err("time before refresh epoch".into());
         }
         let owed = self.phase_at(at) / u128::from(self.interval);
-        Ok(u64::try_from(owed).unwrap_or(u64::MAX).saturating_sub(l.serviced))
+        Ok(u64::try_from(owed)
+            .unwrap_or(u64::MAX)
+            .saturating_sub(l.serviced))
     }
 }
 
@@ -694,10 +696,20 @@ impl RefreshAccounting {
             .filter(|f| f.started.0 >= self.base_epoch && f.started.0 <= at)
         {
             if !fact.refresh_targets.is_empty() {
-                events.push((fact.started.0, 2, fact.operation.clone(), Action::Service(fact)));
+                events.push((
+                    fact.started.0,
+                    2,
+                    fact.operation.clone(),
+                    Action::Service(fact),
+                ));
             }
             if fact.suspends_external_refresh {
-                events.push((fact.started.0, 3, fact.operation.clone(), Action::Pause(fact)));
+                events.push((
+                    fact.started.0,
+                    3,
+                    fact.operation.clone(),
+                    Action::Pause(fact),
+                ));
                 let end = match fact.status {
                     Status::Cancelled { at, .. } => Some(at),
                     _ => fact.until,

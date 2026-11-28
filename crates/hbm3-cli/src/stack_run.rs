@@ -64,7 +64,9 @@ pub(crate) fn run(scenario: &str) -> Result<(), String> {
         let value: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| format!("line {}: {e}", n + 2))?;
         let line = if value.get("evidence").is_some() {
-            Line::Evidence(serde_json::from_value(value).map_err(|e| format!("line {}: {e}", n + 2))?)
+            Line::Evidence(
+                serde_json::from_value(value).map_err(|e| format!("line {}: {e}", n + 2))?,
+            )
         } else {
             Line::Batch(serde_json::from_value(value).map_err(|e| format!("line {}: {e}", n + 2))?)
         };
@@ -107,17 +109,35 @@ pub(crate) fn run(scenario: &str) -> Result<(), String> {
                 Line::Batch(batch) => stack.enqueue(batch)?,
                 Line::Evidence(e) => {
                     let result = stack.run_until(e.at).and_then(|()| match e.evidence {
-                        RepairEvidence::SelfRepair(o) => stack.declare_self_repair_outcome(e.channel, o),
+                        RepairEvidence::SelfRepair(o) => {
+                            stack.declare_self_repair_outcome(e.channel, o)
+                        }
                         RepairEvidence::Fuse(f) => stack.declare_fuse_outcome(e.channel, f),
                     });
-                    report(&mut stack, e.at, &channels, &mut wso, &mut out, &mut facts, &mut diagnostics)?;
+                    report(
+                        &mut stack,
+                        e.at,
+                        &channels,
+                        &mut wso,
+                        &mut out,
+                        &mut facts,
+                        &mut diagnostics,
+                    )?;
                     result?;
                 }
             }
         }
         let until = SimTime(header.until_fs);
         let result = stack.run_until(until);
-        report(&mut stack, until, &channels, &mut wso, &mut out, &mut facts, &mut diagnostics)?;
+        report(
+            &mut stack,
+            until,
+            &channels,
+            &mut wso,
+            &mut out,
+            &mut facts,
+            &mut diagnostics,
+        )?;
         result
     })();
     emit(
@@ -149,7 +169,10 @@ fn report(
         )?;
     }
     for fact in &stack.facts()[*facts..] {
-        emit(out, serde_json::json!({"type":"stack_fact","observed_at":at,"fact":fact}))?;
+        emit(
+            out,
+            serde_json::json!({"type":"stack_fact","observed_at":at,"fact":fact}),
+        )?;
     }
     *facts = stack.facts().len();
     for d in &stack.diagnostics()[*diagnostics..] {

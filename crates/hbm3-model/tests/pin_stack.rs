@@ -605,23 +605,28 @@ fn a_channel_local_failure_faults_only_that_channel() {
     })
     .unwrap();
     let observed = s.drain_observations();
-    assert!(observed
-        .iter()
-        .any(|(c, o)| *c == 0 && o.kind == "FaultedChannelInputIgnored"));
+    assert!(
+        observed
+            .iter()
+            .any(|(c, o)| *c == 0 && o.kind == "FaultedChannelInputIgnored")
+    );
     assert!(observed.iter().any(|(c, _)| *c == 2));
     // A snapshot keeps the fault.
-    let restored = PinStack::from_snapshot_bytes(&s.snapshot_bytes("fault").unwrap(), "fault").unwrap();
+    let restored =
+        PinStack::from_snapshot_bytes(&s.snapshot_bytes("fault").unwrap(), "fault").unwrap();
     assert_eq!(restored.faulted(), s.faulted());
     // A common input is not certified with a channel faulted.
     let mut shared = s.clone();
-    assert!(shared
-        .advance(PinStackStep {
-            at: SimTime(4 * NS),
-            shared: vec![bit("RESET_n", false)],
-            ..Default::default()
-        })
-        .unwrap_err()
-        .contains("faulted"));
+    assert!(
+        shared
+            .advance(PinStackStep {
+                at: SimTime(4 * NS),
+                shared: vec![bit("RESET_n", false)],
+                ..Default::default()
+            })
+            .unwrap_err()
+            .contains("faulted")
+    );
     assert!(shared.stopped());
     // Power removal rebuilds every channel.
     s.advance(PinStackStep {

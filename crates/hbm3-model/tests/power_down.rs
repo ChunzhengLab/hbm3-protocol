@@ -204,7 +204,8 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
                             value: 100 + u32::from(index),
                             known_mask: u32::MAX,
                             ..Default::default()
-                        }, raw: None,
+                        },
+                        raw: None,
                     }],
                 })
                 .unwrap();

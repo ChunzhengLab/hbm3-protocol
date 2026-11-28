@@ -14,7 +14,11 @@ impl Simulator {
     /// The lane repair a WRST_n LOW at `at` interrupts (Table 134 notes
     /// 17/18; Table 106), as reported after the reset commits.
     pub(super) fn wrst_cut_lanes(&self, at: u64) -> Option<RepairInterruption> {
-        let p = self.lane_repair.pending.as_ref().filter(|p| SimTime(at) < p.until)?;
+        let p = self
+            .lane_repair
+            .pending
+            .as_ref()
+            .filter(|p| SimTime(at) < p.until)?;
         let hard = p.kind == RepairKind::Hard;
         Some(RepairInterruption {
             repair: if hard {
@@ -47,18 +51,19 @@ impl Simulator {
             return Ok(None);
         };
         let mut next = self.lane_repair.clone();
-        let mut block = |status: S, rule: &str, source: &str, earliest: Option<SimTime>, detail: String| {
-            out.blockers.push(Blocker {
-                facts: vec![],
-                status,
-                scope: Scope::Channel,
-                rule: RuleRef::new(rule, source),
-                at: SimTime(at),
-                conditional_earliest_start: earliest,
-                evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
-                detail,
-            })
-        };
+        let mut block =
+            |status: S, rule: &str, source: &str, earliest: Option<SimTime>, detail: String| {
+                out.blockers.push(Blocker {
+                    facts: vec![],
+                    status,
+                    scope: Scope::Channel,
+                    rule: RuleRef::new(rule, source),
+                    at: SimTime(at),
+                    conditional_earliest_start: earliest,
+                    evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
+                    detail,
+                })
+            };
         // Table 134 notes 17/18: tSLREP/tHLREP run from the loading UpdateWR
         // until the instruction is invalidated (a new WIR or WRST_n). An
         // early WRST_n (asynchronous, Table 106) executes; a WIR load is
@@ -160,7 +165,13 @@ impl Simulator {
             return Ok(Some(next));
         };
         if let Err(detail) = vector.validate() {
-            block(S::NeedsAction, "LANE_REPAIR encoding", "JESD238B.01 Tables 45/46/51/124", None, detail);
+            block(
+                S::NeedsAction,
+                "LANE_REPAIR encoding",
+                "JESD238B.01 Tables 45/46/51/124",
+                None,
+                detail,
+            );
         }
         if let Some(pending) = &next.pending {
             block(
@@ -209,7 +220,9 @@ impl Simulator {
                         "an interrupted hard lane repair left the fuse image unknown".into(),
                     );
                 }
-                if (0..10).any(|f| vector.0[f] != 0xf && paired(f).iter().any(|g| next.hard.0[*g] != 0xf)) {
+                if (0..10)
+                    .any(|f| vector.0[f] != 0xf && paired(f).iter().any(|g| next.hard.0[*g] != 0xf))
+                {
                     block(
                         S::Unsupported,
                         "repeated hard lane repair of one group",

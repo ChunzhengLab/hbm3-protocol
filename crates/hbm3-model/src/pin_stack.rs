@@ -324,7 +324,12 @@ impl PinStack {
             .iter()
             .position(|d| d.pin == "DA0")
             .map(|i| step.shared.remove(i));
-        let da_pins: Vec<PinDrive> = step.shared.iter().filter(|d| da_pin(&d.pin)).cloned().collect();
+        let da_pins: Vec<PinDrive> = step
+            .shared
+            .iter()
+            .filter(|d| da_pin(&d.pin))
+            .cloned()
+            .collect();
         step.shared.retain(|d| !da_pin(&d.pin));
         if step
             .shared
@@ -340,7 +345,9 @@ impl PinStack {
             .chain(step.repair_evidence.keys())
             .find(|c| !self.channels.contains_key(c))
         {
-            return Err(format!("ECC/ECS evidence for channel {channel}, which is not available in this stack"));
+            return Err(format!(
+                "ECC/ECS evidence for channel {channel}, which is not available in this stack"
+            ));
         }
         for (channel, drives) in &step.channels {
             if !self.channels.contains_key(channel) {
@@ -354,7 +361,10 @@ impl PinStack {
                     .iter()
                     .find(|d| !bumps.iter().flatten().any(|b| *b == d.pin))
                 {
-                    return Err(format!("unknown pin {} on unavailable channel {channel}", drive.pin));
+                    return Err(format!(
+                        "unknown pin {} on unavailable channel {channel}",
+                        drive.pin
+                    ));
                 }
                 if let Some(drive) = drives.iter().find(|d| d.value != Logic::Z) {
                     return Err(format!(
@@ -517,8 +527,14 @@ impl PinStack {
             core.lane_repair()
                 .hard_in_progress(at)
                 .map(|p| (p.until, "hard lane repair"))
-                .or(core.row_repair().hard_in_progress(at).map(|p| (p.until, "hard repair")))
-                .or(core.row_repair().self_repair_running(at).map(|u| (u, "self repair")))
+                .or(core
+                    .row_repair()
+                    .hard_in_progress(at)
+                    .map(|p| (p.until, "hard repair")))
+                .or(core
+                    .row_repair()
+                    .self_repair_running(at)
+                    .map(|u| (u, "self repair")))
                 .map(|(until, what)| (*c, until, what))
         }) {
             return Err(format!(
@@ -553,7 +569,8 @@ impl PinStack {
         }
         self.channels = sessions;
         self.device.power_off(at.0);
-        self.device.stack_fact("", at.0, StackFactEvent::Power { stable: false }, vec![]);
+        self.device
+            .stack_fact("", at.0, StackFactEvent::Power { stable: false }, vec![]);
         let mut device = self.device.clone();
         device.derive_facts(at, &self.cores());
         self.device = device;

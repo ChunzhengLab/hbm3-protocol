@@ -389,7 +389,11 @@ fn reset_between_a_wdqs_edge_and_its_latch_leaves_that_beat_unknown_without_revi
         let kinds: Vec<_> = core.diagnostics.iter().map(|d| (d.kind, d.at)).collect();
         // Attributed to the beat (its WDQS edge); the lane reports carry the
         // reset instant.
-        assert_eq!(kinds, vec![(Kind::DataUncertainty, SimTime(edge))], "restore {restore}");
+        assert_eq!(
+            kinds,
+            vec![(Kind::DataUncertainty, SimTime(edge))],
+            "restore {restore}"
+        );
         let writes: Vec<_> = log
             .iter()
             .filter(|o| o.kind == "WriteBeatCommitted")
@@ -400,12 +404,18 @@ fn reset_between_a_wdqs_edge_and_its_latch_leaves_that_beat_unknown_without_revi
             assert_eq!(observation.at, SimTime(edge - (3 - index as u64) * UI));
             let beat = observation.beat.unwrap();
             if index < 3 {
-                assert_eq!((beat.value, beat.known_mask), (0x1234 + index as u32, u32::MAX));
+                assert_eq!(
+                    (beat.value, beat.known_mask),
+                    (0x1234 + index as u32, u32::MAX)
+                );
             } else {
                 assert_eq!(beat.known_mask, 0);
             }
         }
-        let resets = log.iter().filter(|o| o.kind == "FunctionalResetStarted").count();
+        let resets = log
+            .iter()
+            .filter(|o| o.kind == "FunctionalResetStarted")
+            .count();
         assert_eq!(resets, 1);
     }
 }

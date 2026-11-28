@@ -87,34 +87,76 @@ impl PortEvent {
 pub enum Instruction {
     Bypass,
     HbmReset,
-    ChannelId { channel_select: u8 },
-    Mbist { channel_select: u8 },
+    ChannelId {
+        channel_select: u8,
+    },
+    Mbist {
+        channel_select: u8,
+    },
     Temperature,
-    ChannelTemperature { channel_select: u8 },
-    DeviceId { channel_select: u8 },
-    EcsErrorLog { channel_select: u8 },
-    ModeRegisterDumpSet { channel_select: u8 },
+    ChannelTemperature {
+        channel_select: u8,
+    },
+    DeviceId {
+        channel_select: u8,
+    },
+    EcsErrorLog {
+        channel_select: u8,
+    },
+    ModeRegisterDumpSet {
+        channel_select: u8,
+    },
     /// 12h/13h (section 13.5.15): one channel only, no 1Fh form.
-    SoftLaneRepair { channel_select: u8 },
-    HardLaneRepair { channel_select: u8 },
+    SoftLaneRepair {
+        channel_select: u8,
+    },
+    HardLaneRepair {
+        channel_select: u8,
+    },
     /// 07h/08h/19h (Table 108): one channel only.
-    SoftRepair { channel_select: u8 },
-    HardRepair { channel_select: u8 },
-    HsRepCap { channel_select: u8 },
+    SoftRepair {
+        channel_select: u8,
+    },
+    HardRepair {
+        channel_select: u8,
+    },
+    HsRepCap {
+        channel_select: u8,
+    },
     /// 1Ah/1Bh: WIR[12:8] = 1Ch/1Dh selects a vendor-defined group of 8
     /// channels (Table 108 notes 4/5), resolved into `channels` at decode.
-    SelfRep { channel_select: u8, channels: u16 },
-    SelfRepResults { channel_select: u8, channels: u16 },
+    SelfRep {
+        channel_select: u8,
+        channels: u16,
+    },
+    SelfRepResults {
+        channel_select: u8,
+        channels: u16,
+    },
     /// 09h/0Ah/0Dh/11h (Table 108): one channel or all (1Fh).
-    DwordMisr { channel_select: u8 },
-    AwordMisr { channel_select: u8 },
-    AwordMisrConfig { channel_select: u8 },
-    ReadLfsrCompareSticky { channel_select: u8 },
+    DwordMisr {
+        channel_select: u8,
+    },
+    AwordMisr {
+        channel_select: u8,
+    },
+    AwordMisrConfig {
+        channel_select: u8,
+    },
+    ReadLfsrCompareSticky {
+        channel_select: u8,
+    },
     /// 01h/02h (Table 108): one channel or all (1Fh).
-    ExtestRx { channel_select: u8 },
-    ExtestTx { channel_select: u8 },
+    ExtestRx {
+        channel_select: u8,
+    },
+    ExtestTx {
+        channel_select: u8,
+    },
     /// 14h: one channel or, where supported, all (1Fh).
-    ChannelDisable { channel_select: u8 },
+    ChannelDisable {
+        channel_select: u8,
+    },
     /// 16h/17h: global (WIR[12:8] don't care).
     WoscRun,
     WoscCount,
@@ -148,10 +190,11 @@ impl Instruction {
             | Instruction::ReadLfsrCompareSticky { channel_select }
             | Instruction::ExtestRx { channel_select }
             | Instruction::ExtestTx { channel_select }
-            | Instruction::ChannelDisable { channel_select } => Self::names(channel_select, channel),
-            Instruction::SelfRep { channels, .. } | Instruction::SelfRepResults { channels, .. } => {
-                channels & (1 << channel) != 0
+            | Instruction::ChannelDisable { channel_select } => {
+                Self::names(channel_select, channel)
             }
+            Instruction::SelfRep { channels, .. }
+            | Instruction::SelfRepResults { channels, .. } => channels & (1 << channel) != 0,
         }
     }
     /// WIR[12:8] names `channel` directly or selects all channels (1Fh).
@@ -200,7 +243,10 @@ impl DestructiveAccess {
     /// The rule source and the cited fact kind of this access's lock.
     pub(crate) fn lock_rule(&self) -> (&'static str, crate::contracts::FactKey) {
         if self.instruction == DA_ACCESS {
-            ("JESD238B.01 section 13.1", crate::contracts::FactKey::StackFact)
+            (
+                "JESD238B.01 section 13.1",
+                crate::contracts::FactKey::StackFact,
+            )
         } else {
             (
                 "JESD238B.01 Table 133 note 4",
@@ -427,8 +473,12 @@ impl PortState {
             Instruction::SelfRepResults { .. } => {
                 self.results_shift.first().copied().unwrap_or(Logic::X)
             }
-            Instruction::DwordMisr { .. } => self.dword_misr_shift.first().copied().unwrap_or(Logic::X),
-            Instruction::AwordMisr { .. } => self.aword_misr_shift.first().copied().unwrap_or(Logic::X),
+            Instruction::DwordMisr { .. } => {
+                self.dword_misr_shift.first().copied().unwrap_or(Logic::X)
+            }
+            Instruction::AwordMisr { .. } => {
+                self.aword_misr_shift.first().copied().unwrap_or(Logic::X)
+            }
             Instruction::AwordMisrConfig { .. } => {
                 self.aword_config_shift.first().copied().unwrap_or(Logic::X)
             }
@@ -493,7 +543,9 @@ impl PortState {
         if self.disabled
             && matches!(
                 self.instruction,
-                Instruction::ExtestRx { .. } | Instruction::ExtestTx { .. } | Instruction::ChannelId { .. }
+                Instruction::ExtestRx { .. }
+                    | Instruction::ExtestTx { .. }
+                    | Instruction::ChannelId { .. }
             )
         {
             return false;
@@ -852,13 +904,16 @@ impl PortState {
                             }
                             if capture {
                                 // Only SR_PROGRESS is captured (section 13.5.21).
-                                let progress = next.row_views.as_ref().map(|v| v.progress).ok_or_else(|| {
-                                    PortViolation::unsupported(
-                                        "row repair configuration",
-                                        "JESD238B.01 section 13.5.21",
-                                        "SELF_REP requires declared self repair support",
-                                    )
-                                })?;
+                                let progress =
+                                    next.row_views.as_ref().map(|v| v.progress).ok_or_else(
+                                        || {
+                                            PortViolation::unsupported(
+                                                "row repair configuration",
+                                                "JESD238B.01 section 13.5.21",
+                                                "SELF_REP requires declared self repair support",
+                                            )
+                                        },
+                                    )?;
                                 next.self_shift[0] = progress[0];
                                 next.self_shift[1] = progress[1];
                             } else if shift {
@@ -958,30 +1013,39 @@ impl PortState {
                                 });
                             }
                         }
-                        Instruction::ChannelDisable { channel_select } if chosen(channel_select) => {
+                        Instruction::ChannelDisable { channel_select }
+                            if chosen(channel_select) =>
+                        {
                             // Write-only 1-bit WDR (Table 125).
                             if shift {
                                 next.serial_out = next.channel_disable_shift.unwrap_or(Logic::X);
-                                next.channel_disable_shift =
-                                    Some(if input.known().is_some() { input } else { Logic::X });
+                                next.channel_disable_shift = Some(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
                             }
                         }
                         Instruction::WoscRun => {
                             if shift {
                                 next.serial_out = next.wosc_run_shift.unwrap_or(Logic::X);
-                                next.wosc_run_shift =
-                                    Some(if input.known().is_some() { input } else { Logic::X });
+                                next.wosc_run_shift = Some(if input.known().is_some() {
+                                    input
+                                } else {
+                                    Logic::X
+                                });
                             }
                         }
                         Instruction::WoscCount => {
                             if capture {
-                                next.wosc_count_shift = next.wosc_view.clone().ok_or_else(|| {
-                                    PortViolation::unsupported(
-                                        "WOSC configuration",
-                                        "JESD238B.01 section 13.5.18",
-                                        "WOSC requires declared oscillator support",
-                                    )
-                                })?;
+                                next.wosc_count_shift =
+                                    next.wosc_view.clone().ok_or_else(|| {
+                                        PortViolation::unsupported(
+                                            "WOSC configuration",
+                                            "JESD238B.01 section 13.5.18",
+                                            "WOSC requires declared oscillator support",
+                                        )
+                                    })?;
                             } else if shift {
                                 if next.wosc_count_shift.len() != 25 {
                                     next.wosc_count_shift = vec![Logic::X; 25];
@@ -990,7 +1054,9 @@ impl PortState {
                                 next.wosc_count_shift.push(Logic::X); // Read-only (§13.3.1).
                             }
                         }
-                        Instruction::AwordMisrConfig { channel_select } if chosen(channel_select) => {
+                        Instruction::AwordMisrConfig { channel_select }
+                            if chosen(channel_select) =>
+                        {
                             // Write-only (Table 119): Capture has no effect.
                             if shift {
                                 if next.aword_config_shift.len() != 8 {
@@ -1100,10 +1166,26 @@ impl PortState {
                     let channel = (next.wir_value >> 8) as u8;
                     if matches!(
                         opcode,
-                        1 | 2 | 6 | 7 | 8 | 9 | 0x0a | 0x0b | 0x14 | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x13 | 0x15
-                            | 0x18 | 0x19 | 0x1a | 0x1b
-                    )
-                        && next.wir_known_mask & 0x1f00 != 0x1f00
+                        1 | 2
+                            | 6
+                            | 7
+                            | 8
+                            | 9
+                            | 0x0a
+                            | 0x0b
+                            | 0x14
+                            | 0x0d
+                            | 0x0e
+                            | 0x10
+                            | 0x11
+                            | 0x12
+                            | 0x13
+                            | 0x15
+                            | 0x18
+                            | 0x19
+                            | 0x1a
+                            | 0x1b
+                    ) && next.wir_known_mask & 0x1f00 != 0x1f00
                     {
                         return Err(PortViolation::unknown(
                             "WIR channel evidence",
@@ -1115,7 +1197,8 @@ impl PortState {
                         0 => Instruction::Bypass,
                         5 => Instruction::HbmReset,
                         0x0b if channel <= 0x0f || channel == 0x1f => {
-                            if chosen(channel) && !next.disabled && next.channel_id_config.is_none() {
+                            if chosen(channel) && !next.disabled && next.channel_id_config.is_none()
+                            {
                                 return Err(PortViolation::unsupported(
                                     "CHANNEL_ID output timing",
                                     "JESD238B.01 Tables 118/134",
@@ -1239,7 +1322,9 @@ impl PortState {
                                 }
                                 _ => {}
                             }
-                            Instruction::ChannelDisable { channel_select: channel }
+                            Instruction::ChannelDisable {
+                                channel_select: channel,
+                            }
                         }
                         0x14 => {
                             return Err(PortViolation::needs(
@@ -1271,9 +1356,13 @@ impl PortState {
                                 ));
                             }
                             if opcode == 1 {
-                                Instruction::ExtestRx { channel_select: channel }
+                                Instruction::ExtestRx {
+                                    channel_select: channel,
+                                }
                             } else {
-                                Instruction::ExtestTx { channel_select: channel }
+                                Instruction::ExtestTx {
+                                    channel_select: channel,
+                                }
                             }
                         }
                         1 | 2 => {
@@ -1336,7 +1425,8 @@ impl PortState {
                         0x1a | 0x1b if matches!(channel, 0x1c | 0x1d) => {
                             // The groups are vendor specific: without them no
                             // wrapper can tell whether it is selected.
-                            let Some((c, d)) = next.row_views.as_ref().and_then(|v| v.groups) else {
+                            let Some((c, d)) = next.row_views.as_ref().and_then(|v| v.groups)
+                            else {
                                 return Err(PortViolation::unsupported(
                                     "self repair channel groups",
                                     "JESD238B.01 Table 108 notes 4/5; section 6.12",

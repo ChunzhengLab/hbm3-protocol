@@ -139,13 +139,12 @@ fn geometry_and_reserved_defaults_are_known_without_inventing_vendor_fields() {
         let mut c = config();
         c.device_identity = None;
         c.density_code = format!("{density:04b}");
-        c.timings
-            .insert(Timing::CcdReadSid, {
-                // Table 93 note 17: tCCDS + 1 nCK.
-                let mut p = c.timings[&Timing::CcdShort].clone();
-                p.value += 1;
-                p
-            });
+        c.timings.insert(Timing::CcdReadSid, {
+            // Table 93 note 17: tCCDS + 1 nCK.
+            let mut p = c.timings[&Timing::CcdShort].clone();
+            p.value += 1;
+            p
+        });
         let mut s = Simulator::new(c.validate().unwrap());
         let mut at = 1;
         load(&mut s, &mut at, 14);

@@ -99,7 +99,9 @@ impl WriteStrobeConfig {
     }
     /// How long after its latch a sample stays provisional.
     fn confirmation(&self) -> u64 {
-        self.hold.0.max(self.pulse_width.0.saturating_sub(self.setup.0))
+        self.hold
+            .0
+            .max(self.pulse_width.0.saturating_sub(self.setup.0))
     }
 }
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -205,7 +207,15 @@ impl WriteStrobeReceiver {
         parity_latency: Option<u8>,
         metadata: bool,
     ) -> Result<Self> {
-        Self::build(transfer, command_at, config, wdbi, parity_latency, metadata, false)
+        Self::build(
+            transfer,
+            command_at,
+            config,
+            wdbi,
+            parity_latency,
+            metadata,
+            false,
+        )
     }
     /// DWORD loopback WRITE (section 6.8.2 f, REF:6030–6042): the same WDQS
     /// train, latch and windows; DQ, DBI (with WDBI on), ECC and SEV are all
@@ -217,7 +227,15 @@ impl WriteStrobeReceiver {
         wdbi: bool,
         parity_latency: Option<u8>,
     ) -> Result<Self> {
-        Self::build(transfer, command_at, config, wdbi, parity_latency, true, true)
+        Self::build(
+            transfer,
+            command_at,
+            config,
+            wdbi,
+            parity_latency,
+            true,
+            true,
+        )
     }
     fn build(
         transfer: String,
@@ -305,7 +323,8 @@ impl WriteStrobeReceiver {
                 .collect::<Result<Vec<_>>>()?
         };
         // A frame is confirmed once its latest lane is.
-        let frame_confirmation = latch.iter().map(|d| d.0).max().unwrap_or(0) + config.confirmation();
+        let frame_confirmation =
+            latch.iter().map(|d| d.0).max().unwrap_or(0) + config.confirmation();
         let sampler = ClockedSampler::new(
             PinBus::new(definitions)?,
             ClockedConfig {
@@ -632,7 +651,11 @@ impl WriteStrobeReceiver {
                     let mut raw = crate::loopback::RawLanes::default();
                     let known = |r: &SampleReport| r.value.filter(|_| r.faults.is_empty());
                     for byte in 0..4 {
-                        let value = if self.wdbi { known(&frame.lanes[32 + byte]) } else { Some(false) };
+                        let value = if self.wdbi {
+                            known(&frame.lanes[32 + byte])
+                        } else {
+                            Some(false)
+                        };
                         if let Some(high) = value {
                             raw.dbi_known |= 1 << byte;
                             raw.dbi |= u8::from(high) << byte;

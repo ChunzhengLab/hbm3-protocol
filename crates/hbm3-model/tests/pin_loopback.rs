@@ -25,7 +25,15 @@ fn cfg() -> Config {
         serde_json::from_str(include_str!("../../../profiles/synthetic-pin-powerup.json")).unwrap();
     v["mrs"] = pins["mrs"].clone();
     v["wsp"] = pins["wsp"].clone();
-    v["features"] = serde_json::json!(["refresh", "power_down", "self_refresh", "mrs", "mbist", "read_dbi", "write_dbi"]);
+    v["features"] = serde_json::json!([
+        "refresh",
+        "power_down",
+        "self_refresh",
+        "mrs",
+        "mbist",
+        "read_dbi",
+        "write_dbi"
+    ]);
     let m = v.as_object_mut().unwrap();
     m.remove("ca_parity");
     m.remove("refresh_accounting");
@@ -41,15 +49,37 @@ fn drive(e: &mut Events, at: u64, pin: impl Into<String>, value: Logic) {
     let pin = pin.into();
     let list = e.entry(at).or_default();
     list.retain(|d| d.pin != pin);
-    list.push(PinDrive { pin, driver: Driver::Controller, value });
+    list.push(PinDrive {
+        pin,
+        driver: Driver::Controller,
+        value,
+    });
 }
 fn bit(b: bool) -> Logic {
     if b { Logic::One } else { Logic::Zero }
 }
 fn mrs(address: u8, value: u8) -> [[bool; 8]; 2] {
     [
-        [false, false, false, address & 16 != 0, value & 32 != 0, value & 64 != 0, value & 128 != 0, address & 1 != 0],
-        [address & 2 != 0, address & 4 != 0, address & 8 != 0, value & 1 != 0, value & 2 != 0, value & 4 != 0, value & 8 != 0, value & 16 != 0],
+        [
+            false,
+            false,
+            false,
+            address & 16 != 0,
+            value & 32 != 0,
+            value & 64 != 0,
+            value & 128 != 0,
+            address & 1 != 0,
+        ],
+        [
+            address & 2 != 0,
+            address & 4 != 0,
+            address & 8 != 0,
+            value & 1 != 0,
+            value & 2 != 0,
+            value & 4 != 0,
+            value & 8 != 0,
+            value & 16 != 0,
+        ],
     ]
 }
 /// WRITE to PC0 bank 0 column 3 (Table 31, as in tests/pin_write.rs).
@@ -64,9 +94,17 @@ fn beat(k: u64) -> (Beat, RawLanes) {
         Beat {
             value,
             known_mask: u32::MAX,
-            metadata: Some(Metadata { value: (k % 4) as u8, known_mask: 3 }),
+            metadata: Some(Metadata {
+                value: (k % 4) as u8,
+                known_mask: 3,
+            }),
         },
-        RawLanes { dbi: (k * 3 % 16) as u8, dbi_known: 15, sev: ((k + 1) % 4) as u8, sev_known: 3 },
+        RawLanes {
+            dbi: (k * 3 % 16) as u8,
+            dbi_known: 15,
+            sev: ((k + 1) % 4) as u8,
+            sev_known: 3,
+        },
     )
 }
 const PDE: u64 = 60;
@@ -86,10 +124,22 @@ const RD: u64 = 110;
 fn events_with(mode: u8, read: bool) -> (Events, u64) {
     let mut e = Events::new();
     for (p, v) in [
-        ("CK_t", false), ("CK_c", true), ("RESET_n", true), ("WRST_n", false),
-        ("WRCK", false), ("SelectWIR", false), ("CaptureWR", false), ("ShiftWR", false),
-        ("UpdateWR", false), ("WSI", false), ("WDQS0_t", false), ("WDQS0_c", true),
-        ("WDQS1_t", false), ("WDQS1_c", true), ("ARFU", false), ("APAR", false),
+        ("CK_t", false),
+        ("CK_c", true),
+        ("RESET_n", true),
+        ("WRST_n", false),
+        ("WRCK", false),
+        ("SelectWIR", false),
+        ("CaptureWR", false),
+        ("ShiftWR", false),
+        ("UpdateWR", false),
+        ("WSI", false),
+        ("WDQS0_t", false),
+        ("WDQS0_c", true),
+        ("WDQS1_t", false),
+        ("WDQS1_c", true),
+        ("ARFU", false),
+        ("APAR", false),
     ] {
         drive(&mut e, 0, p, bit(v));
     }
@@ -205,7 +255,10 @@ fn command_level_with(mode: u8, read: bool) -> Simulator {
     let send = |s: &mut Simulator, at: u64, id: &str, command: Command| {
         s.enqueue_batch(InputBatch {
             at: SimTime(at),
-            commands: vec![CommandInput { id: id.into(), command }],
+            commands: vec![CommandInput {
+                id: id.into(),
+                command,
+            }],
             writes: vec![],
             parities: vec![],
             ecc_reads: vec![],
@@ -213,17 +266,58 @@ fn command_level_with(mode: u8, read: bool) -> Simulator {
         })
         .unwrap();
     };
-    send(&mut s, 10 * NS, "mr0", Command::ModeRegisterSet { address: 0, value: 3 });
-    send(&mut s, 25 * NS, "mr7a", Command::ModeRegisterSet { address: 7, value: 1 });
-    send(&mut s, 40 * NS, "mr7b", Command::ModeRegisterSet { address: 7, value: 1 | (mode << 3) });
+    send(
+        &mut s,
+        10 * NS,
+        "mr0",
+        Command::ModeRegisterSet {
+            address: 0,
+            value: 3,
+        },
+    );
+    send(
+        &mut s,
+        25 * NS,
+        "mr7a",
+        Command::ModeRegisterSet {
+            address: 7,
+            value: 1,
+        },
+    );
+    send(
+        &mut s,
+        40 * NS,
+        "mr7b",
+        Command::ModeRegisterSet {
+            address: 7,
+            value: 1 | (mode << 3),
+        },
+    );
     send(&mut s, PDE * NS, "pde", Command::PowerDownEnter);
-    send(&mut s, WR * NS, "w", Command::Write { bank: BankKey { pc: 0, sid: 0, bank: 0 }, column: 3 });
+    send(
+        &mut s,
+        WR * NS,
+        "w",
+        Command::Write {
+            bank: BankKey {
+                pc: 0,
+                sid: 0,
+                bank: 0,
+            },
+            column: 3,
+        },
+    );
     for k in 0..8u64 {
         let (b, raw) = beat(k);
         s.enqueue_batch(InputBatch {
             at: SimTime((WR + 4) * NS + k * UI),
             commands: vec![],
-            writes: vec![WriteInput { transfer: "w".into(), index: k as u8, beat: b, raw: Some(raw) }],
+            writes: vec![WriteInput {
+                transfer: "w".into(),
+                index: k as u8,
+                beat: b,
+                raw: Some(raw),
+            }],
             parities: vec![],
             ecc_reads: vec![],
             ecs_cycles: vec![],
@@ -231,9 +325,22 @@ fn command_level_with(mode: u8, read: bool) -> Simulator {
         .unwrap();
     }
     if read {
-        send(&mut s, RD * NS, "r", Command::Read { bank: BankKey { pc: 0, sid: 0, bank: 0 }, column: 3 });
+        send(
+            &mut s,
+            RD * NS,
+            "r",
+            Command::Read {
+                bank: BankKey {
+                    pc: 0,
+                    sid: 0,
+                    bank: 0,
+                },
+                column: 3,
+            },
+        );
     }
-    s.run_until(SimTime(((if read { RD } else { WR }) + 20) * NS)).unwrap();
+    s.run_until(SimTime(((if read { RD } else { WR }) + 20) * NS))
+        .unwrap();
     s
 }
 #[test]
@@ -266,7 +373,11 @@ fn power_down_exit_still_registers_after_the_loopback_operation() {
     let exits = s
         .drain_observations()
         .into_iter()
-        .filter(|o| o.command.as_ref().is_some_and(|c| c.command == Command::PowerDownExit))
+        .filter(|o| {
+            o.command
+                .as_ref()
+                .is_some_and(|c| c.command == Command::PowerDownExit)
+        })
         .count();
     assert_eq!(exits, 1);
 }
@@ -306,7 +417,10 @@ fn a_loopback_read_drives_raw_lanes_and_copies_dq2_onto_dpar() {
         let (written, written_raw) = beat(k as u64);
         let beat = o.beat.unwrap();
         let raw: RawLanes = serde_json::from_str(&o.detail).unwrap();
-        assert_eq!((beat.value, raw.dbi, raw.sev), (written.value, written_raw.dbi, written_raw.sev));
+        assert_eq!(
+            (beat.value, raw.dbi, raw.sev),
+            (written.value, written_raw.dbi, written_raw.sev)
+        );
         // Data edge k: RD + RL + k UI (tWDQS2DQ_O 0 in this profile).
         let at = (RD + 6) * NS + k as u64 * UI;
         let p = &pins
@@ -317,10 +431,18 @@ fn a_loopback_read_drives_raw_lanes_and_copies_dq2_onto_dpar() {
             .pins;
         assert_eq!(beat.known_mask, u32::MAX);
         for i in 0..32 {
-            assert_eq!(p[&format!("DQ{i}")].value, level(beat.value >> i & 1 != 0), "beat {k} DQ{i}");
+            assert_eq!(
+                p[&format!("DQ{i}")].value,
+                level(beat.value >> i & 1 != 0),
+                "beat {k} DQ{i}"
+            );
         }
         for i in 0..4 {
-            assert_eq!(p[&format!("DBI{i}")].value, level(raw.dbi >> i & 1 != 0), "beat {k} DBI{i}");
+            assert_eq!(
+                p[&format!("DBI{i}")].value,
+                level(raw.dbi >> i & 1 != 0),
+                "beat {k} DBI{i}"
+            );
         }
         let md = beat.metadata.unwrap();
         for i in 0..2 {
@@ -346,7 +468,12 @@ fn dpar_is_unspecified_outside_lfsr_and_register_reads() {
     run(&mut s, &e, end).unwrap();
     let pins = s.drain_read_pins();
     let at = (RD + 6) * NS;
-    let p = &pins.iter().find(|(pc, v)| *pc == 0 && v.at == SimTime(at)).unwrap().1.pins;
+    let p = &pins
+        .iter()
+        .find(|(pc, v)| *pc == 0 && v.at == SimTime(at))
+        .unwrap()
+        .1
+        .pins;
     assert_eq!(p["DPAR"].value, Logic::X);
 }
 
@@ -408,12 +535,27 @@ fn aword_setup(ck_runs_on: bool) -> (ActPinSession, Wire, u64) {
     .unwrap();
     // With CK running, the port edges fall in CK's LOW half (x.75 ns), so
     // only the stopped-clock requirement can reject the handover.
-    let mut w = Wire { e: Events::new(), r: 300 * NS + if ck_runs_on { 750_000 } else { 0 } };
+    let mut w = Wire {
+        e: Events::new(),
+        r: 300 * NS + if ck_runs_on { 750_000 } else { 0 },
+    };
     for (p, v) in [
-        ("CK_t", false), ("CK_c", true), ("RESET_n", true), ("WRST_n", false),
-        ("WRCK", false), ("SelectWIR", false), ("CaptureWR", false), ("ShiftWR", false),
-        ("UpdateWR", false), ("WSI", false), ("WDQS0_t", false), ("WDQS0_c", true),
-        ("WDQS1_t", false), ("WDQS1_c", true), ("ARFU", false), ("APAR", false),
+        ("CK_t", false),
+        ("CK_c", true),
+        ("RESET_n", true),
+        ("WRST_n", false),
+        ("WRCK", false),
+        ("SelectWIR", false),
+        ("CaptureWR", false),
+        ("ShiftWR", false),
+        ("UpdateWR", false),
+        ("WSI", false),
+        ("WDQS0_t", false),
+        ("WDQS0_c", true),
+        ("WDQS1_t", false),
+        ("WDQS1_c", true),
+        ("ARFU", false),
+        ("APAR", false),
     ] {
         drive(&mut w.e, 0, p, bit(v));
     }
@@ -430,7 +572,11 @@ fn aword_setup(ck_runs_on: bool) -> (ActPinSession, Wire, u64) {
         } else {
             [true; 10]
         };
-        let col = if cycle == 10 { mrs(0, 0x40)[usize::from(!rising)] } else { [true; 8] };
+        let col = if cycle == 10 {
+            mrs(0, 0x40)[usize::from(!rising)]
+        } else {
+            [true; 8]
+        };
         let mut ones = row.iter().filter(|b| **b).count() + col.iter().filter(|b| **b).count();
         for (i, b) in row.iter().enumerate() {
             drive(&mut w.e, at - 20_000, format!("R{i}"), bit(*b));
@@ -539,7 +685,6 @@ fn aword_enable_and_disable_need_ck_stopped_and_r0_low() {
     assert!(!s.loopback().aword_config.enabled);
 }
 
-
 /// Events in (from, to] with the session's own wakeups in between.
 fn run_span(s: &mut ActPinSession, e: &Events, from: u64, to: u64) -> Result<(), String> {
     for (at, drives) in e.range(from + 1..=to) {
@@ -597,15 +742,30 @@ fn loopback_writes_on_both_pcs_feed_their_own_misr_bytes() {
             let (b, raw) = beat(edge - 4 + 8);
             let d = t + LATCH - 125_000;
             for i in 0..32 {
-                drive(&mut e, d, format!("DQ{}", 32 + i), bit(b.value >> i & 1 != 0));
+                drive(
+                    &mut e,
+                    d,
+                    format!("DQ{}", 32 + i),
+                    bit(b.value >> i & 1 != 0),
+                );
             }
             for i in 0..4 {
-                drive(&mut e, d, format!("DBI{}", 4 + i), bit(raw.dbi >> i & 1 != 0));
+                drive(
+                    &mut e,
+                    d,
+                    format!("DBI{}", 4 + i),
+                    bit(raw.dbi >> i & 1 != 0),
+                );
             }
             let md = b.metadata.unwrap().value;
             for i in 0..2 {
                 drive(&mut e, d, format!("ECC{}", 2 + i), bit(md >> i & 1 != 0));
-                drive(&mut e, d, format!("SEV{}", 2 + i), bit(raw.sev >> i & 1 != 0));
+                drive(
+                    &mut e,
+                    d,
+                    format!("SEV{}", 2 + i),
+                    bit(raw.sev >> i & 1 != 0),
+                );
             }
         }
     }
@@ -616,7 +776,10 @@ fn loopback_writes_on_both_pcs_feed_their_own_misr_bytes() {
     let send = |s: &mut Simulator, at: u64, id: &str, command: Command| {
         s.enqueue_batch(InputBatch {
             at: SimTime(at),
-            commands: vec![CommandInput { id: id.into(), command }],
+            commands: vec![CommandInput {
+                id: id.into(),
+                command,
+            }],
             writes: vec![],
             parities: vec![],
             ecc_reads: vec![],
@@ -624,22 +787,73 @@ fn loopback_writes_on_both_pcs_feed_their_own_misr_bytes() {
         })
         .unwrap();
     };
-    send(&mut c, 10 * NS, "mr0", Command::ModeRegisterSet { address: 0, value: 3 });
-    send(&mut c, 25 * NS, "mr7a", Command::ModeRegisterSet { address: 7, value: 1 });
-    send(&mut c, 40 * NS, "mr7b", Command::ModeRegisterSet { address: 7, value: 1 | (3 << 3) });
+    send(
+        &mut c,
+        10 * NS,
+        "mr0",
+        Command::ModeRegisterSet {
+            address: 0,
+            value: 3,
+        },
+    );
+    send(
+        &mut c,
+        25 * NS,
+        "mr7a",
+        Command::ModeRegisterSet {
+            address: 7,
+            value: 1,
+        },
+    );
+    send(
+        &mut c,
+        40 * NS,
+        "mr7b",
+        Command::ModeRegisterSet {
+            address: 7,
+            value: 1 | (3 << 3),
+        },
+    );
     send(&mut c, PDE * NS, "pde", Command::PowerDownEnter);
-    send(&mut c, WR * NS, "w0", Command::Write { bank: BankKey { pc: 0, sid: 0, bank: 0 }, column: 3 });
-    send(&mut c, (WR + 1) * NS, "w1", Command::Write { bank: BankKey { pc: 1, sid: 0, bank: 0 }, column: 3 });
+    send(
+        &mut c,
+        WR * NS,
+        "w0",
+        Command::Write {
+            bank: BankKey {
+                pc: 0,
+                sid: 0,
+                bank: 0,
+            },
+            column: 3,
+        },
+    );
+    send(
+        &mut c,
+        (WR + 1) * NS,
+        "w1",
+        Command::Write {
+            bank: BankKey {
+                pc: 1,
+                sid: 0,
+                bank: 0,
+            },
+            column: 3,
+        },
+    );
     let mut writes = BTreeMap::<u64, Vec<WriteInput>>::new();
     for (transfer, offset, base) in [("w0", WR + 4, 0u64), ("w1", WR + 5, 8)] {
         for k in 0..8u64 {
             let (b, raw) = beat(base + k);
-            writes.entry(offset * NS + k * UI).or_default().push(WriteInput {
-                transfer: transfer.into(),
-                index: k as u8,
-                beat: b,
-                raw: Some(raw),
-            });
+            writes
+                .entry(offset * NS + k * UI)
+                .or_default()
+                .push(WriteInput {
+                    transfer: transfer.into(),
+                    index: k as u8,
+                    beat: b,
+                    raw: Some(raw),
+                });
         }
     }
     for (at, writes) in writes {
@@ -673,7 +887,9 @@ fn reset_inside_a_loopback_burst_forgets_the_misr_without_revival() {
     let mut e2 = Events::new();
     for (at, ds) in e {
         let keep: Vec<PinDrive> = if at > reset {
-            ds.into_iter().filter(|d| d.pin.starts_with("WDQS") || d.pin.starts_with("DQ")).collect()
+            ds.into_iter()
+                .filter(|d| d.pin.starts_with("WDQS") || d.pin.starts_with("DQ"))
+                .collect()
         } else {
             ds
         };

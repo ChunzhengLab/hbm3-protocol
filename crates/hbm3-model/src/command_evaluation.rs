@@ -628,8 +628,11 @@ impl Simulator {
                     | Command::ModeRegisterSet { .. }
             );
             // RDA/WRA arrive as READ/WRITE marked automatic.
-            if matches!(issued.command, Command::ReadAuto { .. } | Command::WriteAuto { .. })
-                || (automatic && matches!(issued.command, Command::Read { .. } | Command::Write { .. }))
+            if matches!(
+                issued.command,
+                Command::ReadAuto { .. } | Command::WriteAuto { .. }
+            ) || (automatic
+                && matches!(issued.command, Command::Read { .. } | Command::Write { .. }))
             {
                 out.coverage.unsupported_command = true;
                 gate(
@@ -1160,26 +1163,28 @@ impl Simulator {
                     Command::Precharge { bank } => Some(bank.pc),
                     _ => None,
                 };
-                let prior_all = matches!(prior.command, Command::PrechargeAll { pc } if Some(pc) == target_pc);
-                let disallowed = target_pc.is_some() && (exit || prior_all) || match issued.command {
-                    Command::PrechargeAll { pc } => {
-                        matches!(
-                            prior.command,
-                            Command::Activate { .. }
-                                | Command::Precharge { .. }
-                                | Command::RefreshBank { .. }
-                                | Command::RefreshAll { .. }
-                                | Command::RefreshManagementAll { .. }
-                                | Command::RefreshManagementBank { .. }
-                        ) && (bank_of(&prior.command).is_some_and(|b| b.pc == pc)
-                            || matches!(prior.command, Command::RefreshAll { pc: p } | Command::RefreshManagementAll { pc: p } if pc == p))
-                    }
-                    Command::Precharge { bank } => {
-                        bank_of(&prior.command) == Some(bank)
-                            || matches!(prior.command, Command::RefreshAll { pc } | Command::RefreshManagementAll { pc } if pc == bank.pc)
-                    }
-                    _ => false,
-                };
+                let prior_all =
+                    matches!(prior.command, Command::PrechargeAll { pc } if Some(pc) == target_pc);
+                let disallowed = target_pc.is_some() && (exit || prior_all)
+                    || match issued.command {
+                        Command::PrechargeAll { pc } => {
+                            matches!(
+                                prior.command,
+                                Command::Activate { .. }
+                                    | Command::Precharge { .. }
+                                    | Command::RefreshBank { .. }
+                                    | Command::RefreshAll { .. }
+                                    | Command::RefreshManagementAll { .. }
+                                    | Command::RefreshManagementBank { .. }
+                            ) && (bank_of(&prior.command).is_some_and(|b| b.pc == pc)
+                                || matches!(prior.command, Command::RefreshAll { pc: p } | Command::RefreshManagementAll { pc: p } if pc == p))
+                        }
+                        Command::Precharge { bank } => {
+                            bank_of(&prior.command) == Some(bank)
+                                || matches!(prior.command, Command::RefreshAll { pc } | Command::RefreshManagementAll { pc } if pc == bank.pc)
+                        }
+                        _ => false,
+                    };
                 if disallowed {
                     gate(
                         out,
@@ -1291,7 +1296,11 @@ impl Simulator {
                     .read(0)?
                     .is_some_and(|mr0| crate::data_parity::enabled(mr0, !read));
                 let own = self.config.raw().profile_ck_fs.is_none_or(|p| p == ck);
-                let pl = if parity_on { self.registers.parity_latency()? } else { 0 };
+                let pl = if parity_on {
+                    self.registers.parity_latency()?
+                } else {
+                    0
+                };
                 match range.parity_latency {
                     Some([min, max]) if parity_on && !(min..=max).contains(&pl) => gate(
                         out,
@@ -1312,7 +1321,9 @@ impl Simulator {
                         "MR latency applicability",
                         source,
                         None,
-                        format!("PL {pl} at tCK {ck} fs: the profile declares no PL range for this period"),
+                        format!(
+                            "PL {pl} at tCK {ck} fs: the profile declares no PL range for this period"
+                        ),
                         vec![self.source_cause(StateSubject::Mode(1))],
                     ),
                     _ => {}
@@ -1345,7 +1356,9 @@ impl Simulator {
                         "MR latency applicability",
                         source,
                         None,
-                        format!("{name} {cycles} x tCK {ck} fs below {timing:?} {bound} fs; reprogram with MRS"),
+                        format!(
+                            "{name} {cycles} x tCK {ck} fs below {timing:?} {bound} fs; reprogram with MRS"
+                        ),
                         vec![self.source_cause(StateSubject::Mode(register))],
                     );
                 }
@@ -1360,7 +1373,13 @@ impl Simulator {
         // precharge power-down or self refresh.
         let loopback_access = crate::loopback::enabled(issued.mr7)
             && (matches!(command, Command::Read { .. } | Command::Write { .. })
-                || matches!(command, Command::ModeRegisterSet { address: 7 | 15, .. }));
+                || matches!(
+                    command,
+                    Command::ModeRegisterSet {
+                        address: 7 | 15,
+                        ..
+                    }
+                ));
         if self.power_down_entered.is_some()
             && !loopback_access
             && !matches!(

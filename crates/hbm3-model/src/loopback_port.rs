@@ -31,18 +31,19 @@ impl Simulator {
         };
         let mut next = self.loopback.clone();
         let mut memory_loss = false;
-        let mut block = |status: S, rule: &str, source: &str, earliest: Option<SimTime>, detail: String| {
-            out.blockers.push(Blocker {
-                facts: vec![],
-                status,
-                scope: Scope::Channel,
-                rule: RuleRef::new(rule, source),
-                at: SimTime(at),
-                conditional_earliest_start: earliest,
-                evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
-                detail,
-            })
-        };
+        let mut block =
+            |status: S, rule: &str, source: &str, earliest: Option<SimTime>, detail: String| {
+                out.blockers.push(Blocker {
+                    facts: vec![],
+                    status,
+                    scope: Scope::Channel,
+                    rule: RuleRef::new(rule, source),
+                    at: SimTime(at),
+                    conditional_earliest_start: earliest,
+                    evidence: Evidence::References(vec![Cause::Fact(before.evidence_ref())]),
+                    detail,
+                })
+            };
         if matches!(event, PortEvent::Reset) {
             next.wrapper_reset();
             return Ok(Some(PreparedLoopback {
@@ -79,14 +80,18 @@ impl Simulator {
                     self.loopback.aword_updated
                 };
                 if let Some(updated) = updated {
-                    let ready = updated.checked_add(crate::types::SimDuration(config.capture_delay.value))?;
+                    let ready = updated
+                        .checked_add(crate::types::SimDuration(config.capture_delay.value))?;
                     if SimTime(at) < ready {
                         block(
                             S::NeedsAction,
                             "tSMISR",
                             "JESD238B.01 sections 13.5.7/13.5.8; Table 134 note 11",
                             Some(ready),
-                            format!("MISR captured at {at} fs before tSMISR ends at {} fs", ready.0),
+                            format!(
+                                "MISR captured at {at} fs before tSMISR ends at {} fs",
+                                ready.0
+                            ),
                         );
                     }
                 }
@@ -136,7 +141,8 @@ impl Simulator {
                     );
                 }
                 let enabled = value & 4 != 0;
-                let low_power = self.power_down_entered.is_some() || self.self_refresh_entered.is_some();
+                let low_power =
+                    self.power_down_entered.is_some() || self.self_refresh_entered.is_some();
                 if enabled && !self.loopback.aword_config.enabled {
                     // Section 6.8.2 a/b: not with the DWORD modes; in
                     // precharge power-down or self refresh, or during
@@ -175,8 +181,10 @@ impl Simulator {
                 if value & 3 == 0 {
                     next.aword_preset();
                 }
-                next.config_valid_at =
-                    Some(SimTime(at).checked_add(crate::types::SimDuration(config.config_delay.value))?);
+                next.config_valid_at = Some(
+                    SimTime(at)
+                        .checked_add(crate::types::SimDuration(config.config_delay.value))?,
+                );
             }
             _ => {}
         }
@@ -212,7 +220,9 @@ impl Simulator {
         operation: &str,
         index: u8,
     ) -> Option<(crate::loopback::RawLanes, crate::pins::Logic)> {
-        self.loopback.read_raw.remove(&format!("{operation}#{index}"))
+        self.loopback
+            .read_raw
+            .remove(&format!("{operation}#{index}"))
     }
     pub fn loopback(&self) -> &LoopbackState {
         &self.loopback
@@ -226,7 +236,12 @@ impl Simulator {
         use crate::loopback::DwordMode;
         let first = index < 4;
         let mode = DwordMode::from_mr7(mr7);
-        if mr7 & 2 == 0 && matches!(mode, Some(DwordMode::Register | DwordMode::Misr | DwordMode::Compare)) {
+        if mr7 & 2 == 0
+            && matches!(
+                mode,
+                Some(DwordMode::Register | DwordMode::Misr | DwordMode::Compare)
+            )
+        {
             for byte in 0..4 {
                 let b = usize::from(pc) * 4 + byte;
                 self.loopback.dword[b] = Word::unknown();
@@ -277,7 +292,10 @@ impl Simulator {
         };
         if write {
             let beat = supplied.ok_or("internal: confirmed loopback write without data")?;
-            let raw = self.loopback.raw_inputs.remove(&format!("{operation}#{index}"));
+            let raw = self
+                .loopback
+                .raw_inputs
+                .remove(&format!("{operation}#{index}"));
             // WDBI disabled: DBI data are internally 0 (section 6.8.2 f).
             let wdbi = mode.mr0 & 2 != 0;
             let mut groups = self
@@ -287,13 +305,15 @@ impl Simulator {
                 .unwrap_or([Word::unknown(); 4]);
             for (byte, group) in groups.iter_mut().enumerate() {
                 let head = if byte < 2 {
-                    beat.metadata
-                        .map_or(crate::pins::Logic::X, |m| {
-                            bit(m.known_mask >> byte & 1 != 0, m.value >> byte & 1 != 0)
-                        })
+                    beat.metadata.map_or(crate::pins::Logic::X, |m| {
+                        bit(m.known_mask >> byte & 1 != 0, m.value >> byte & 1 != 0)
+                    })
                 } else {
                     raw.map_or(crate::pins::Logic::X, |r| {
-                        bit(r.sev_known >> (byte - 2) & 1 != 0, r.sev >> (byte - 2) & 1 != 0)
+                        bit(
+                            r.sev_known >> (byte - 2) & 1 != 0,
+                            r.sev >> (byte - 2) & 1 != 0,
+                        )
                     })
                 };
                 group.set(dword_bit(0, q), head);
@@ -301,7 +321,10 @@ impl Simulator {
                     let lane = 8 * byte + dq;
                     group.set(
                         dword_bit(1 + dq as u32, q),
-                        bit(beat.known_mask >> lane & 1 != 0, beat.value >> lane & 1 != 0),
+                        bit(
+                            beat.known_mask >> lane & 1 != 0,
+                            beat.value >> lane & 1 != 0,
+                        ),
                     );
                 }
                 let dbi = if !wdbi {
@@ -388,7 +411,12 @@ impl Simulator {
             };
             for dq in 0..8u32 {
                 let lane = 8 * byte as u32 + dq;
-                set(&mut beat.known_mask, &mut beat.value, lane, group.bit(dword_bit(1 + dq, q)));
+                set(
+                    &mut beat.known_mask,
+                    &mut beat.value,
+                    lane,
+                    group.bit(dword_bit(1 + dq, q)),
+                );
             }
             let head = group.bit(dword_bit(0, q));
             let dbi = group.bit(dword_bit(9, q));

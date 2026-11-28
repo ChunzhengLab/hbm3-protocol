@@ -465,7 +465,8 @@ fn batches(trace: &[Step], reset_at: Option<u64>) -> BTreeMap<u64, InputBatch> {
                             value,
                             known_mask: u32::MAX,
                             ..Default::default()
-                        }, raw: None,
+                        },
+                        raw: None,
                     });
             }
         }

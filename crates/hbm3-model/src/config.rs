@@ -347,8 +347,11 @@ impl CaInputConfig {
         // The top level belongs to the profile's own period, also after a
         // clock epoch moved `ck_period_fs`.
         let own = c.profile_ck_fs.unwrap_or(c.ck_period_fs);
-        let entries = std::iter::once((own, &self.setup, &self.hold, &self.pulse_width))
-            .chain(self.periods.iter().map(|p| (p.period_fs, &p.setup, &p.hold, &p.pulse_width)));
+        let entries = std::iter::once((own, &self.setup, &self.hold, &self.pulse_width)).chain(
+            self.periods
+                .iter()
+                .map(|p| (p.period_fs, &p.setup, &p.hold, &p.pulse_width)),
+        );
         for (period, setup, hold, width) in entries {
             for p in [setup, hold, width] {
                 validate_parameter(p, c.kind)?;
@@ -357,7 +360,9 @@ impl CaInputConfig {
                 }
             }
             let declared = period == own
-                || c.clock_epochs.as_ref().is_some_and(|e| e.periods_fs.contains(&period));
+                || c.clock_epochs
+                    .as_ref()
+                    .is_some_and(|e| e.periods_fs.contains(&period));
             let timing = CaTiming {
                 setup: setup.value,
                 hold: hold.value,
@@ -404,7 +409,9 @@ pub const WRITE_DESKEW_GROUPS: [&[&str]; 6] = [
     &["DQ5", "DQ6", "DQ7", "DQ13", "DQ14", "DQ15", "DBI0", "DBI1"],
     &["DQ16", "DQ17", "DQ18", "DQ24", "DQ25", "DQ26"],
     &["DQ19", "DQ20", "DQ27", "DQ28", "RD1"],
-    &["DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3"],
+    &[
+        "DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3",
+    ],
 ];
 /// Table 92: tDQ2DQtra_I and tDQ2DQter_I (max, fs).
 pub const WRITE_SKEW_INTRA_FS: i64 = 10_000;
@@ -437,7 +444,9 @@ impl WriteInputConfig {
     fn validate(&self, kind: ProfileKind) -> Result<()> {
         validate_parameter(&self.wdqs2dq_i, kind)?;
         if self.wdqs2dq_i.unit != Unit::Fs || !(150_000..=900_000).contains(&self.wdqs2dq_i.value) {
-            return Err("write_input.wdqs2dq_i is tWDQS2DQ_I in fs, 150..=900 ps (Table 92)".into());
+            return Err(
+                "write_input.wdqs2dq_i is tWDQS2DQ_I in fs, 150..=900 ps (Table 92)".into(),
+            );
         }
         if self.offsets_evidence.document.trim().is_empty()
             || self.offsets_evidence.locator.trim().is_empty()
@@ -445,7 +454,10 @@ impl WriteInputConfig {
         {
             return Err("write_input.lane_offsets requires concrete source evidence".into());
         }
-        let all: Vec<&str> = WRITE_DESKEW_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+        let all: Vec<&str> = WRITE_DESKEW_GROUPS
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .collect();
         if self.lane_offsets.keys().any(|k| !all.contains(&k.as_str())) {
             return Err("write_input.lane_offsets names a pin outside the Table 39 groups".into());
         }
@@ -453,7 +465,9 @@ impl WriteInputConfig {
             let values: Vec<i64> = lanes.iter().map(|l| self.offset(l)).collect();
             values.iter().max().unwrap() - values.iter().min().unwrap()
         };
-        if WRITE_DESKEW_GROUPS.iter().any(|g| spread(g) > WRITE_SKEW_INTRA_FS)
+        if WRITE_DESKEW_GROUPS
+            .iter()
+            .any(|g| spread(g) > WRITE_SKEW_INTRA_FS)
             || spread(&all) > WRITE_SKEW_INTER_FS
         {
             return Err(
@@ -500,9 +514,13 @@ pub const READ_DESKEW_GROUPS: [&[&str]; 6] = [
     &["DQ0", "DQ1", "DQ2", "DQ8", "DQ9", "DQ10", "ECC0", "ECC1"],
     &["DQ3", "DQ4", "DQ11", "DQ12", "RD0", "DPAR"],
     &["DQ5", "DQ6", "DQ7", "DQ13", "DQ14", "DQ15", "DBI0", "DBI1"],
-    &["DQ16", "DQ17", "DQ18", "DQ24", "DQ25", "DQ26", "SEV0", "SEV1"],
+    &[
+        "DQ16", "DQ17", "DQ18", "DQ24", "DQ25", "DQ26", "SEV0", "SEV1",
+    ],
     &["DQ19", "DQ20", "DQ27", "DQ28", "RD1", "RDQS"],
-    &["DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3"],
+    &[
+        "DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3",
+    ],
 ];
 /// Table 92: tDQ2DQtra_O and tDQ2DQter_O (max, fs).
 pub const READ_SKEW_INTRA_FS: i64 = 10_000;
@@ -541,7 +559,11 @@ pub fn read_window_classes(
         classes.entry(offset(&lane)).or_default().push(lane);
     }
     let windows = classes.keys().map(|&o| read_lane_window(ck, o)).collect();
-    (windows, classes.into_values().collect(), read_lane_window(ck, offset("DPAR")))
+    (
+        windows,
+        classes.into_values().collect(),
+        read_lane_window(ck, offset("DPAR")),
+    )
 }
 /// Table 93 tDQSS(max) = MIN(200 ps, 0.2 tCK); tDQSS(min) is its negative.
 pub fn dqss_limit_fs(ck_fs: u64) -> u64 {
@@ -569,22 +591,31 @@ impl PinTimingConfig {
                 .filter(|e| !e.document.trim().is_empty() && !e.locator.trim().is_empty())
                 .filter(|e| kind != ProfileKind::Device || e.kind == EvidenceKind::Vendor);
             if evidence.is_none() {
-                return Err("pin_timing.read_lane_offsets requires concrete source evidence".into());
+                return Err(
+                    "pin_timing.read_lane_offsets requires concrete source evidence".into(),
+                );
             }
         }
-        let all: Vec<&str> = READ_DESKEW_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+        let all: Vec<&str> = READ_DESKEW_GROUPS
+            .iter()
+            .flat_map(|g| g.iter().copied())
+            .collect();
         if self
             .read_lane_offsets
             .keys()
             .any(|k| k == "RDQS" || !all.contains(&k.as_str()))
         {
-            return Err("pin_timing.read_lane_offsets names a pin outside the Table 38 data groups".into());
+            return Err(
+                "pin_timing.read_lane_offsets names a pin outside the Table 38 data groups".into(),
+            );
         }
         let spread = |lanes: &[&str]| {
             let values: Vec<i64> = lanes.iter().map(|l| self.read_offset(l)).collect();
             values.iter().max().unwrap() - values.iter().min().unwrap()
         };
-        if READ_DESKEW_GROUPS.iter().any(|g| spread(g) > READ_SKEW_INTRA_FS)
+        if READ_DESKEW_GROUPS
+            .iter()
+            .any(|g| spread(g) > READ_SKEW_INTRA_FS)
             || spread(&all) > READ_SKEW_INTER_FS
         {
             // tDQSQtra (20 ps, T4 to RDQS) is implied: RDQS is the zero
@@ -805,7 +836,10 @@ impl ExtestConfig {
     }
     /// (tSEXT, tHEXT) in fs when both are declared.
     pub fn input_window(&self) -> Option<(u64, u64)> {
-        Some((self.input_setup.as_ref()?.value, self.input_hold.as_ref()?.value))
+        Some((
+            self.input_setup.as_ref()?.value,
+            self.input_hold.as_ref()?.value,
+        ))
     }
 }
 /// Loopback test modes (section 6.8). Timings have no standard value.
@@ -1063,7 +1097,8 @@ impl Config {
             let own = self.profile_ck_fs.unwrap_or(self.ck_period_fs);
             if let Some(range) = epochs.range_at(own) {
                 let pl = self.data_parity.as_ref().map(|p| p.latency.value);
-                if !(range.read_latency[0]..=range.read_latency[1]).contains(&self.read_latency.value)
+                if !(range.read_latency[0]..=range.read_latency[1])
+                    .contains(&self.read_latency.value)
                     || !(range.write_latency[0]..=range.write_latency[1])
                         .contains(&self.write_latency.value)
                     || range
@@ -1079,23 +1114,32 @@ impl Config {
         }
         if let Some(support) = &self.mr_support {
             let bad = |range: Option<[u64; 2]>, codes: std::ops::RangeInclusive<u64>| {
-                range.is_some_and(|[min, max]| min > max || !codes.contains(&min) || !codes.contains(&max))
+                range.is_some_and(|[min, max]| {
+                    min > max || !codes.contains(&min) || !codes.contains(&max)
+                })
             };
             if bad(support.wr, 4..=63)
                 || bad(support.ras, 4..=63)
                 || bad(support.rtp, 2..=15)
                 || support.evidence.document.trim().is_empty()
                 || support.evidence.locator.trim().is_empty()
-                || (self.kind == ProfileKind::Device && support.evidence.kind != EvidenceKind::Vendor)
+                || (self.kind == ProfileKind::Device
+                    && support.evidence.kind != EvidenceKind::Vendor)
             {
                 return Err("mr_support: sourced contiguous WR/RAS within 4..=63 and RTP within 2..=15 (Tables 14-16)".into());
             }
             if let Some(ap) = &self.auto_precharge
                 && [(3, ap.wr_cycles), (4, ap.ras_cycles), (5, ap.rtp_cycles)]
                     .into_iter()
-                    .any(|(a, v)| support.range(a).is_some_and(|[min, max]| !(min..=max).contains(&v)))
+                    .any(|(a, v)| {
+                        support
+                            .range(a)
+                            .is_some_and(|[min, max]| !(min..=max).contains(&v))
+                    })
             {
-                return Err("auto_precharge MR3/MR4/MR5 codes outside mr_support (Tables 14-16)".into());
+                return Err(
+                    "auto_precharge MR3/MR4/MR5 codes outside mr_support (Tables 14-16)".into(),
+                );
             }
         }
         if self.input_mode != InputMode::Command
@@ -1344,7 +1388,9 @@ impl Config {
         if let Some(ccdr) = self.timings.get(&Timing::CcdReadSid) {
             let ccds = self.timings[&Timing::CcdShort].value;
             if !(ccds + 1..=ccds + 2).contains(&ccdr.value) {
-                return Err("CcdReadSid outside tCCDS + 1..=tCCDS + 2 nCK (Table 93 note 17)".into());
+                return Err(
+                    "CcdReadSid outside tCCDS + 1..=tCCDS + 2 nCK (Table 93 note 17)".into(),
+                );
             }
         }
         self.read_latency
@@ -1441,16 +1487,30 @@ impl Config {
             ("DA lockout", self.direct_access.is_some()),
         ] {
             if present && !self.features.iter().any(|f| f == "mbist") {
-                return Err(format!("{name} requires IEEE1500 wrapper support (mbist feature)"));
+                return Err(format!(
+                    "{name} requires IEEE1500 wrapper support (mbist feature)"
+                ));
             }
         }
-        if let Some(all) = self.channel_disable.as_ref().and_then(|c| c.all_channels.as_ref()) {
+        if let Some(all) = self
+            .channel_disable
+            .as_ref()
+            .and_then(|c| c.all_channels.as_ref())
+        {
             validate_parameter_source(
-                &Parameter { value: 1, unit: Unit::Fs, evidence: all.clone() },
+                &Parameter {
+                    value: 1,
+                    unit: Unit::Fs,
+                    evidence: all.clone(),
+                },
                 self.kind,
             )?;
         }
-        if let Some(delay) = self.channel_disable.as_ref().and_then(|c| c.buffer_disable.as_ref()) {
+        if let Some(delay) = self
+            .channel_disable
+            .as_ref()
+            .and_then(|c| c.buffer_disable.as_ref())
+        {
             validate_parameter(delay, self.kind)?;
             if delay.unit != Unit::Fs {
                 return Err("tCHDIS requires fs".into());
@@ -1464,7 +1524,11 @@ impl Config {
         }
         if let Some(da) = &self.direct_access {
             validate_parameter_source(
-                &Parameter { value: 1, unit: Unit::Fs, evidence: da.evidence.clone() },
+                &Parameter {
+                    value: 1,
+                    unit: Unit::Fs,
+                    evidence: da.evidence.clone(),
+                },
                 self.kind,
             )?;
         }
@@ -1479,7 +1543,10 @@ impl Config {
             if extest.input_setup.is_some() != extest.input_hold.is_some() {
                 return Err("tSEXT and tHEXT are declared together".into());
             }
-            for p in [&extest.input_setup, &extest.input_hold].into_iter().flatten() {
+            for p in [&extest.input_setup, &extest.input_hold]
+                .into_iter()
+                .flatten()
+            {
                 validate_parameter(p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tSEXT/tHEXT require fs".into());
@@ -1544,7 +1611,12 @@ impl Config {
                     },
                     self.kind,
                 )?;
-                let mut all: Vec<u8> = selfr.group_1c.iter().chain(&selfr.group_1d).copied().collect();
+                let mut all: Vec<u8> = selfr
+                    .group_1c
+                    .iter()
+                    .chain(&selfr.group_1d)
+                    .copied()
+                    .collect();
                 all.sort_unstable();
                 if selfr.group_1c.len() != 8
                     || selfr.group_1d.len() != 8

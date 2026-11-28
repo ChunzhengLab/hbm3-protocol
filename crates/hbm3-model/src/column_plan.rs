@@ -458,7 +458,11 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
                 FactKey::WriteParityDisableReady,
                 add(
                     add(end, pl_delay)?,
-                    crate::config::parity_delay_at(p.report_delay_cycles, p.report_delay.value, ck)?,
+                    crate::config::parity_delay_at(
+                        p.report_delay_cycles,
+                        p.report_delay.value,
+                        ck,
+                    )?,
                 )?,
                 vec![Dependency::Fact(FactKey::ParityEnd)],
                 rule("WPAR.disable", "JESD238B.01 section 6.4.2").with_parameters(parameters),
@@ -786,14 +790,22 @@ fn drive_windows(
         let shift = if parity { pl } else { 0 };
         if write {
             let (setup, hold, _) = crate::config::write_data_window(ck as u64);
-            let (first, last) = raw.write_input.as_ref().map_or((0, 0), |w| w.latch_range(parity));
-            let edge0 = mode.wl_cycles as i64 * ck + dqss + shift;
-            Ok((at(edge0 + first - setup as i64)?, at(edge0 + 7 * ui + last + hold as i64)?))
-        } else {
-            let (low, high) = raw
-                .pin_timing
+            let (first, last) = raw
+                .write_input
                 .as_ref()
-                .map_or((0, 0), |p| (p.read_output_min.value as i64, p.read_output_max.value as i64));
+                .map_or((0, 0), |w| w.latch_range(parity));
+            let edge0 = mode.wl_cycles as i64 * ck + dqss + shift;
+            Ok((
+                at(edge0 + first - setup as i64)?,
+                at(edge0 + 7 * ui + last + hold as i64)?,
+            ))
+        } else {
+            let (low, high) = raw.pin_timing.as_ref().map_or((0, 0), |p| {
+                (
+                    p.read_output_min.value as i64,
+                    p.read_output_max.value as i64,
+                )
+            });
             let (qh, _) = crate::config::read_data_window(ck as u64);
             // tDQSQtra(max), Table 92.
             const DQSQ_TRA: i64 = 20_000;

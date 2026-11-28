@@ -854,7 +854,8 @@ fn command_path(config: Config, trace: &[Step], mode: Mode) -> (Projection, Vec<
                 batch(&mut batches, at).writes.push(WriteInput {
                     transfer: id.clone(),
                     index: i as u8,
-                    beat, raw: None,
+                    beat,
+                    raw: None,
                 });
                 if mode.wpar {
                     let (_, dbi, par) = wire[i];
@@ -1710,7 +1711,13 @@ fn data_parity_mode_schedule_covers_every_factor_pair() {
     assert_eq!(factors.iter().collect::<BTreeSet<_>>().len(), 12);
     for a in 0..5 {
         for b in a + 1..5 {
-            let domain = |i: usize| if i == 4 { vec![0u64, 2, 4] } else { vec![0u64, 1] };
+            let domain = |i: usize| {
+                if i == 4 {
+                    vec![0u64, 2, 4]
+                } else {
+                    vec![0u64, 1]
+                }
+            };
             let seen: BTreeSet<_> = factors.iter().map(|f| (f[a], f[b])).collect();
             for x in domain(a) {
                 for y in domain(b) {

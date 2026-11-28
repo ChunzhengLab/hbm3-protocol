@@ -58,7 +58,8 @@ fn beats(s: &mut Simulator, id: &str, first: u64, omit: Option<u8>) {
                     value: 100 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
         })
         .unwrap();
@@ -342,7 +343,8 @@ fn future_close_can_commit_with_pending_prior_data_and_retains_the_dependency() 
                         value: 100 + u32::from(index),
                         known_mask: u32::MAX,
                         ..Default::default()
-                    }, raw: None,
+                    },
+                    raw: None,
                 }],
             })
             .unwrap();
@@ -438,7 +440,12 @@ fn pre_and_pde_use_distinct_boundaries_and_falling_pre_rounding() {
             // PRE's kind at or after the analog bound (20.25 CK -> 20.5 on a
             // falling edge, not note 32's RU + 0.5 = 21.5; design decision #7).
             let falling_offset = (wr + CK / 2).div_ceil(CK) * CK - CK / 2;
-            let boundary = 106 * CK + if falling { falling_offset } else { rounded * CK };
+            let boundary = 106 * CK
+                + if falling {
+                    falling_offset
+                } else {
+                    rounded * CK
+                };
             for at in [boundary - CK, boundary, boundary + CK] {
                 let mut c = config();
                 c.timings.get_mut(&Timing::Wr).unwrap().value = wr;
@@ -890,16 +897,26 @@ fn explicit_prepb_after_rda_or_wra_needs_no_extra_interval_and_keeps_the_ap_barr
         s.run_until(SimTime(125 * CK - 1)).unwrap();
         let early = tick(&s, 125 * CK);
         assert_eq!(early.status, DecisionStatus::BlockedUntil, "{early:?}");
-        assert!(early
-            .blockers
-            .iter()
-            .all(|b| b.conditional_earliest_start == Some(SimTime(126 * CK))));
+        assert!(
+            early
+                .blockers
+                .iter()
+                .all(|b| b.conditional_earliest_start == Some(SimTime(126 * CK)))
+        );
         let exact = tick(&s, 126 * CK);
         assert_eq!(exact.status, DecisionStatus::Allowed, "{exact:?}");
-        issue(&mut s, 126 * CK, "pre", Command::Precharge { bank: bank(0, 0) });
+        issue(
+            &mut s,
+            126 * CK,
+            "pre",
+            Command::Precharge { bank: bank(0, 0) },
+        );
         s.run_until(SimTime(127 * CK)).unwrap();
         // The explicit tRP (126 + 10) ends before the AP's: the AP holds.
-        assert_eq!(s.bank(bank(0, 0)), BankState::Precharging { until: ap_done });
+        assert_eq!(
+            s.bank(bank(0, 0)),
+            BankState::Precharging { until: ap_done }
+        );
         let act = |s: &Simulator, at: u64| {
             s.evaluate(
                 SimTime(at),

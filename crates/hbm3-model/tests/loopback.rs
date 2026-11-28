@@ -1661,18 +1661,23 @@ fn tccdr_applies_to_array_reads_but_not_to_dword_loopback_reads() {
     assert!(!violated(&c.s, first + 2 * NS, read(1)));
     c.send(first + 2 * NS, read(1));
     c.wait(first + 20 * NS);
-    let beats = c
-        .s
-        .drain_observations()
-        .into_iter()
-        .filter(|o| o.kind == "LoopbackReadBeat")
-        .count();
+    let beats =
+        c.s.drain_observations()
+            .into_iter()
+            .filter(|o| o.kind == "LoopbackReadBeat")
+            .count();
     assert_eq!(beats, 16, "both loopback READs execute at tCCDS");
     // Array READs to two SIDs: tCCDS is too early, tCCDR is enough.
     let mut s = Simulator::new(config.validate().unwrap());
     for (n, at) in [(0u8, 2 * NS), (1, 4 * NS)] {
-        s.enqueue_batch(batch(at, Command::Activate { bank: sid(n), row: 1 }))
-            .unwrap();
+        s.enqueue_batch(batch(
+            at,
+            Command::Activate {
+                bank: sid(n),
+                row: 1,
+            },
+        ))
+        .unwrap();
     }
     let first = 30 * NS;
     s.enqueue_batch(batch(first, read(0))).unwrap();
@@ -1693,10 +1698,9 @@ fn loopback_write_parity_is_evaluated_only_in_modes_that_use_the_data() {
     use hbm3_model::data_parity::WriteParityInput;
     let expected_of = |mode: u8, flip: bool| -> Vec<String> {
         let mut c = cfg(Some("SecondHalf"));
-        let parity: Config = serde_json::from_str(include_str!(
-            "../../../profiles/synthetic-data-parity.json"
-        ))
-        .unwrap();
+        let parity: Config =
+            serde_json::from_str(include_str!("../../../profiles/synthetic-data-parity.json"))
+                .unwrap();
         c.features.push("data_parity".into());
         c.data_parity = parity.data_parity.clone();
         c.data_parity.as_mut().unwrap().latency.value = 0;
@@ -1709,7 +1713,13 @@ fn loopback_write_parity_is_evaluated_only_in_modes_that_use_the_data() {
         core.wait(at + 30 * NS);
         core.s.drain_observations();
         let at = (core.t + 40 * NS).div_ceil(NS) * NS;
-        core.send(at, Command::Write { bank: bank(0), column: 3 });
+        core.send(
+            at,
+            Command::Write {
+                bank: bank(0),
+                column: 3,
+            },
+        );
         for i in 0..8u8 {
             let value = 0x0101_0101u32 * u32::from(i + 1);
             let t = at + 4 * NS + u64::from(i) * NS / 4;
@@ -1723,7 +1733,10 @@ fn loopback_write_parity_is_evaluated_only_in_modes_that_use_the_data() {
                 beat: Beat {
                     value,
                     known_mask: u32::MAX,
-                    metadata: Some(Metadata { value: 1, known_mask: 3 }),
+                    metadata: Some(Metadata {
+                        value: 1,
+                        known_mask: 3,
+                    }),
                 },
                 raw: Some(RawLanes::default()),
             });
@@ -1743,14 +1756,21 @@ fn loopback_write_parity_is_evaluated_only_in_modes_that_use_the_data() {
             .filter(|o| o.kind == "WriteParityChecked")
             .map(|o| {
                 let v: serde_json::Value = serde_json::from_str(&o.detail).unwrap();
-                format!("{}/{}", v[1].as_str().unwrap_or("?"), v[2].as_str().unwrap_or("?"))
+                format!(
+                    "{}/{}",
+                    v[1].as_str().unwrap_or("?"),
+                    v[2].as_str().unwrap_or("?")
+                )
             })
             .collect()
     };
     // MISR mode (3): expected parity known and equal to the sent value.
     let misr = expected_of(3, false);
     assert_eq!(misr.len(), 8);
-    assert!(misr.iter().all(|e| e == "One/One" || e == "Zero/Zero"), "{misr:?}");
+    assert!(
+        misr.iter().all(|e| e == "One/One" || e == "Zero/Zero"),
+        "{misr:?}"
+    );
     // A flipped parity bit is a known mismatch.
     let flipped = expected_of(3, true);
     let parts: Vec<&str> = flipped[0].split('/').collect();

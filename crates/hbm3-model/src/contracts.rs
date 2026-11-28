@@ -1298,7 +1298,7 @@ impl Ledger {
             && candidate.is_none_or(|p| {
                 resources
                     .iter()
-                    .all(|r| r.interval(p).0 .0 >= self.retirement_frontier_fs)
+                    .all(|r| r.interval(p).0.0 >= self.retirement_frontier_fs)
             });
         let plans: Box<dyn Iterator<Item = &OperationPlan> + '_> = if forward {
             result.archived_plan_count = self.operations.len() - self.active.len();
@@ -1680,7 +1680,10 @@ impl Ledger {
                 &beat.lane_reports,
             )
             .map_err(Failure::internal)?;
-            let mode = &self.get(&beat.input.transfer).map_err(Failure::internal)?.mode;
+            let mode = &self
+                .get(&beat.input.transfer)
+                .map_err(Failure::internal)?
+                .mode;
             // DWORD loopback keeps the ECC buffers on and samples them as
             // raw data (section 6.8.2 f, REF:6036).
             let md_enabled =
@@ -2764,7 +2767,8 @@ mod physical_tests {
                     value: 0,
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             },
             lane_reports: (0..32)
                 .map(|lane| crate::sampling::SampleReport {

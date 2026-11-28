@@ -644,13 +644,24 @@ fn tparac_cycles_follow_the_tck_of_the_reported_cycle() {
             .unwrap()
             .with_report_cycles(2);
         ca.drain_outputs();
-        assert!(ca.push(frame(ck, Edge::Rising, &[0], None)).unwrap().is_none());
+        assert!(
+            ca.push(frame(ck, Edge::Rising, &[0], None))
+                .unwrap()
+                .is_none()
+        );
         let report = ca
             .push(frame(ck + ck / 2, Edge::Falling, &[], None))
             .unwrap()
             .unwrap();
-        assert_eq!(report.output_from, Some(SimTime(ck + 2 * ck + CK / 8)), "ck {ck}");
-        assert_eq!(report.output_until, Some(SimTime(ck + 3 * ck + CK / 8)), "ck {ck}");
+        assert_eq!(
+            report.output_from,
+            Some(SimTime(ck + 2 * ck + CK / 8)),
+            "ck {ck}"
+        );
+        assert_eq!(
+            report.output_until,
+            Some(SimTime(ck + 3 * ck + CK / 8)),
+            "ck {ck}"
+        );
     }
 }
-

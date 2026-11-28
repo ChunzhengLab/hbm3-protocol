@@ -840,7 +840,10 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
     ] {
         let rfm = third.is_some();
         let mut c = config();
-        c.timings.get_mut(&hbm3_model::config::Timing::Faw).unwrap().value = 32 * CK;
+        c.timings
+            .get_mut(&hbm3_model::config::Timing::Faw)
+            .unwrap()
+            .value = 32 * CK;
         let mut s = Simulator::new(c.validate().unwrap());
         issue(&mut s, 100, "a1", act(0, 0));
         issue(&mut s, 104, "a2", act(0, 4));
@@ -892,7 +895,8 @@ fn table32_matrix_separates_encoding_permission_from_timing() {
         serde_json::from_str(include_str!("../../../profiles/synthetic-pin-power.json")).unwrap();
     c.power_down = power.power_down;
     c.self_refresh = power.self_refresh;
-    c.features.extend(["power_down".into(), "self_refresh".into()]);
+    c.features
+        .extend(["power_down".into(), "self_refresh".into()]);
     let mut reset: Parameter = c.refresh.as_ref().unwrap().rfc_pb.clone();
     reset.value = 20 * CK;
     reset.unit = Unit::Fs;
@@ -903,17 +907,86 @@ fn table32_matrix_separates_encoding_permission_from_timing() {
     type Case = (&'static str, Vec<(u64, Command)>, Option<Command>, Row, u64);
     let rows: Vec<Case> = vec![
         ("RNOP", vec![], None, Row::Rnop, 0),
-        ("ACT", vec![], Some(Command::Activate { bank: prior_bank, row: 7 }), Row::Bank, 1),
-        ("PREab", vec![], Some(Command::PrechargeAll { pc: 0 }), Row::All, 0),
-        ("PREpb", vec![], Some(Command::Precharge { bank: prior_bank }), Row::Bank, 0),
-        ("REFab", vec![], Some(Command::RefreshAll { pc: 0 }), Row::All, 0),
-        ("REFpb", vec![], Some(Command::RefreshBank { bank: prior_bank }), Row::Bank, 0),
-        ("RFMab", vec![], Some(Command::RefreshManagementAll { pc: 0 }), Row::All, 0),
-        ("RFMpb", vec![], Some(Command::RefreshManagementBank { bank: prior_bank }), Row::Bank, 0),
-        ("PDE", vec![], Some(Command::PowerDownEnter), Row::LowPower, 0),
-        ("SRE", vec![], Some(Command::SelfRefreshEnter), Row::LowPower, 0),
-        ("PDX", vec![(0, Command::PowerDownEnter)], Some(Command::PowerDownExit), Row::Exit, 0),
-        ("SRX", vec![(0, Command::SelfRefreshEnter)], Some(Command::SelfRefreshExit), Row::Exit, 0),
+        (
+            "ACT",
+            vec![],
+            Some(Command::Activate {
+                bank: prior_bank,
+                row: 7,
+            }),
+            Row::Bank,
+            1,
+        ),
+        (
+            "PREab",
+            vec![],
+            Some(Command::PrechargeAll { pc: 0 }),
+            Row::All,
+            0,
+        ),
+        (
+            "PREpb",
+            vec![],
+            Some(Command::Precharge { bank: prior_bank }),
+            Row::Bank,
+            0,
+        ),
+        (
+            "REFab",
+            vec![],
+            Some(Command::RefreshAll { pc: 0 }),
+            Row::All,
+            0,
+        ),
+        (
+            "REFpb",
+            vec![],
+            Some(Command::RefreshBank { bank: prior_bank }),
+            Row::Bank,
+            0,
+        ),
+        (
+            "RFMab",
+            vec![],
+            Some(Command::RefreshManagementAll { pc: 0 }),
+            Row::All,
+            0,
+        ),
+        (
+            "RFMpb",
+            vec![],
+            Some(Command::RefreshManagementBank { bank: prior_bank }),
+            Row::Bank,
+            0,
+        ),
+        (
+            "PDE",
+            vec![],
+            Some(Command::PowerDownEnter),
+            Row::LowPower,
+            0,
+        ),
+        (
+            "SRE",
+            vec![],
+            Some(Command::SelfRefreshEnter),
+            Row::LowPower,
+            0,
+        ),
+        (
+            "PDX",
+            vec![(0, Command::PowerDownEnter)],
+            Some(Command::PowerDownExit),
+            Row::Exit,
+            0,
+        ),
+        (
+            "SRX",
+            vec![(0, Command::SelfRefreshEnter)],
+            Some(Command::SelfRefreshExit),
+            Row::Exit,
+            0,
+        ),
     ];
     // Candidates: (command, same PC as the prior, all-bank PRE, same bank).
     let candidates = [
@@ -952,14 +1025,23 @@ fn table32_matrix_separates_encoding_permission_from_timing() {
                 // PDE/SRE/PDX/SRX occupy both edges of their cycle (Table
                 // 30): the falling edge is taken, whatever the PC.
                 assert!(
-                    d.blockers.iter().any(|b| b.rule.rule == "shared R/C command slot conflict"),
+                    d.blockers
+                        .iter()
+                        .any(|b| b.rule.rule == "shared R/C command slot conflict"),
                     "{name} then {candidate:?}: {:?}",
                     d.blockers
                 );
                 continue;
             }
-            let table32 = d.blockers.iter().any(|b| b.rule.rule == "Table 32 PRE edge");
-            assert_eq!(table32, forbidden, "{name} then {candidate:?}: {:?}", d.blockers);
+            let table32 = d
+                .blockers
+                .iter()
+                .any(|b| b.rule.rule == "Table 32 PRE edge");
+            assert_eq!(
+                table32, forbidden,
+                "{name} then {candidate:?}: {:?}",
+                d.blockers
+            );
         }
     }
 }
@@ -977,14 +1059,27 @@ fn refpb_needs_its_bank_idle_and_trp_satisfied() {
         .status
     };
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 100, "a", Command::Activate { bank: bank(0, 3), row: 7 });
+    issue(
+        &mut s,
+        100,
+        "a",
+        Command::Activate {
+            bank: bank(0, 3),
+            row: 7,
+        },
+    );
     s.run_until(SimTime(101 * CK)).unwrap();
     assert_ne!(status(&s, 130), DecisionStatus::Allowed);
     issue(&mut s, 130, "p", Command::Precharge { bank: bank(0, 3) });
     s.run_until(SimTime(131 * CK)).unwrap();
     assert_ne!(status(&s, 139), DecisionStatus::Allowed);
     assert_eq!(status(&s, 140), DecisionStatus::Allowed);
-    issue(&mut s, 140, "ref", Command::RefreshBank { bank: bank(0, 3) });
+    issue(
+        &mut s,
+        140,
+        "ref",
+        Command::RefreshBank { bank: bank(0, 3) },
+    );
     s.run_until(SimTime(141 * CK)).unwrap();
     assert!(matches!(s.bank(bank(0, 3)), BankState::Refreshing { .. }));
 }
@@ -993,11 +1088,26 @@ fn rfm_neither_advances_the_refresh_counter_nor_counts_banks() {
     // REF:3363: RFM does not replace periodic refresh nor advance the
     // internal refresh counter; REFpb/REFab do (Table 34).
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 100, "rfmab", Command::RefreshManagementAll { pc: 0 });
-    issue(&mut s, 200, "rfmpb", Command::RefreshManagementBank { bank: bank(0, 3) });
+    issue(
+        &mut s,
+        100,
+        "rfmab",
+        Command::RefreshManagementAll { pc: 0 },
+    );
+    issue(
+        &mut s,
+        200,
+        "rfmpb",
+        Command::RefreshManagementBank { bank: bank(0, 3) },
+    );
     s.run_until(SimTime(201 * CK)).unwrap();
     assert!(s.inspect().refresh_rounds.is_empty());
-    issue(&mut s, 300, "refpb", Command::RefreshBank { bank: bank(0, 3) });
+    issue(
+        &mut s,
+        300,
+        "refpb",
+        Command::RefreshBank { bank: bank(0, 3) },
+    );
     s.run_until(SimTime(301 * CK)).unwrap();
     let rounds = s.inspect().refresh_rounds;
     assert_eq!((rounds[0].mask, rounds[0].generation), (1 << 3, Some(0)));

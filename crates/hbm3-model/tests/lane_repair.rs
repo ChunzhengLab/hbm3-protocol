@@ -94,8 +94,8 @@ fn table_row(v: LaneVector, physical: &[&str], logical: &[&str]) {
     }
     // Pins on no repair chain never move (Tables 45/46/51; section 6.7).
     for p in [
-        "CK_t", "CK_c", "AERR", "WDQS0_t", "WDQS0_c", "WDQS1_t", "WDQS1_c", "RDQS0_t",
-        "RDQS0_c", "RDQS1_t", "RDQS1_c", "DPAR0", "DPAR1", "DERR0", "DERR1",
+        "CK_t", "CK_c", "AERR", "WDQS0_t", "WDQS0_c", "WDQS1_t", "WDQS1_c", "RDQS0_t", "RDQS0_c",
+        "RDQS1_t", "RDQS1_c", "DPAR0", "DPAR1", "DERR0", "DERR1",
     ] {
         assert!(!m.input.contains_key(p) && !m.output.contains_key(p) && !m.disabled.contains(p));
     }
@@ -111,9 +111,7 @@ fn unmoved(v: LaneVector, pins: &[&str]) {
 }
 #[test]
 fn table_45_46_51_124_hand_transcribed_mapping_rows() {
-    let row = [
-        "R1", "R2", "R3", "R0", "R4", "R5", "R6", "R7", "R8", "R9",
-    ];
+    let row = ["R1", "R2", "R3", "R0", "R4", "R5", "R6", "R7", "R8", "R9"];
     let column = [
         "C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "APAR", "ARFU",
     ];
@@ -2061,7 +2059,14 @@ fn wrst_cuts_lane_repair_routing_unknown_hard_fuses_survive_resets() {
         let mut c = Core::init_with(config);
         let u = c.program(code, vector(&[(5, 0)]));
         c.now = u + delay - 1;
-        issue(&mut c.sim, c.now, Command::TestPort { event: PortEvent::Reset }).unwrap();
+        issue(
+            &mut c.sim,
+            c.now,
+            Command::TestPort {
+                event: PortEvent::Reset,
+            },
+        )
+        .unwrap();
         let d = c.sim.diagnostics().last().unwrap();
         let DeviceConsequence::RepairInterrupted(i) = &d.consequence else {
             panic!("{d:?}")
@@ -2081,7 +2086,10 @@ fn wrst_cuts_lane_repair_routing_unknown_hard_fuses_survive_resets() {
                 SimTime(at),
                 &CommandInput {
                     id: "probe".into(),
-                    command: Command::ModeRegisterSet { address: 0, value: 0 },
+                    command: Command::ModeRegisterSet {
+                        address: 0,
+                        value: 0,
+                    },
                 },
             )
             .unwrap()
@@ -2115,7 +2123,14 @@ fn declared_fuse_image_resolves_a_cut_hard_lane_store_at_the_next_chip_reset() {
     let mut c = Core::init_with(config);
     let u = c.program(0x13, vector(&[(5, 0)]));
     c.now = u + HL - 1;
-    issue(&mut c.sim, c.now, Command::TestPort { event: PortEvent::Reset }).unwrap();
+    issue(
+        &mut c.sim,
+        c.now,
+        Command::TestPort {
+            event: PortEvent::Reset,
+        },
+    )
+    .unwrap();
     c.now = u + HL + 1;
     c.sim.run_until(SimTime(c.now)).unwrap();
     let reset = c.sim.lane_repair().hard_unknown.clone().unwrap();
@@ -2149,11 +2164,15 @@ fn declared_fuse_image_resolves_a_cut_hard_lane_store_at_the_next_chip_reset() {
     let lanes = c.sim.lane_repair();
     assert_eq!(lanes.hard, vector(&[(5, 0)]));
     assert!(lanes.hard_unknown.is_none());
-    assert!(lanes.routing_unknown.is_some(), "the shadow is still the cut one");
-    assert!(c
-        .sim
-        .declare_fuse_outcome(evidence(reset, vector(&[(5, 0)]), vendor))
-        .is_err());
+    assert!(
+        lanes.routing_unknown.is_some(),
+        "the shadow is still the cut one"
+    );
+    assert!(
+        c.sim
+            .declare_fuse_outcome(evidence(reset, vector(&[(5, 0)]), vendor))
+            .is_err()
+    );
     c.now += NS;
     issue(
         &mut c.sim,

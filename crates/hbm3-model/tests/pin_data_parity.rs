@@ -1177,10 +1177,16 @@ fn pin_stack_routes_ecc_evidence_to_its_channel_only() {
             })
             .collect()
     };
-    let mut stack =
-        PinStack::new(BTreeMap::from([(0, session(c.clone())), (4, session(c.clone()))])).unwrap();
-    let mut lone: BTreeMap<u8, ActPinSession> =
-        [(0, session(c.clone()).on_channel(0)), (4, session(c).on_channel(4))].into();
+    let mut stack = PinStack::new(BTreeMap::from([
+        (0, session(c.clone())),
+        (4, session(c.clone())),
+    ]))
+    .unwrap();
+    let mut lone: BTreeMap<u8, ActPinSession> = [
+        (0, session(c.clone()).on_channel(0)),
+        (4, session(c).on_channel(4)),
+    ]
+    .into();
     for (at, drives) in e {
         while let Some(t) = stack.next_completion().filter(|t| t.0 < at) {
             stack
@@ -1211,7 +1217,13 @@ fn pin_stack_routes_ecc_evidence_to_its_channel_only() {
         if at == 53 * CK {
             let mut bad = step.clone();
             bad.ecc_reads.insert(9, vec![]);
-            assert!(stack.clone().advance(bad).unwrap_err().contains("channel 9"));
+            assert!(
+                stack
+                    .clone()
+                    .advance(bad)
+                    .unwrap_err()
+                    .contains("channel 9")
+            );
         }
         stack.advance(step).unwrap();
     }
@@ -1235,7 +1247,10 @@ fn pin_stack_routes_ecc_evidence_to_its_channel_only() {
                 theirs.get(i)
             );
         }
-        let memory = stack.channel(channel).unwrap().read_memory(address(bursts[0]));
+        let memory = stack
+            .channel(channel)
+            .unwrap()
+            .read_memory(address(bursts[0]));
         assert_eq!(memory, s.read_memory(address(bursts[0])));
     }
     // The evidence really differed per channel: e's UE is not a's CEs.

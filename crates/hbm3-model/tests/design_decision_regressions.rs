@@ -62,7 +62,8 @@ fn write_beats(s: &mut Simulator, id: &str, first: u64) {
                     value: 0x1234 + u32::from(index),
                     known_mask: u32::MAX,
                     ..Default::default()
-                }, raw: None,
+                },
+                raw: None,
             }],
             parities: vec![],
             ecc_reads: vec![],
@@ -732,7 +733,7 @@ impl ThermalEntry {
                             (ch, pins)
                         })
                         .collect(),
-                        ..Default::default()
+                    ..Default::default()
                 })
                 .unwrap(),
         }

@@ -63,16 +63,32 @@ pub struct StackBatch {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StackFactEvent {
-    Power { stable: bool },
-    ResetN { low: bool },
-    HbmReset { asserted: bool },
+    Power {
+        stable: bool,
+    },
+    ResetN {
+        low: bool,
+    },
+    HbmReset {
+        asserted: bool,
+    },
     Port,
     CattripSensorTrip,
-    CattripForce { channel: u8, forced: Option<bool> },
-    ArfmLevel { channel: u8, level: Option<u8> },
-    RefreshBand { band: crate::thermal::RefreshBand },
+    CattripForce {
+        channel: u8,
+        forced: Option<bool>,
+    },
+    ArfmLevel {
+        channel: u8,
+        level: Option<u8>,
+    },
+    RefreshBand {
+        band: crate::thermal::RefreshBand,
+    },
     /// DA0 selected (true) or released (false) the DA test port (13.1).
-    DirectAccess { selected: bool },
+    DirectAccess {
+        selected: bool,
+    },
 }
 /// A device-scoped fact. `sources` are channel facts it derives from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +191,11 @@ pub struct DeviceState {
     power_stable_at: Option<u64>,
 }
 /// CATTRIP state, reported band and per-channel force bits.
-type ThermalState = (Cattrip, Option<crate::thermal::RefreshBand>, BTreeMap<u8, Option<bool>>);
+type ThermalState = (
+    Cattrip,
+    Option<crate::thermal::RefreshBand>,
+    BTreeMap<u8, Option<bool>>,
+);
 /// A channel's CATTRIP force bit and ARFM level with their source facts.
 type ChannelModes = (u8, Option<bool>, Option<u8>, FactRef, FactRef);
 /// Level-dependent commands for the ARFM agreement check (SPEC 4.7 choice):
@@ -227,7 +247,9 @@ impl DeviceState {
             .power_stable_at
             .is_some_and(|stable| at < stable.saturating_add(T_INIT1_FS))
         {
-            return Err("DA test port enabled before tINIT1 after stable power; section 13.1".into());
+            return Err(
+                "DA test port enabled before tINIT1 after stable power; section 13.1".into(),
+            );
         }
         Ok(())
     }
@@ -640,16 +662,23 @@ impl DeviceState {
             {
                 return Ok(Some((
                     c,
-                    format!("hard or self repair on channel {c} started at {} fs while channel {o} operated normally at or after it; JESD238B.01 Table 133 note 4", lock.at.0),
+                    format!(
+                        "hard or self repair on channel {c} started at {} fs while channel {o} operated normally at or after it; JESD238B.01 Table 133 note 4",
+                        lock.at.0
+                    ),
                 )));
             }
         }
         for (&c, s) in cores {
             let (group, rule) = match s.test_port().instruction {
-                Instruction::HardRepair { .. } => (0xffff, "HARD_REPAIR requires all channels idle; JESD238B.01 section 13.5.6"),
-                Instruction::SelfRep { channels, .. } if s.test_port().selected() => {
-                    (channels, "SELF_REP requires its 8 channels idle; JESD238B.01 section 6.12")
-                }
+                Instruction::HardRepair { .. } => (
+                    0xffff,
+                    "HARD_REPAIR requires all channels idle; JESD238B.01 section 13.5.6",
+                ),
+                Instruction::SelfRep { channels, .. } if s.test_port().selected() => (
+                    channels,
+                    "SELF_REP requires its 8 channels idle; JESD238B.01 section 6.12",
+                ),
                 _ => continue,
             };
             let Some(loaded) = s.row_repair().loaded_at else {
@@ -659,7 +688,10 @@ impl DeviceState {
                 if group & (1 << o) != 0
                     && let Some(bank) = t.busy_since(loaded.0)?
                 {
-                    return Ok(Some((c, format!("{rule}; channel {o} {bank:?} is not idle"))));
+                    return Ok(Some((
+                        c,
+                        format!("{rule}; channel {o} {bank:?} is not idle"),
+                    )));
                 }
             }
         }
@@ -980,9 +1012,19 @@ impl Stack {
                             self.channels.iter().find_map(|(c, s)| {
                                 s.lane_repair()
                                     .hard_in_progress(SimTime(at))
-                                    .map(|p| (p.until, "hard lane repair", "section 13.5.15, Table 134 note 18"))
+                                    .map(|p| {
+                                        (
+                                            p.until,
+                                            "hard lane repair",
+                                            "section 13.5.15, Table 134 note 18",
+                                        )
+                                    })
                                     .or(s.row_repair().hard_in_progress(SimTime(at)).map(|p| {
-                                        (p.until, "hard repair", "section 13.5.6, Table 134 note 10")
+                                        (
+                                            p.until,
+                                            "hard repair",
+                                            "section 13.5.6, Table 134 note 10",
+                                        )
                                     }))
                                     .or(s
                                         .row_repair()
@@ -1106,10 +1148,9 @@ impl Stack {
         for (&channel, sim) in self.channels.iter_mut().filter(|_| !refused) {
             // The band the stack reports is evidence for every channel's
             // refresh obligation (the hottest die decides, 6.6.1).
-            if let Some(error) = bands
-                .iter()
-                .find_map(|(band, source)| sim.enqueue_refresh_band(SimTime(at), *band, source).err())
-            {
+            if let Some(error) = bands.iter().find_map(|(band, source)| {
+                sim.enqueue_refresh_band(SimTime(at), *band, source).err()
+            }) {
                 failures.push((channel, error, None));
                 continue;
             }
@@ -1132,9 +1173,8 @@ impl Stack {
         // An asynchronous WRST_n that cut a repair already executed in its
         // channel; its stop cannot withdraw the reset (Table 106).
         let executed = failures.iter().all(|(_, _, d)| {
-            d.as_ref().is_some_and(|d| {
-                matches!(d.consequence, DeviceConsequence::RepairInterrupted(_))
-            })
+            d.as_ref()
+                .is_some_and(|d| matches!(d.consequence, DeviceConsequence::RepairInterrupted(_)))
         });
         let mut withdraw = broadcast && !executed;
         // Other failures in the step do not mask it.
@@ -1227,8 +1267,10 @@ impl Stack {
     pub fn temp(&self) -> [Logic; 2] {
         let [t1, t0] = self.device.temp();
         [
-            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120).unwrap_or(t1),
-            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 121).unwrap_or(t0),
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 120)
+                .unwrap_or(t1),
+            self.boundary_pin(crate::boundary::TEMP_CHANNEL, 121)
+                .unwrap_or(t0),
         ]
     }
     /// TEMP and CATTRIP output changes at the times they took effect.

@@ -99,7 +99,8 @@ fn seeded_config(c: Config) -> Simulator {
             b.writes.push(WriteInput {
                 transfer: format!("w{pc}"),
                 index: i,
-                beat: data(100)[i as usize], raw: None,
+                beat: data(100)[i as usize],
+                raw: None,
             });
             s.enqueue_batch(b).unwrap();
         }
@@ -562,7 +563,8 @@ fn vendor_cycles_from_one_refab_can_cover_distinct_accesses() {
         b.writes.push(WriteInput {
             transfer: "write-extra".into(),
             index,
-            beat: data(300)[index as usize], raw: None,
+            beat: data(300)[index as usize],
+            raw: None,
         });
         s.enqueue_batch(b).unwrap();
     }
@@ -1095,11 +1097,19 @@ fn table57_log_overwrite_priority_all_sixteen_cells() {
                 Nothing => assert!(log.is_none(), "{cell:?}"),
                 Update => {
                     let log = log.unwrap();
-                    assert_eq!((log.cycle.as_str(), log.severity), ("new", current), "{cell:?}");
+                    assert_eq!(
+                        (log.cycle.as_str(), log.severity),
+                        ("new", current),
+                        "{cell:?}"
+                    );
                 }
                 Maintain => {
                     let log = log.unwrap();
-                    assert_eq!((log.cycle.as_str(), log.severity), ("old", previous), "{cell:?}");
+                    assert_eq!(
+                        (log.cycle.as_str(), log.severity),
+                        ("old", previous),
+                        "{cell:?}"
+                    );
                 }
             }
         }

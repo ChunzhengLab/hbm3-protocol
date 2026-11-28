@@ -262,7 +262,9 @@ impl ClockedSampler {
             if self.uncertified.remove(&seq) {
                 for report in lanes.values_mut() {
                     report.value = None;
-                    report.faults.push(crate::sampling::SampleFault::UndeclaredTiming);
+                    report
+                        .faults
+                        .push(crate::sampling::SampleFault::UndeclaredTiming);
                 }
             }
             // Normally sampled_at + hold; earlier when a reset truncated it.

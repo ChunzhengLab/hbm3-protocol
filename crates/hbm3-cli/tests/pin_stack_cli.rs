@@ -26,13 +26,20 @@ fn pin_stack_cli_isolates_a_channel_fault_and_replays_deterministically() {
     assert_eq!(a.stdout, run(&scenario).stdout);
     let rows = rows(&a.stdout);
     assert_eq!(rows[0]["input_mode"], "pin-stack");
-    assert!(rows[0]["continue_policy"].as_str().unwrap().contains("channel_local"));
+    assert!(
+        rows[0]["continue_policy"]
+            .as_str()
+            .unwrap()
+            .contains("channel_local")
+    );
     let fault = rows.iter().find(|r| r["type"] == "fault").unwrap();
     assert_eq!(fault["channel"], 0);
     assert_eq!(fault["wso"], "X");
-    assert!(rows
-        .iter()
-        .any(|r| r["type"] == "observation" && r["event"]["kind"] == "FaultedChannelInputIgnored"));
+    assert!(
+        rows.iter()
+            .any(|r| r["type"] == "observation"
+                && r["event"]["kind"] == "FaultedChannelInputIgnored")
+    );
     let end = rows.last().unwrap();
     assert_eq!(end["success"], true);
     assert_eq!(end["stopped"], false);
@@ -44,13 +51,15 @@ fn pin_stack_cli_rejects_a_driven_unavailable_channel_and_bad_schemas() {
     fs::create_dir_all(&dir).unwrap();
     let profile = root().join("profiles/synthetic.json");
     let header = serde_json::json!({"schema":"hbm3-pin-stack-input-0.1","channels":{"0":profile},"window_source":"synthetic","until_fs":2_000_000});
-    let step = |at: u64, channel: u8, value: &str| {
-        serde_json::json!({"at":at,"shared":[],"channels":{channel.to_string():[{"pin":"CK_t","driver":"Controller","value":value},{"pin":"CK_c","driver":"Controller","value":"One"}]},"power_stable":false})
-    };
+    let step = |at: u64, channel: u8, value: &str| serde_json::json!({"at":at,"shared":[],"channels":{channel.to_string():[{"pin":"CK_t","driver":"Controller","value":value},{"pin":"CK_c","driver":"Controller","value":"One"}]},"power_stable":false});
     let path = dir.join("driven.jsonl");
     fs::write(
         &path,
-        format!("{header}\n{}\n{}\n", step(0, 0, "Zero"), step(1_000_000, 3, "One")),
+        format!(
+            "{header}\n{}\n{}\n",
+            step(0, 0, "Zero"),
+            step(1_000_000, 3, "One")
+        ),
     )
     .unwrap();
     let out = run(&path);

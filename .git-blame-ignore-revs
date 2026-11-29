@@ -1,4 +1,4 @@
 # Format-only commits, skipped by git blame
 # (git config blame.ignoreRevsFile .git-blame-ignore-revs)
 # rustfmt over the whole workspace
-f3cb3ca4c24bae2a9f0bfeebd245253912167864
+d7456e73bc8be680db547d8c1d31a2a3ee6a8b0f

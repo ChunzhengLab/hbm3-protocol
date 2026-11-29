@@ -648,3 +648,31 @@ fn columns(c: Config) -> ActPinSession {
     )
     .unwrap()
 }
+
+/// A numbered pin is named canonically: `DQ05` or `DQ+5` is no pin, not an
+/// alias of DQ5 that would reach the data path (here, one without write
+/// data, which refuses DQ5 itself).
+#[test]
+fn numbered_pin_names_are_canonical() {
+    for (pin, needle) in [
+        ("DQ5", "data pins require write-data session"),
+        ("DQ05", "unknown pin DQ05"),
+        ("DQ+5", "unknown pin DQ+5"),
+        ("DBI01", "unknown pin DBI01"),
+        ("SEV+1", "unknown pin SEV+1"),
+    ] {
+        let mut s = session(resettable(NS));
+        let error = s.advance(SimTime(NS), &[drive(pin, Logic::Z)]).unwrap_err();
+        assert!(error.contains(needle), "{pin}: {error}");
+    }
+    for (name, number) in [
+        ("DQ0", Some(0)),
+        ("DQ63", Some(63)),
+        ("DQ", None),
+        ("DQ00", None),
+    ] {
+        assert_eq!(hbm3_model::pins::pin_number(name, "DQ"), number, "{name}");
+    }
+    assert_eq!(hbm3_model::lane_repair::dword_local("DQ033"), None);
+    assert!(!hbm3_model::lane_repair::LaneMapping::governs("R+1"));
+}

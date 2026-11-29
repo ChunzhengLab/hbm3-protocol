@@ -11,9 +11,9 @@ pub fn run(scenario: &str, profile: &str, until: Option<u64>) -> Result<(), Stri
     let refresh_checked = config.refresh_accounting.is_some();
     let ecs_checked = config.ecs.is_some();
     let data_parity_checked = config.data_parity.is_some();
-    let metadata_checked = config.features.iter().any(|f| f == "metadata");
-    let ecc_checked = config.features.iter().any(|f| f == "on_die_ecc");
-    let test_checked = config.features.iter().any(|f| f == "ecc_engine_test");
+    let metadata_checked = config.has(hbm3_model::config::Feature::Metadata);
+    let ecc_checked = config.has(hbm3_model::config::Feature::OnDieEcc);
+    let test_checked = config.has(hbm3_model::config::Feature::EccEngineTest);
     let mode_port_checked = config.mode_register_port.is_some();
     let alignment_checked = config.wdqs_alignment.is_some();
     let duty_checked = config.duty_cycle.is_some();

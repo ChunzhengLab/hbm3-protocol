@@ -335,6 +335,37 @@ fn duplicate_slot_does_not_erase_independent_data_or_fail_again_at_its_audit() {
     }
 }
 
+/// Waiting cannot meet a bound whose write data failed, so a blocked PRE
+/// before that bound offers no earliest start (guide 03 section 4.4); the
+/// same PRE after a clean WRITE does.
+#[test]
+fn a_failed_bound_offers_no_earliest_start_before_its_time() {
+    for omit in [None, Some(3)] {
+        let mut s = active(config());
+        issue(
+            &mut s,
+            100 * CK,
+            "write",
+            Command::Write {
+                bank: bank(0),
+                column: 0,
+            },
+        );
+        data(&mut s, "write", 104 * CK, omit);
+        s.run_until(SimTime(110 * CK)).unwrap();
+        // An open time, still before the tWR bound.
+        let d = command(&s, 112 * CK, Command::Precharge { bank: bank(0) });
+        if omit.is_none() {
+            assert_eq!(d.status, DecisionStatus::BlockedUntil, "{d:#?}");
+            assert!(d.conditional_earliest_start.is_some_and(|t| t.0 > 112 * CK));
+        } else {
+            assert_eq!(d.status, DecisionStatus::NeedsAction, "{d:#?}");
+            assert_eq!(d.conditional_earliest_start, None, "{d:#?}");
+            assert!(d.data.blockers.iter().all(|b| b.earliest_start.is_none()));
+        }
+    }
+}
+
 #[test]
 fn early_invalid_evidence_cannot_be_repaired_by_late_payload_or_waiting() {
     let mut s = active(config());

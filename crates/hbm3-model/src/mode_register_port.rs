@@ -31,8 +31,9 @@ impl Simulator {
                 ..
             }
         ) && let Some(start) = self.mrs_windows.last()
+            && let Some(mrs) = &self.config.raw().mrs
         {
-            let parameter = &self.config.raw().mrs.as_ref().unwrap().mode_delay;
+            let parameter = &mrs.mode_delay;
             let ready = Self::add(*start, parameter.value)?;
             if at < ready {
                 use crate::{

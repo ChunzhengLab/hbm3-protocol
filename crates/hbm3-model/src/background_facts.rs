@@ -66,7 +66,7 @@ impl BackgroundFact {
         }
         if started < self.started
             || completed < started
-            || completed.0 - started.0 > binding.config.completion_max.value
+            || completed.0.saturating_sub(started.0) > binding.config.completion_max.value
         {
             return Err("ECS completion outside observed start/tECSC maximum".into());
         }
@@ -201,12 +201,15 @@ impl Ledger {
         reason: &str,
     ) -> Option<crate::ecs::ScanView> {
         let id = self.active_ecs_scan.take()?;
-        self.ecs_scans.get_mut(&id).unwrap().status = Status::Cancelled {
+        let scan = self.ecs_scans.get_mut(&id)?;
+        scan.status = Status::Cancelled {
             at,
             reason: reason.into(),
         };
-        self.last_cancelled_ecs_scan = Some(id.clone());
-        Some(self.ecs_scan_view(&self.ecs_scans[&id], at).0)
+        let scan = self.ecs_scans.get(&id)?;
+        let view = self.ecs_scan_view(scan, at).0;
+        self.last_cancelled_ecs_scan = Some(id);
+        Some(view)
     }
     pub(crate) fn finish_ecs_scan(
         &mut self,
@@ -216,12 +219,17 @@ impl Ledger {
         if self.active_ecs_scan.as_deref() != Some(id) {
             return Ok(vec![]);
         }
-        let scan = &self.ecs_scans[id];
+        let scan = self
+            .ecs_scans
+            .get(id)
+            .ok_or("internal: the active ECS scan is not recorded")?;
         if scan.deadline != at {
             return Err("internal ECS scan deadline mismatch".into());
         }
         let assessments = scan.assessments(self, at);
-        self.ecs_scans.get_mut(id).unwrap().status = Status::Confirmed;
+        if let Some(scan) = self.ecs_scans.get_mut(id) {
+            scan.status = Status::Confirmed;
+        }
         self.active_ecs_scan = None;
         self.last_ecs_scan = Some(id.into());
         Ok(assessments)
@@ -256,7 +264,7 @@ impl Ledger {
                 }
             }
         }
-        let mut suspended = 0;
+        let mut suspended: u64 = 0;
         let mut suspended_since = None;
         let mut suspension_dependency = None;
         for fact in self
@@ -270,7 +278,7 @@ impl Ledger {
             };
             let start = fact.started.0.max(scan.start.0);
             let end = until.map_or(at.0, |t| t.0.min(at.0));
-            suspended += end.saturating_sub(start);
+            suspended = suspended.saturating_add(end.saturating_sub(start));
             if until.is_none() && fact.status == Status::Planned {
                 suspended_since = Some(SimTime(start));
                 suspension_dependency = Some(fact.operation.clone());

@@ -91,7 +91,7 @@ impl Simulator {
             .ecs
             .as_ref()
             .filter(|_| enabled)
-            .map(|config| {
+            .map(|config| -> Result<EcsBinding> {
                 let mut parameters = config.parameter_bindings();
                 parameters.extend(
                     self.registers
@@ -99,16 +99,19 @@ impl Simulator {
                         .into_iter()
                         .filter(|p| matches!(p.name.as_str(), "ECSREF" | "ECSSRF" | "ECSCEM")),
                 );
-                EcsBinding {
-                    mr9: issued.mr9.unwrap(),
+                Ok(EcsBinding {
+                    mr9: issued
+                        .mr9
+                        .ok_or("internal: ECS opportunity without an MR9 snapshot")?,
                     config: config.clone(),
                     evidence: RuleRef::new(
                         "Auto ECS execution opportunity",
                         "JESD238B.01 section 6.9.4; Tables 55/56; Figure 74",
                     )
                     .with_parameters(parameters),
-                }
-            });
+                })
+            })
+            .transpose()?;
         Ok(BackgroundFact {
             operation: issued.id.clone(),
             kind,
@@ -146,7 +149,7 @@ impl Simulator {
             R::WaitUntil(at) => (S::BlockedUntil, Some(at)),
             R::NeedsInitialization(_) => (S::NeedsAction, None),
         };
-        gate(
+        let blocker = gate(
             out,
             status,
             "initialization ready / tINIT5",
@@ -155,7 +158,6 @@ impl Simulator {
             "command before initialization ready / tINIT5",
             vec![],
         );
-        let blocker = out.blockers.last_mut().unwrap();
         blocker.evidence = Evidence::Initialization(readiness);
         blocker.facts = vec![self.source(StateSubject::Lifecycle)];
     }
@@ -179,7 +181,7 @@ impl Simulator {
             use crate::registers::RegisterFailure as K;
             let unsupported = matches!(v.kind, K::UnsupportedMode | K::UnimplementedRegister);
             out.coverage.unsupported_command |= unsupported;
-            gate(
+            let blocker = gate(
                 out,
                 if unsupported {
                     S::Unsupported
@@ -194,7 +196,6 @@ impl Simulator {
                 &v.detail,
                 vec![],
             );
-            let blocker = out.blockers.last_mut().unwrap();
             blocker.facts = vec![
                 self.source(StateSubject::Mode(address)),
                 self.lifecycle.configuration_origin(),
@@ -204,7 +205,7 @@ impl Simulator {
         } else {
             if address == 8 && self.registers.read(8)?.map(|v| v & 0x30) != Some(value & 0x30) {
                 for (bank, count) in self.raa.nonzero_banks() {
-                    gate(
+                    let blocker = gate(
                         out,
                         S::NeedsAction,
                         "ARFM level change requires zero RAA",
@@ -213,7 +214,6 @@ impl Simulator {
                         "reduce every bank's RAA count to zero before changing ARFM level",
                         vec![],
                     );
-                    let blocker = out.blockers.last_mut().unwrap();
                     blocker.scope = Scope::Bank(bank);
                     blocker.facts = vec![
                         self.source(StateSubject::Raa(bank)),
@@ -453,7 +453,7 @@ impl Simulator {
                         );
                     }
                     if let Some(v) = self.raa.assess_activate(bank, parameters) {
-                        gate(
+                        let b = gate(
                             out,
                             S::NeedsAction,
                             "RAAMMT",
@@ -462,7 +462,6 @@ impl Simulator {
                             "RAA maximum reached; REF or RFM must reduce this bank's count",
                             vec![],
                         );
-                        let b = out.blockers.last_mut().unwrap();
                         b.scope = Scope::Bank(bank);
                         b.rule = self.rfm_rule();
                         b.facts = vec![
@@ -514,7 +513,7 @@ impl Simulator {
                             .prepare_accept(bank, issued.start, recovery)?;
                     proposed.refresh_rounds = Some(rounds);
                     if let Some(v) = violation {
-                        gate(
+                        let b = gate(
                             out,
                             if v.waiting_for_completion {
                                 S::BlockedUntil
@@ -527,7 +526,6 @@ impl Simulator {
                             v.message(),
                             vec![],
                         );
-                        let b = out.blockers.last_mut().unwrap();
                         b.scope = Scope::Bank(bank);
                         b.facts = vec![self.source(StateSubject::RefreshRound {
                             pc: bank.pc,
@@ -544,7 +542,7 @@ impl Simulator {
                 } else if let Command::RefreshManagementBank { bank } = issued.command
                     && let Some(v) = self.refresh_rounds.assess_barrier(bank, issued.start)
                 {
-                    gate(
+                    let b = gate(
                         out,
                         S::BlockedUntil,
                         "REFpb round barrier before RFMpb",
@@ -553,7 +551,6 @@ impl Simulator {
                         v.message(),
                         vec![],
                     );
-                    let b = out.blockers.last_mut().unwrap();
                     b.scope = Scope::Bank(bank);
                     b.facts = vec![self.source(StateSubject::RefreshRound {
                         pc: bank.pc,
@@ -574,15 +571,11 @@ impl Simulator {
                         ),
                         _ => unreachable!(),
                     };
-                    let fact = self.background_fact(
-                        issued,
-                        kind,
-                        scope,
-                        Some(Self::add(issued.start, recovery)?),
-                        targets.clone(),
-                    )?;
+                    let until = Self::add(issued.start, recovery)?;
+                    let fact =
+                        self.background_fact(issued, kind, scope, Some(until), targets.clone())?;
                     proposed.events.push((
-                        fact.until.unwrap().0,
+                        until,
                         crate::sim::Region::Completion,
                         Event::BackgroundDone {
                             operation: fact.operation.clone(),
@@ -617,13 +610,13 @@ impl Simulator {
                     proposed.raa = Some(raa);
                 }
                 if !management
+                    && let Some(background) = &proposed.background
                     && let Some(ledger) = self.project_refresh_accounting(issued.start)?
                 {
-                    let (accounting, violations) =
-                        ledger.prepare_service_fact(proposed.background.as_ref().unwrap())?;
+                    let (accounting, violations) = ledger.prepare_service_fact(background)?;
                     proposed.refresh_accounting = Some(accounting);
                     for v in violations {
-                        gate(
+                        let b = gate(
                             out,
                             if v.earliest.is_some() {
                                 S::BlockedUntil
@@ -636,7 +629,6 @@ impl Simulator {
                             v.message(),
                             vec![],
                         );
-                        let b = out.blockers.last_mut().unwrap();
                         b.scope = v.bank.map_or(Scope::Channel, Scope::Bank);
                         b.rule = self.refresh_obligation_rule();
                         b.facts = vec![self.source(StateSubject::RefreshAccounting)];
@@ -682,7 +674,7 @@ impl Simulator {
                         proposed.refresh_accounting = Some(ledger);
                     } else {
                         for v in violations {
-                            gate(
+                            let b = gate(
                                 out,
                                 S::NeedsAction,
                                 "self refresh debt",
@@ -691,7 +683,6 @@ impl Simulator {
                                 v.message(),
                                 vec![],
                             );
-                            let b = out.blockers.last_mut().unwrap();
                             b.scope = v.bank.map_or(Scope::Channel, Scope::Bank);
                             b.rule = self.refresh_obligation_rule();
                             b.facts = vec![self.source(StateSubject::RefreshAccounting)];

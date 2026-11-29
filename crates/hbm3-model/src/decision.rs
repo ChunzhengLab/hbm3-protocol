@@ -1,6 +1,10 @@
 //! Composite decisions for the migrated fixed-clock logical command path.
 //! Allowed is conditional on the recorded view and absence of new input. It
 //! does not certify physical pin sampling or a vendor timing profile.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{
     contracts::{Evaluation, RuleRef, Scope},
     device::{BankKey, BankState, CommandInput},
@@ -185,7 +189,7 @@ impl CommandDecision {
                 SimTime(
                     v.earliest
                         .0
-                        .saturating_sub(v.candidate_at.0 - self.candidate_start.0),
+                        .saturating_sub(v.candidate_at.0.saturating_sub(self.candidate_start.0)),
                 )
             }))
             .max();

@@ -334,8 +334,9 @@ impl Monitor {
                         self.continuity(at)?;
                         self.view.operation = Some(id);
                         self.view.start = Some(at);
-                        self.view.ready =
-                            Some(at.checked_add(SimDuration(self.config.measurement_time.value))?);
+                        let ready =
+                            at.checked_add(SimDuration(self.config.measurement_time.value))?;
+                        self.view.ready = Some(ready);
                         self.view.pulses = std::array::from_fn(|pc| {
                             u64::from(self.lanes[pc].last_rise == Some(at))
                         });
@@ -346,7 +347,7 @@ impl Monitor {
                             lane.accumulated_at = Some(at);
                         }
                         self.enqueue(
-                            self.view.ready.unwrap(),
+                            ready,
                             0,
                             Event::Complete {
                                 generation: self.generation,
@@ -375,7 +376,13 @@ impl Monitor {
                                 "PC{pc} DCM measurement requires an even number of continuous WDQS pulses; section 6.11.2"
                             ));
                         }
-                        let duration = at.0 - self.view.start.unwrap().0;
+                        let start = self
+                            .view
+                            .start
+                            .ok_or("internal: DCM completion without a start")?;
+                        let duration =
+                            at.0.checked_sub(start.0)
+                                .ok_or("internal: DCM completion before its start")?;
                         let offset = self.config.offset(pc, code(self.view.dca, pc));
                         let high = i128::from(self.lanes[pc].high);
                         let result = match offset {
@@ -396,7 +403,7 @@ impl Monitor {
                             None => Logic::X,
                         };
                         self.view.result[pc] = result;
-                        outputs.push(Output::Measurement(Box::new(Measurement {operation:self.view.operation.clone().unwrap(),at,pc:pc as u8,dca_code:code(self.view.dca,pc),pulses,raw_high_fs:self.lanes[pc].high,duration_fs:duration,result,internal_offset_fs:offset,parameters:self.config.clone(),source:"JESD238B.01 section 6.11.2 Tables 23/64/65/93; fixed-period window-average digital realization; internal tree/curve from profile; no analog aperture or refresh spikes".into()})));
+                        outputs.push(Output::Measurement(Box::new(Measurement {operation:self.view.operation.clone().ok_or("internal: DCM measurement without an operation")?,at,pc:pc as u8,dca_code:code(self.view.dca,pc),pulses,raw_high_fs:self.lanes[pc].high,duration_fs:duration,result,internal_offset_fs:offset,parameters:self.config.clone(),source:"JESD238B.01 section 6.11.2 Tables 23/64/65/93; fixed-period window-average digital realization; internal tree/curve from profile; no analog aperture or refresh spikes".into()})));
                     }
                     self.view.completed = true;
                 }

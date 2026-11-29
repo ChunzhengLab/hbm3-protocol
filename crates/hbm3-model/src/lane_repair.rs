@@ -120,8 +120,10 @@ impl LaneVector {
         chains.push((row.clone(), with_tail(&row, "RA"), row_index));
         chains.push((column.clone(), with_tail(&column, "RA"), column_index));
         // Table 51: per byte ECC/SEV, DQ x8, DBI, then the double byte's RD.
-        for field in (0..4).chain(6..10) {
-            let (dword, byte) = dword_field(field).unwrap();
+        for (field, (dword, byte)) in (0..4)
+            .chain(6..10)
+            .filter_map(|field| Some((field, dword_field(field)?)))
+        {
             let global = dword * 4 + byte;
             let head = if byte < 2 {
                 format!("ECC{}", dword * 2 + byte)
@@ -178,9 +180,7 @@ pub struct LaneMapping {
 /// DBI0-3, ECC0-1, SEV0-1 and RD0-1 per PC (section 3; RD per 6.7.2).
 pub fn dword_local(global: &str) -> Option<(usize, String)> {
     let split = |prefix: &str, per_pc: usize| {
-        global
-            .strip_prefix(prefix)
-            .and_then(|n| n.parse::<usize>().ok())
+        crate::pins::pin_number(global, prefix)
             .filter(|i| *i < 2 * per_pc)
             .map(|i| (i / per_pc, format!("{prefix}{}", i % per_pc)))
     };
@@ -213,9 +213,7 @@ impl LaneMapping {
     /// Whether `pin` is an AWORD or DWORD bump this mapping governs.
     pub fn governs(pin: &str) -> bool {
         let numbered = |prefix: &str, count: usize| {
-            pin.strip_prefix(prefix)
-                .and_then(|n| n.parse::<usize>().ok())
-                .is_some_and(|i| i < count)
+            crate::pins::pin_number(pin, prefix).is_some_and(|i| i < count)
         };
         matches!(pin, "APAR" | "ARFU" | "RA")
             || numbered("R", 10)

@@ -311,9 +311,13 @@ impl CaParity {
             self.pulses.entry(SimTime(from)).or_default()[bucket] += 1;
             self.pulses.entry(SimTime(until)).or_default()[bucket] -= 1;
         }
+        let confirmed_at = frames
+            .last()
+            .ok_or("internal: CA parity cycle without sample frames")?
+            .confirmed_at;
         let report = CaParityReport {
             cycle,
-            confirmed_at: frames.last().unwrap().confirmed_at,
+            confirmed_at,
             frames,
             value,
             checked: enabled,
@@ -373,7 +377,10 @@ impl CaParity {
                 });
                 continue;
             }
-            let (at, delta) = self.pulses.pop_first().unwrap();
+            // Not the undefined level, so the next output is a pulse edge.
+            let Some((at, delta)) = self.pulses.pop_first() else {
+                break;
+            };
             for (active, delta) in self.active.iter_mut().zip(delta) {
                 *active += delta;
             }

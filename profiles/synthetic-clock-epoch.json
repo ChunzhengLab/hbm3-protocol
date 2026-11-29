@@ -430,7 +430,8 @@
         "document": "CA parity mechanism fixture",
         "locator": "JESD238B.01 section 6.4.1; Table 42; Table 93 note 25; illustrative 2 CK + 0.125 ns, not vendor timing"
       }
-    }
+    },
+    "report_delay_cycles": 0
   },
   "clock_epochs": {
     "periods_fs": [

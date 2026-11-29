@@ -179,6 +179,16 @@ impl DifferentialReceiver {
 
 /// Sample one DWORD, least significant lane first. Contended lanes are poisoned
 /// even when digital resolution gives a known level (conservative fault policy).
+/// The index in a numbered pin name such as `DQ17`: the digits after
+/// `prefix`, in canonical form only (no sign, no leading zero), so `DQ017`
+/// or `DQ+1` names no pin rather than aliasing `DQ17` or `DQ1`.
+pub fn pin_number(name: &str, prefix: &str) -> Option<usize> {
+    let digits = name.strip_prefix(prefix)?;
+    let canonical = !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'));
+    canonical.then(|| digits.parse().ok()).flatten()
+}
 pub fn sample_dword(pins: [&ResolvedPin; 32]) -> crate::memory::Beat {
     let mut beat = crate::memory::Beat::default();
     for (lane, pin) in pins.into_iter().enumerate() {

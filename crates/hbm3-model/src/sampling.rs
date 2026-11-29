@@ -1,4 +1,8 @@
 //! Setup/hold checked digital sampling. Samples remain provisional until hold closes.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{
     Result,
     pins::{PinBus, PinDrive},
@@ -75,7 +79,6 @@ pub struct SampleReport {
 pub struct SamplingBus {
     bus: PinBus,
     pending: BTreeMap<String, SampleReport>,
-    used_ids: BTreeSet<String>,
     /// Per pending sample: the end of its hold window and, with a pulse
     /// width, the start of the sampled level and the end of its minimum.
     #[serde(default)]
@@ -86,7 +89,6 @@ impl SamplingBus {
         Self {
             bus,
             pending: BTreeMap::new(),
-            used_ids: BTreeSet::new(),
             limits: BTreeMap::new(),
         }
     }
@@ -130,11 +132,16 @@ impl SamplingBus {
         drives: &[PinDrive],
         requests: &[SampleRequest],
     ) -> Result<Vec<SampleReport>> {
+        // An ID is unique among the samples still open: the callers number
+        // samples from a monotonic sequence, so a finished sample's ID is not
+        // kept (that set would grow with every edge).
+        let mut batch = BTreeSet::new();
         for request in requests {
             if request.id.trim().is_empty()
                 || request.rule.trim().is_empty()
                 || request.source.trim().is_empty()
-                || !self.used_ids.insert(request.id.clone())
+                || self.pending.contains_key(&request.id)
+                || !batch.insert(request.id.as_str())
             {
                 return Err("sample requires unique ID, rule and source".into());
             }
@@ -174,7 +181,7 @@ impl SamplingBus {
                 faults.push(SampleFault::UnknownOrContended);
             }
             // Initial undriven state is unknown; known values have a change timestamp.
-            let elapsed = pin.changed_at.map(|t| at.0 - t.0).unwrap_or(0);
+            let elapsed = pin.changed_at.map_or(0, |t| at.0.saturating_sub(t.0));
             if elapsed < request.setup.0 {
                 faults.push(SampleFault::Setup {
                     actual_fs: elapsed,

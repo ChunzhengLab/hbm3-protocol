@@ -1,5 +1,9 @@
 //! State predicates and simultaneous-effect compatibility. Command semantics
 //! supply these declarations; the mechanism does not match command names.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{
     Result,
     contracts::RuleRef,

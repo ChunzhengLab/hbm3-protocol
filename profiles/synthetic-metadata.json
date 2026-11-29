@@ -305,6 +305,7 @@
         "locator": "tPARDQ fixture; not vendor values"
       }
     },
+    "report_delay_cycles": 0,
     "read_tail_cycles": {
       "value": 2,
       "unit": "CkCycles",

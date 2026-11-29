@@ -161,7 +161,7 @@ pub(crate) fn ca_disable_rule(c: &ValidatedConfig) -> Option<Rule> {
             parameter.value,
             c.raw().ck_period_fs,
         )
-        .ok()?,
+        .expect("validation checks tPARAC at every declared period"),
         Binding {
             field: "ca_parity.report_delay",
             parameter,

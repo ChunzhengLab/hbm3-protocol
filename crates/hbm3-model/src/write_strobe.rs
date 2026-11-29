@@ -92,7 +92,8 @@ pub struct WriteStrobeConfig {
 impl WriteStrobeConfig {
     /// The latch delay of `lane`: tWDQS2DQ_I plus its offset.
     fn lane_latch(&self, lane: &str) -> Result<SimDuration> {
-        let d = self.latch.0 as i64 + self.lane_offsets.get(lane).copied().unwrap_or(0);
+        let d = crate::config::fs_signed(self.latch.0)
+            .saturating_add(self.lane_offsets.get(lane).copied().unwrap_or(0));
         u64::try_from(d)
             .map(SimDuration)
             .map_err(|_| "negative WRITE latch delay".into())
@@ -271,12 +272,9 @@ impl WriteStrobeReceiver {
                     .ok_or("WL overflow")?,
             )
             .ok_or("WRITE strobe time overflow")?;
-        let first = if config.dqss_fs >= 0 {
-            nominal.checked_add(config.dqss_fs as u64)
-        } else {
-            nominal.checked_sub(config.dqss_fs.unsigned_abs())
-        }
-        .ok_or("tDQSS time overflow")?;
+        let first = nominal
+            .checked_add_signed(config.dqss_fs)
+            .ok_or("tDQSS time overflow")?;
         if first < command_at.0 {
             return Err("WDQS preamble predates WRITE".into());
         }

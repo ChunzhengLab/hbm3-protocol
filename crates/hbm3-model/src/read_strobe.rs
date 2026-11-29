@@ -155,7 +155,7 @@ impl ReadStrobeReceiver {
                 .iter()
                 .chain(&config.parity_window)
                 .any(|&(valid, invalid)| {
-                    valid >= invalid || invalid >= config.ck.0 as i64 / 4 + valid
+                    valid >= invalid || invalid >= crate::config::fs_signed(config.ck.0) / 4 + valid
                 })
             || config.parity_window.is_some() == config.classes.is_empty()
         {
@@ -169,12 +169,9 @@ impl ReadStrobeReceiver {
                     .ok_or("READ latency overflow")?,
             )
             .ok_or("READ time overflow")?;
-        let first = if config.dqss_fs >= 0 {
-            base.checked_add(config.dqss_fs as u64)
-        } else {
-            base.checked_sub(config.dqss_fs.unsigned_abs())
-        }
-        .ok_or("READ tDQSS overflow")?;
+        let first = base
+            .checked_add_signed(config.dqss_fs)
+            .ok_or("READ tDQSS overflow")?;
         if first < command_at.0 {
             return Err("READ preamble predates command".into());
         }
@@ -422,12 +419,10 @@ impl ReadStrobeReceiver {
     }
     fn drain_outputs(&mut self, at: SimTime) -> Vec<ReadOutputEvent> {
         let mut events = Vec::new();
-        while self
-            .outputs
-            .first_key_value()
-            .is_some_and(|((t, _), _)| *t <= at)
+        while let Some(entry) = self.outputs.first_entry()
+            && entry.key().0 <= at
         {
-            let (_, plan) = self.outputs.pop_first().unwrap();
+            let plan = entry.remove();
             let t = plan.event.at;
             let span = &self.spans[plan.burst];
             let suppressed = match plan.event.output {
@@ -444,7 +439,8 @@ impl ReadStrobeReceiver {
                 ReadOutput::ParityPrecondition => self.spans.iter().enumerate().any(|(i, s)| {
                     i != plan.burst
                         && s.parity.is_some_and(|(begin, end)| {
-                            begin < span.parity.unwrap().0 && begin <= t && t < end
+                            // This output is a parity one: its span has parity.
+                            span.parity.is_some_and(|(own, _)| begin < own) && begin <= t && t < end
                         })
                 }),
                 ReadOutput::ParityRelease => self.spans.iter().enumerate().any(|(i, s)| {

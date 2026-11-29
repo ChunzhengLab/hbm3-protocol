@@ -1,6 +1,10 @@
 //! Shared logical facts for the fixed-clock data path. No command decoding or
 //! JEDEC timing formulas live here; producers declare bounds and consumers ask
 //! for capabilities. Pin producers declare shared physical edge obligations here.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{
     Result,
     config::TransferFailurePolicy,
@@ -411,8 +415,15 @@ impl Evaluation {
             .blockers
             .iter()
             .map(|b| {
+                // `bound_fs` is the producer's bound for this requirement;
+                // the earliest start of the whole candidate, when waiting can
+                // meet it, is separate.
+                let earliest = b
+                    .earliest_start
+                    .map(|t| format!(" earliest_start_fs={}", t.0))
+                    .unwrap_or_default();
                 format!(
-                    "{}: {} reference={}:{:?} actual_fs={} earliest_fs={}; {}; {} / {}",
+                    "{}: {} reference={}:{:?} actual_fs={} bound_fs={}{earliest}; {}; {} / {}",
                     b.rule.rule,
                     b.candidate,
                     b.producer.operation,
@@ -555,6 +566,10 @@ pub struct RetentionView {
     pub slots: usize,
 }
 const RECENT_RETIRED: usize = 32;
+/// How many entries a `retain` removed, for the retired counters.
+fn retired_count(before: usize, after: usize) -> u64 {
+    u64::try_from(before.saturating_sub(after)).unwrap_or(u64::MAX)
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Ledger {
     control: BTreeMap<(String, FactKey), ControlFact>,
@@ -717,7 +732,7 @@ impl Ledger {
             } else {
                 "confirmed"
             };
-            self.retired_operations += 1;
+            self.retired_operations = self.retired_operations.saturating_add(1);
             // Ordered by (start, id) and truncated to the most recent ones, so
             // the summary is independent of when compaction happened to run.
             let summary = RetiredOperation {
@@ -745,7 +760,9 @@ impl Ledger {
             edge.status == Status::Planned
                 || edge.operations.iter().any(|id| operations.contains_key(id))
         });
-        self.retired_physical_edges += (before - self.physical_edges.len()) as u64;
+        self.retired_physical_edges = self
+            .retired_physical_edges
+            .saturating_add(retired_count(before, self.physical_edges.len()));
         // Control facts: keep a dependency-closed set rooted at what can still
         // be consulted; everything else becomes part of the retired counters.
         let mut keep: BTreeSet<(String, FactKey)> = BTreeSet::new();
@@ -779,7 +796,9 @@ impl Ledger {
         }
         let before = self.control.len();
         self.control.retain(|key, _| keep.contains(key));
-        self.retired_control_facts += (before - self.control.len()) as u64;
+        self.retired_control_facts = self
+            .retired_control_facts
+            .saturating_add(retired_count(before, self.control.len()));
     }
     /// Retire only proven completion, not elapsed deadlines. One completed
     /// producer remains for every capability/scope/edge bound so future AP
@@ -1121,17 +1140,20 @@ impl Ledger {
         if plan.fact(FactKey::DataStart).status != Status::Planned {
             return Err("internal: physical WRITE declaration after data execution began".into());
         }
+        // 16 data edges, then PL x 4 parity edges when the plan has parity.
+        let expected_edges = if plan.obligations.len() == 16 {
+            usize::try_from(plan.mode.pl_cycles)
+                .ok()
+                .and_then(|pl| pl.checked_mul(4))
+        } else {
+            Some(0)
+        }
+        .and_then(|parity| parity.checked_add(16));
         if declaration
             .edges
             .get(15)
             .is_none_or(|(at, _)| *at != declaration.data_last_edge)
-            || declaration.edges.len()
-                != 16
-                    + if plan.obligations.len() == 16 {
-                        plan.mode.pl_cycles as usize * 4
-                    } else {
-                        0
-                    }
+            || Some(declaration.edges.len()) != expected_edges
             || declaration.edges.windows(2).any(|w| w[0].0 >= w[1].0)
         {
             return Err("internal: malformed physical WRITE declaration".into());
@@ -1197,12 +1219,7 @@ impl Ledger {
             })
             .collect();
         for (key, through) in supports {
-            self.operations
-                .get_mut(&declaration.operation)
-                .unwrap()
-                .facts
-                .get_mut(&key)
-                .unwrap()
+            self.fact_mut(&declaration.operation, key)?
                 .dependencies
                 .push(Dependency::PhysicalEdges { through });
         }
@@ -1265,6 +1282,31 @@ impl Ledger {
         self.operations
             .get(id)
             .ok_or_else(|| format!("missing operation plan {id}"))
+    }
+    // Mutable access after the caller has resolved the ID; a miss is an
+    // internal error, never a panic.
+    fn plan_mut(&mut self, id: &str) -> Result<&mut OperationPlan> {
+        self.operations
+            .get_mut(id)
+            .ok_or_else(|| format!("internal: missing operation plan {id}"))
+    }
+    fn fact_mut(&mut self, id: &str, key: FactKey) -> Result<&mut Fact> {
+        self.plan_mut(id)?
+            .facts
+            .get_mut(&key)
+            .ok_or_else(|| format!("internal: {id} has no fact {key:?}"))
+    }
+    fn obligation_mut(&mut self, id: &str, index: usize) -> Result<&mut Obligation> {
+        self.plan_mut(id)?
+            .obligations
+            .get_mut(index)
+            .ok_or_else(|| format!("internal: {id} has no obligation {index}"))
+    }
+    fn parity_mut(&mut self, id: &str, index: usize) -> Result<&mut ParityUi> {
+        self.obligation_mut(id, index)?
+            .parity
+            .as_mut()
+            .ok_or_else(|| format!("internal: {id} obligation {index} carries no parity"))
     }
     pub fn active_data(&self) -> Vec<String> {
         self.active_plans()
@@ -1335,7 +1377,7 @@ impl Ledger {
                     .all(|r| r.interval(p).0.0 >= self.retirement_frontier_fs)
             });
         let plans: Box<dyn Iterator<Item = &OperationPlan> + '_> = if forward {
-            result.archived_plan_count = self.operations.len() - self.active.len();
+            result.archived_plan_count = self.operations.len().saturating_sub(self.active.len());
             Box::new(self.active_plans())
         } else {
             Box::new(self.plans())
@@ -1393,11 +1435,18 @@ impl Ledger {
                         producer_rule: bound.evidence.clone(),
                         actual: request.at,
                         required: bound.at,
-                        earliest_start: if request.at < bound.at {
+                        // A failed bound gives no time: waiting cannot meet
+                        // it. A bound waiting on controller input is still a
+                        // conditional lower bound (guide 03 section 4.4).
+                        earliest_start: if status != EvaluationStatus::NeedsAction
+                            && request.at < bound.at
+                        {
                             Some(SimTime(
-                                start
+                                bound
+                                    .at
                                     .0
-                                    .checked_add(bound.at.0 - request.at.0)
+                                    .checked_sub(request.at.0)
+                                    .and_then(|wait| start.0.checked_add(wait))
                                     .ok_or("time overflow")?,
                             ))
                         } else {
@@ -1429,7 +1478,9 @@ impl Ledger {
                                 actual: a,
                                 required: d,
                                 earliest_start: Some(SimTime(
-                                    start.0.checked_add(d.0 - a.0).ok_or("time overflow")?,
+                                    d.0.checked_sub(a.0)
+                                        .and_then(|wait| start.0.checked_add(wait))
+                                        .ok_or("time overflow")?,
                                 )),
                                 detail: format!(
                                     "DWORD {} on PC{}; half-open intervals",
@@ -1668,8 +1719,9 @@ impl Ledger {
         }
         if failures.is_empty() || policy == TransferFailurePolicy::InvalidateBeatAndContinue {
             for (id, index, beat) in valid {
-                self.operations.get_mut(id).unwrap().obligations[index as usize].supplied =
-                    Some(beat);
+                self.obligation_mut(id, usize::from(index))
+                    .map_err(Failure::internal)?
+                    .supplied = Some(beat);
             }
         }
         Ok(failures)
@@ -1771,11 +1823,9 @@ impl Ledger {
             policy,
         )?;
         for (beat, evidence) in beats.iter().zip(evidence) {
-            let obligation = &mut self
-                .operations
-                .get_mut(&beat.input.transfer)
-                .unwrap()
-                .obligations[beat.input.index as usize];
+            let obligation = self
+                .obligation_mut(&beat.input.transfer, usize::from(beat.input.index))
+                .map_err(Failure::internal)?;
             if obligation.status == Status::Planned
                 && obligation.supplied.is_some()
                 && (!evidence.unknown.is_empty() || !evidence.metadata_samples.is_empty())
@@ -1857,13 +1907,8 @@ impl Ledger {
         }
         for input in inputs {
             let parity = self
-                .operations
-                .get_mut(&input.transfer)
-                .unwrap()
-                .obligations[usize::from(input.index) + 8]
-                .parity
-                .as_mut()
-                .unwrap();
+                .parity_mut(&input.transfer, usize::from(input.index) + 8)
+                .map_err(Failure::internal)?;
             parity.received = Some(input.value);
             parity.dbi = input.dbi;
         }
@@ -1877,7 +1922,13 @@ impl Ledger {
         for p in inputs {
             let window = self
                 .physical_samples
-                .get(&(p.input.transfer.clone(), p.input.index + 8))
+                .get(&(
+                    p.input.transfer.clone(),
+                    p.input
+                        .index
+                        .checked_add(8)
+                        .ok_or_else(|| Failure::internal("parity UI index overflow"))?,
+                ))
                 .ok_or_else(|| Failure::internal("undeclared physical parity receipt"))?;
             if p.at != at
                 || (p.confirmed_at != window.hold_until
@@ -1898,13 +1949,8 @@ impl Ledger {
             &inputs.iter().map(|p| p.input.clone()).collect::<Vec<_>>(),
         )?;
         for p in inputs {
-            self.operations
-                .get_mut(&p.input.transfer)
-                .unwrap()
-                .obligations[usize::from(p.input.index) + 8]
-                .parity
-                .as_mut()
-                .unwrap()
+            self.parity_mut(&p.input.transfer, usize::from(p.input.index) + 8)
+                .map_err(Failure::internal)?
                 .sampling = Some(p.report.clone());
         }
         Ok(())
@@ -1931,12 +1977,9 @@ impl Ledger {
         id: &str,
         index: u8,
         expected: crate::pins::Logic,
-    ) {
-        self.operations.get_mut(id).unwrap().obligations[usize::from(index)]
-            .parity
-            .as_mut()
-            .unwrap()
-            .expected = Some(expected);
+    ) -> Result<()> {
+        self.parity_mut(id, usize::from(index))?.expected = Some(expected);
+        Ok(())
     }
     pub fn operation_failures(&self, id: &str) -> Result<Vec<WriteFault>> {
         Ok(self
@@ -2087,7 +2130,7 @@ impl Ledger {
                 ));
             }
         }
-        plan.facts.get_mut(&key).unwrap().status = Status::Confirmed;
+        self.fact_mut(id, key)?.status = Status::Confirmed;
         Ok(())
     }
     /// Accepted obligations fail outside candidate rollback. Their dependent
@@ -2143,15 +2186,12 @@ impl Ledger {
                 break;
             }
             for reference in &failed {
-                self.operations
-                    .get_mut(&reference.operation)
-                    .unwrap()
-                    .facts
-                    .get_mut(&reference.fact)
-                    .unwrap()
-                    .status = Status::Failed {
-                    reason: reason.into(),
-                };
+                // Collected from the plans above, so the fact exists.
+                if let Ok(fact) = self.fact_mut(&reference.operation, reference.fact) {
+                    fact.status = Status::Failed {
+                        reason: reason.into(),
+                    };
+                }
             }
             affected.extend(failed);
         }
@@ -2202,7 +2242,7 @@ impl Ledger {
             }
         }
         for id in &fault.operations {
-            let plan = self.operations.get_mut(id).unwrap();
+            let plan = self.plan_mut(id)?;
             plan.physical_failures.push(fault.clone());
             for o in &mut plan.obligations {
                 if o.status == Status::Planned {

@@ -1,4 +1,8 @@
 //! Typed timing operators. Callers commit history only after a whole command batch is accepted.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{
     Result,
     types::{SimDuration, SimTime},
@@ -209,9 +213,10 @@ pub fn evaluate_with_clock(
                         (Some(n), Some(clock)) => {
                             SimTime(match clock.after_ticks(previous.at.0, n)? {
                                 Some(t) => t,
-                                None => {
-                                    clock.stopped().unwrap_or(previous.at.0).max(event.at.0 + 1)
-                                }
+                                None => clock
+                                    .stopped()
+                                    .unwrap_or(previous.at.0)
+                                    .max(event.at.0.saturating_add(1)),
                             })
                         }
                         _ => previous.at.checked_add(*minimum)?,
@@ -224,7 +229,7 @@ pub fn evaluate_with_clock(
                         event_id: event.id.clone(),
                         reference_ids: vec![previous.id.clone()],
                         actual_fs: event.at.0.saturating_sub(previous.at.0),
-                        required_fs: earliest.0 - previous.at.0,
+                        required_fs: earliest.0.saturating_sub(previous.at.0),
                         earliest,
                         scope: event.scope,
                         candidate_at: event.at,
@@ -250,13 +255,13 @@ pub fn evaluate_with_clock(
                         counted.contains(&p.kind)
                             && event.scope.matches(p.scope, *relation)
                             && p.at <= event.at
-                            && event.at.0 - p.at.0 < window.0
+                            && event.at.0.saturating_sub(p.at.0) < window.0
                     })
                     .cloned()
                     .collect();
                 recent.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
                 let violation = if recent.len() >= *limit {
-                    let boundary = &recent[recent.len() - limit];
+                    let boundary = &recent[recent.len().saturating_sub(*limit)];
                     Some(Violation {
                         parameters: rule.parameters.clone(),
                         facts: vec![],
@@ -264,7 +269,7 @@ pub fn evaluate_with_clock(
                         source: rule.source.clone(),
                         event_id: event.id.clone(),
                         reference_ids: recent.iter().map(|p| p.id.clone()).collect(),
-                        actual_fs: event.at.0 - boundary.at.0,
+                        actual_fs: event.at.0.saturating_sub(boundary.at.0),
                         required_fs: window.0,
                         earliest: boundary.at.checked_add(*window)?,
                         scope: event.scope,
@@ -379,7 +384,7 @@ impl TimingHistory {
         while self
             .events
             .front()
-            .is_some_and(|p| event.at.0 - p.at.0 >= self.retention)
+            .is_some_and(|p| event.at.0.saturating_sub(p.at.0) >= self.retention)
         {
             self.events.pop_front();
         }

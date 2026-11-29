@@ -147,10 +147,10 @@ impl WspPinSession {
         self.core.read_memory(address)
     }
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-WSPSTATE36\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-WSPSTATE37\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE36\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-WSPSTATE37\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.pins.sequence == u64::MAX {
             return Err("invalid WSP snapshot sequence".into());
@@ -390,14 +390,14 @@ impl WspPins {
                 self.clock = self.input.bus().inspect("WRCK")?.value.known();
             }
             let new_select = preview.inspect("SelectWIR")?.value;
+            let new_controls = ["CaptureWR", "ShiftWR", "UpdateWR"]
+                .iter()
+                .map(|p| preview.inspect(p).map(|pin| pin.value))
+                .collect::<Result<Vec<_>>>()?;
             if old_select != new_select
                 && previous_controls
                     .iter()
-                    .chain(
-                        ["CaptureWR", "ShiftWR", "UpdateWR"]
-                            .iter()
-                            .map(|p| &preview.inspect(p).unwrap().value),
-                    )
+                    .chain(&new_controls)
                     .any(|v| *v == Logic::One)
             {
                 return Err(
@@ -439,7 +439,8 @@ impl WspPins {
                             .ok_or("WSP warm-up overflow")?;
                     }
                     self.last_rise = Some(at);
-                    let first = self.first_rise.unwrap();
+                    // Set above on the first rise.
+                    let first = self.first_rise.unwrap_or(at);
                     self.ready =
                         self.warm_periods >= 3 && at.0 - first.0 >= self.config.period.value * 3;
                 }
@@ -551,7 +552,11 @@ impl WspPins {
             };
             let frame = WspFrame {
                 at: pending.at,
-                confirmed_at: samples.iter().map(|s| s.finalized_at).max().unwrap(),
+                confirmed_at: samples
+                    .iter()
+                    .map(|s| s.finalized_at)
+                    .max()
+                    .ok_or("internal: WSP frame without samples")?,
                 edge: pending.edge,
                 event: event.clone(),
                 samples,
@@ -646,12 +651,10 @@ impl WspPins {
         Ok(())
     }
     pub(crate) fn flush_outputs(&mut self, through: SimTime) {
-        while self
-            .output_queue
-            .first_key_value()
-            .is_some_and(|(at, _)| *at <= through)
+        while let Some(entry) = self.output_queue.first_entry()
+            && *entry.key() <= through
         {
-            let (_, output) = self.output_queue.pop_first().unwrap();
+            let output = entry.remove();
             if self
                 .reset_epochs
                 .last()

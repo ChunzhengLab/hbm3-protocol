@@ -199,10 +199,10 @@ impl ActPinSession {
     /// Includes tentative samples, partial commands, active strobe trains and
     /// pending output work, as well as the shared command core.
     pub fn snapshot_bytes(&self, compatibility: &str) -> Result<Vec<u8>> {
-        crate::snapshot::encode(b"HBM3-PINSTATE46\0", self, compatibility)
+        crate::snapshot::encode(b"HBM3-PINSTATE47\0", self, compatibility)
     }
     pub fn from_snapshot_bytes(bytes: &[u8], compatibility: &str) -> Result<Self> {
-        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE46\0", bytes, compatibility)?;
+        let session: Self = crate::snapshot::decode(b"HBM3-PINSTATE47\0", bytes, compatibility)?;
         session.core.validate_snapshot_frontier()?;
         if session.hold.0 == 0 || session.confirmed_until != session.core.inspect().closed_through {
             return Err("invalid pin snapshot confirmation frontier".into());
@@ -409,26 +409,16 @@ impl ActPinSession {
     ) -> Result<Self> {
         if config.raw().transfer_failure_policy != crate::config::TransferFailurePolicy::Stop
             || config.raw().violation_policy != ViolationPolicy::StrictStop
-            || config.raw().features.iter().any(|f| {
-                f != "auto_precharge"
-                    && f != "refresh"
-                    && f != "rfm"
-                    && f != "power_down"
-                    && f != "self_refresh"
-                    && f != "mrs"
-                    && f != "write_dbi"
-                    && f != "read_dbi"
-                    && f != "ca_parity"
-                    && f != "data_parity"
-                    && f != "metadata"
-                    && f != "on_die_ecc"
-                    && f != "ecc_engine_test"
-                    && !(f == "mbist" && config.raw().wsp.is_some())
-            })
         {
             return Err(
-                "ACT pin session requires StrictStop; only auto_precharge/refresh/rfm/power_down/self_refresh/mrs/read_dbi/write_dbi/ca_parity/data_parity/metadata/on_die_ecc/ecc_engine_test and physical-WSP mbist optional features supported"
+                "ACT pin session requires violation_policy StrictStop and transfer_failure_policy Stop"
                     .into(),
+            );
+        }
+        // Every validated feature runs here; MBIST needs the physical WSP.
+        if config.raw().has(crate::config::Feature::Mbist) && config.raw().wsp.is_none() {
+            return Err(
+                "the mbist feature in a pin session needs the physical WSP (profile wsp)".into(),
             );
         }
         if (config.raw().power_down.is_some() || config.raw().self_refresh.is_some()) && !columns {
@@ -682,7 +672,10 @@ impl ActPinSession {
                 .kernel
                 .iter()
                 .any(|(_, work)| matches!(work, PinWork::Drive(input) if input.power_stable));
-        let wsp = self.wsp.as_mut().unwrap();
+        let wsp = self
+            .wsp
+            .as_mut()
+            .ok_or("internal: IEEE1500 port drives without the physical WSP")?;
         let received = if waiting_power {
             wsp.observe_unpowered(at, &port)
         } else {
@@ -744,8 +737,10 @@ impl ActPinSession {
         } else {
             self.register_wakes()?;
         }
-        if let Some(confirmed) = self.confirmed_until {
-            self.wsp.as_mut().unwrap().flush_outputs(confirmed);
+        if let Some(confirmed) = self.confirmed_until
+            && let Some(wsp) = &mut self.wsp
+        {
+            wsp.flush_outputs(confirmed);
         }
         Ok(())
     }
@@ -884,8 +879,7 @@ impl ActPinSession {
         Ok(())
     }
     fn complete_initialization_due(&mut self, at: SimTime) -> Result<()> {
-        if self.initialization.ready_at.is_some_and(|t| t <= at) {
-            let ready = self.initialization.ready_at.take().unwrap();
+        if let Some(ready) = self.initialization.ready_at.take_if(|t| *t <= at) {
             self.initialization.completion_pending = true;
             self.enqueue_initialization(ready, crate::lifecycle::InitAction::Complete)?;
         }
@@ -1972,24 +1966,17 @@ impl ActPinSession {
                 "WDQS1_c" => Some((1, "WDQS_c".into())),
                 "DPAR0" => Some((0, "DPAR".into())),
                 "DPAR1" => Some((1, "DPAR".into())),
-                name if name.starts_with("SEV") => name
-                    .strip_prefix("SEV")
-                    .and_then(|n| n.parse::<usize>().ok())
+                name if name.starts_with("SEV") => crate::pins::pin_number(name, "SEV")
                     .filter(|i| *i < 4)
                     .map(|i| (i / 2, format!("SEV{}", i % 2))),
-                name if name.starts_with("ECC") => name
-                    .strip_prefix("ECC")
-                    .and_then(|n| n.parse::<usize>().ok())
+                name if name.starts_with("ECC") => crate::pins::pin_number(name, "ECC")
                     .filter(|i| *i < 4)
                     .map(|i| (i / 2, format!("ECC{}", i % 2))),
-                name => name
-                    .strip_prefix("DQ")
-                    .and_then(|n| n.parse::<usize>().ok())
+                name => crate::pins::pin_number(name, "DQ")
                     .filter(|i| *i < 64)
                     .map(|i| (i / 32, format!("DQ{}", i % 32)))
                     .or_else(|| {
-                        name.strip_prefix("DBI")
-                            .and_then(|n| n.parse::<usize>().ok())
+                        crate::pins::pin_number(name, "DBI")
                             .filter(|i| *i < 8)
                             .map(|i| (i / 4, format!("DBI{}", i % 4)))
                     })
@@ -1997,8 +1984,7 @@ impl ActPinSession {
                         // RD[3:0]: RD0/RD1 in DWORD0, RD2/RD3 in DWORD1
                         // (Table 1, section 6.7.2). Without lane repair the
                         // input buffer is off: driven, never sampled.
-                        name.strip_prefix("RD")
-                            .and_then(|n| n.parse::<usize>().ok())
+                        crate::pins::pin_number(name, "RD")
                             .filter(|i| *i < 4)
                             .map(|i| (i / 2, format!("RD{}", i % 2)))
                     }),
@@ -2472,8 +2458,8 @@ impl ActPinSession {
                     let lane = |name: &str| -> crate::pins::Logic {
                         let index = match name {
                             "ARFU" => Some(18),
-                            n if n.starts_with('R') => n[1..].parse::<usize>().ok(),
-                            n => n[1..].parse::<usize>().ok().map(|i| 10 + i),
+                            n => crate::pins::pin_number(n, "R")
+                                .or_else(|| crate::pins::pin_number(n, "C").map(|i| 10 + i)),
                         };
                         index
                             .and_then(|i| frame.lanes.get(i))
@@ -2786,9 +2772,7 @@ impl ActPinSession {
                                     self.core
                                         .config()
                                         .raw()
-                                        .features
-                                        .iter()
-                                        .any(|f| f == "on_die_ecc")
+                                        .has(crate::config::Feature::OnDieEcc)
                                         && self.core.mode_register(9)?.is_some_and(|m| m & 2 != 0),
                                 ));
                             if self.core.physical_write_pending(pc as u8) {
@@ -3171,7 +3155,7 @@ impl ActPinSession {
                                             .raw()
                                             .mrs
                                             .as_ref()
-                                            .unwrap()
+                                            .ok_or("internal: MR8/MR11 duty-cycle mode without MRS timings")?
                                             .mode_delay
                                             .value,
                                     )?;
@@ -3187,7 +3171,7 @@ impl ActPinSession {
                                             .raw()
                                             .mrs
                                             .as_ref()
-                                            .unwrap()
+                                            .ok_or("internal: MR8/MR11 duty-cycle mode without MRS timings")?
                                             .mode_delay
                                             .value,
                                     )?;
@@ -3258,7 +3242,7 @@ impl ActPinSession {
                                     .raw()
                                     .mrs
                                     .as_ref()
-                                    .unwrap()
+                                    .ok_or("internal: MR8 WDQS alignment mode without MRS timings")?
                                     .mode_delay
                                     .value,
                             )?;
@@ -3420,14 +3404,10 @@ impl ActPinSession {
                         }
                         self.pin_observations.push(observation);
                     }
-                    while self
-                        .output_queue
-                        .first_key_value()
-                        .is_some_and(|(time, _)| {
-                            output_frontier.is_some_and(|frontier| *time <= frontier)
-                        })
+                    while let Some(entry) = self.output_queue.first_entry()
+                        && output_frontier.is_some_and(|frontier| *entry.key() <= frontier)
                     {
-                        let (time, mut work) = self.output_queue.pop_first().unwrap();
+                        let (time, mut work) = entry.remove_entry();
                         for (id, index, pc) in work.required_data {
                             let raw = work.supplied_raw.remove(&(id.clone(), index));
                             let beat = work
@@ -3574,9 +3554,15 @@ fn boundary_local(pin: &str) -> Option<(usize, String)> {
         ("DPAR", Some("DPAR")),
     ] {
         if let Some(rest) = pin.strip_prefix(prefix) {
-            let pc = rest[..1].parse::<usize>().ok().filter(|pc| *pc < 2)?;
+            // PC digit first: RDQS0_t, DERR1, DPAR0.
+            let pc = match rest.as_bytes().first() {
+                Some(b'0') => 0,
+                Some(b'1') => 1,
+                _ => return None,
+            };
             let name = match local {
-                Some(name) => name.to_string(),
+                Some(name) if rest.len() == 1 => name.to_string(),
+                Some(_) => return None,
                 None => format!("RDQS{}", &rest[1..]),
             };
             return Some((pc, name));

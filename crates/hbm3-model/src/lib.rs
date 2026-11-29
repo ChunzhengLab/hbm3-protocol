@@ -1,4 +1,15 @@
 //! HBM3 command model and digital simulation primitives; see the support matrix for limits.
+// Production code only (tests may assert by panicking): no unwrap, no
+// signed/unsigned reinterpretation, no printing from the library. Narrowing
+// casts are checked in the core modules, where they meet time arithmetic;
+// elsewhere they narrow bounded indices and bit fields.
+#![warn(
+    clippy::unwrap_used,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::print_stdout,
+    clippy::print_stderr
+)]
 pub mod act;
 pub mod sim;
 pub mod types;

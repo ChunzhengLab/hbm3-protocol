@@ -359,7 +359,7 @@ impl Failure {
                 .iter()
                 .map(|v| {
                     format!(
-                        "{}: {} reference={} earliest_fs={} actual_fs={}; {}",
+                        "{}: {} reference={} earliest_fs={} candidate_fs={}; {}",
                         v.rule,
                         v.event_id,
                         v.reference_ids.join(","),

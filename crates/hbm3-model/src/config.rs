@@ -353,8 +353,8 @@ impl CaInputConfig {
                 .map(|p| (p.period_fs, &p.setup, &p.hold, &p.pulse_width)),
         );
         for (period, setup, hold, width) in entries {
-            for p in [setup, hold, width] {
-                validate_parameter(p, c.kind)?;
+            for (field, p) in [("setup", setup), ("hold", hold), ("pulse_width", width)] {
+                validate_parameter(&format!("ca_input.{field} at {period} fs"), p, c.kind)?;
                 if p.unit != Unit::Fs || p.value == 0 {
                     return Err("ca_input: tIS/tIH/tCIPW are positive fs values (Table 92)".into());
                 }
@@ -432,17 +432,23 @@ impl WriteInputConfig {
     }
     /// Earliest and latest latch delay (tWDQS2DQ_I + offset) of the DQ, DBI
     /// and ECC lanes (`parity` false) or of DPAR.
+    /// Validation bounds each delay to 150..=900 ps, so the i64 is exact.
     pub fn latch_range(&self, parity: bool) -> (i64, i64) {
-        let delays: Vec<i64> = WRITE_DESKEW_GROUPS
+        let base = i64::try_from(self.wdqs2dq_i.value).unwrap_or(i64::MAX);
+        let delays = WRITE_DESKEW_GROUPS
             .iter()
             .flat_map(|g| g.iter())
             .filter(|l| (**l == "DPAR") == parity && !l.starts_with("RD"))
-            .map(|l| self.wdqs2dq_i.value as i64 + self.offset(l))
-            .collect();
-        (*delays.iter().min().unwrap(), *delays.iter().max().unwrap())
+            .map(|l| base.saturating_add(self.offset(l)));
+        // Both selections are non-empty: the Table 39 groups hold DPAR and
+        // DQ lanes; `base` is an unreachable fallback.
+        (
+            delays.clone().min().unwrap_or(base),
+            delays.max().unwrap_or(base),
+        )
     }
     fn validate(&self, kind: ProfileKind) -> Result<()> {
-        validate_parameter(&self.wdqs2dq_i, kind)?;
+        validate_parameter("write_input.wdqs2dq_i", &self.wdqs2dq_i, kind)?;
         if self.wdqs2dq_i.unit != Unit::Fs || !(150_000..=900_000).contains(&self.wdqs2dq_i.value) {
             return Err(
                 "write_input.wdqs2dq_i is tWDQS2DQ_I in fs, 150..=900 ps (Table 92)".into(),
@@ -461,24 +467,25 @@ impl WriteInputConfig {
         if self.lane_offsets.keys().any(|k| !all.contains(&k.as_str())) {
             return Err("write_input.lane_offsets names a pin outside the Table 39 groups".into());
         }
+        // In i128: declared offsets are arbitrary i64 until checked here.
         let spread = |lanes: &[&str]| {
-            let values: Vec<i64> = lanes.iter().map(|l| self.offset(l)).collect();
-            values.iter().max().unwrap() - values.iter().min().unwrap()
+            let values = lanes.iter().map(|l| i128::from(self.offset(l)));
+            values.clone().max().unwrap_or(0) - values.min().unwrap_or(0)
         };
         if WRITE_DESKEW_GROUPS
             .iter()
-            .any(|g| spread(g) > WRITE_SKEW_INTRA_FS)
-            || spread(&all) > WRITE_SKEW_INTER_FS
+            .any(|g| spread(g) > i128::from(WRITE_SKEW_INTRA_FS))
+            || spread(&all) > i128::from(WRITE_SKEW_INTER_FS)
         {
             return Err(
                 "write_input.lane_offsets exceed Table 92 tDQ2DQtra_I (10 ps within a Table 39 group) or tDQ2DQter_I (40 ps across the DWORD)".into(),
             );
         }
         // Each lane's own latch delay is a tWDQS2DQ_I and keeps its range.
-        if all
-            .iter()
-            .any(|l| !(150_000..=900_000).contains(&(self.wdqs2dq_i.value as i64 + self.offset(l))))
-        {
+        if all.iter().any(|l| {
+            !(150_000..=900_000)
+                .contains(&(i128::from(self.wdqs2dq_i.value) + i128::from(self.offset(l))))
+        }) {
             return Err("write_input.lane_offsets move a lane's latch outside tWDQS2DQ_I 150..=900 ps (Table 92)".into());
         }
         Ok(())
@@ -522,6 +529,8 @@ pub const READ_DESKEW_GROUPS: [&[&str]; 6] = [
         "DQ21", "DQ22", "DQ23", "DQ29", "DQ30", "DQ31", "DBI2", "DBI3",
     ],
 ];
+/// Table 92: tCK maximum (fs), the same in every speed bin.
+pub const TCK_MAX_FS: u64 = 20_000_000;
 /// Table 92: tDQ2DQtra_O and tDQ2DQter_O (max, fs).
 pub const READ_SKEW_INTRA_FS: i64 = 10_000;
 pub const READ_SKEW_INTER_FS: i64 = 30_000;
@@ -538,7 +547,14 @@ pub fn read_data_window(ck: u64) -> (u64, u64) {
 /// tQH(min) from the edge and tQW(min) after the valid transition.
 pub fn read_lane_window(ck: u64, offset: i64) -> (i64, i64) {
     let (qh, qw) = read_data_window(ck);
-    (offset, (qh as i64).max(offset + qw as i64))
+    (
+        offset,
+        fs_signed(qh).max(offset.saturating_add(fs_signed(qw))),
+    )
+}
+/// A duration within one tCK (at most 20 ns once validated) as signed fs.
+pub(crate) fn fs_signed(fs: u64) -> i64 {
+    i64::try_from(fs).unwrap_or(i64::MAX)
 }
 /// Table 92 window classes of the READ output pins at `ck`: the logical
 /// DQ/DBI/ECC lanes grouped by declared offset (ascending), each class's
@@ -612,14 +628,16 @@ impl PinTimingConfig {
                 "pin_timing.read_lane_offsets names a pin outside the Table 38 data groups".into(),
             );
         }
+        // In i128 as for the write offsets. RDQS (never keyed) is the zero
+        // reference in `all`, so this also bounds every offset.
         let spread = |lanes: &[&str]| {
-            let values: Vec<i64> = lanes.iter().map(|l| self.read_offset(l)).collect();
-            values.iter().max().unwrap() - values.iter().min().unwrap()
+            let values = lanes.iter().map(|l| i128::from(self.read_offset(l)));
+            values.clone().max().unwrap_or(0) - values.min().unwrap_or(0)
         };
         if READ_DESKEW_GROUPS
             .iter()
-            .any(|g| spread(g) > READ_SKEW_INTRA_FS)
-            || spread(&all) > READ_SKEW_INTER_FS
+            .any(|g| spread(g) > i128::from(READ_SKEW_INTRA_FS))
+            || spread(&all) > i128::from(READ_SKEW_INTER_FS)
         {
             // tDQSQtra (20 ps, T4 to RDQS) is implied: RDQS is the zero
             // reference inside T4, which tDQ2DQtra_O already limits to 10 ps.
@@ -631,7 +649,7 @@ impl PinTimingConfig {
             for lane in &all {
                 let offset = self.read_offset(lane);
                 let (_, invalid) = read_lane_window(ck, offset);
-                if invalid >= (ck / 4) as i64 + offset {
+                if invalid >= fs_signed(ck / 4).saturating_add(offset) {
                     return Err(format!(
                         "pin_timing.read_lane_offsets: {lane} at {offset} fs leaves no tQW window before its next beat at tCK {ck} fs (Table 92)"
                     ));
@@ -652,8 +670,12 @@ impl PinTimingConfig {
             &self.read_output_min,
             &self.read_output_max,
         );
-        for p in [output, min, max] {
-            validate_parameter(p, c.kind)?;
+        for (field, p) in [
+            ("pin_timing.read_output", output),
+            ("pin_timing.read_output_min", min),
+            ("pin_timing.read_output_max", max),
+        ] {
+            validate_parameter(field, p, c.kind)?;
             if p.unit != Unit::Fs {
                 return Err("pin_timing read output offsets require fs".into());
             }
@@ -748,8 +770,8 @@ pub struct CaParityConfig {
     /// The analog part of tPARAC in fs (Table 93 note 25).
     pub report_delay: Parameter,
     /// The n nCK part of tPARAC (note 25: "a combination of n clock cycles
-    /// and an analog delay"); its source is `report_delay`'s.
-    #[serde(default)]
+    /// and an analog delay"); its source is `report_delay`'s. Required: the
+    /// split is the device's, so 0 is declared, not assumed.
     pub report_delay_cycles: u64,
 }
 /// tPARAC/tPARDQ at `ck`: n nCK + the analog part (Table 93 notes 25/26).
@@ -770,7 +792,7 @@ pub struct DataParityConfig {
     /// The analog part of tPARDQ in fs (Table 93 note 26).
     pub report_delay: Parameter,
     /// The n nCK part of tPARDQ (note 26); its source is `report_delay`'s.
-    #[serde(default)]
+    /// Required, as for CA parity.
     pub report_delay_cycles: u64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -993,6 +1015,69 @@ pub struct Config {
     #[serde(default)]
     pub transfer_failure_policy: TransferFailurePolicy,
 }
+/// A profile feature flag. Profiles list them by name; code asks
+/// [`Config::has`] with a variant, so a misspelt name is a compile error in
+/// code and a validation error naming the flag in a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Feature {
+    AutoPrecharge,
+    Refresh,
+    Rfm,
+    Mrs,
+    SelfRefresh,
+    PowerDown,
+    WriteDbi,
+    ReadDbi,
+    Mbist,
+    CaParity,
+    DataParity,
+    Metadata,
+    OnDieEcc,
+    EccEngineTest,
+}
+impl Feature {
+    pub const ALL: [Self; 14] = [
+        Self::AutoPrecharge,
+        Self::Refresh,
+        Self::Rfm,
+        Self::Mrs,
+        Self::SelfRefresh,
+        Self::PowerDown,
+        Self::WriteDbi,
+        Self::ReadDbi,
+        Self::Mbist,
+        Self::CaParity,
+        Self::DataParity,
+        Self::Metadata,
+        Self::OnDieEcc,
+        Self::EccEngineTest,
+    ];
+    /// The name a profile uses for the flag.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AutoPrecharge => "auto_precharge",
+            Self::Refresh => "refresh",
+            Self::Rfm => "rfm",
+            Self::Mrs => "mrs",
+            Self::SelfRefresh => "self_refresh",
+            Self::PowerDown => "power_down",
+            Self::WriteDbi => "write_dbi",
+            Self::ReadDbi => "read_dbi",
+            Self::Mbist => "mbist",
+            Self::CaParity => "ca_parity",
+            Self::DataParity => "data_parity",
+            Self::Metadata => "metadata",
+            Self::OnDieEcc => "on_die_ecc",
+            Self::EccEngineTest => "ecc_engine_test",
+        }
+    }
+}
+impl Config {
+    /// Whether the profile lists `feature`.
+    pub fn has(&self, feature: Feature) -> bool {
+        self.features.iter().any(|f| f == feature.name())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Config", into = "Config")]
 pub struct ValidatedConfig {
@@ -1042,6 +1127,16 @@ impl Config {
         if self.ck_period_fs == 0 || !self.ck_period_fs.is_multiple_of(4) {
             return Err("command clock requires positive integer-fs quarter periods; use explicit rational clock adapter otherwise".into());
         }
+        // Table 92: tCK at most 20 ns (fCK at least 50 MHz) in every speed
+        // bin. It also keeps every cycle-to-fs product far from overflow.
+        if let Some(period) = std::iter::once(&self.ck_period_fs)
+            .chain(self.clock_epochs.iter().flat_map(|e| &e.periods_fs))
+            .find(|p| **p > TCK_MAX_FS)
+        {
+            return Err(format!(
+                "CK period {period} fs exceeds the Table 92 tCK maximum of 20 ns"
+            ));
+        }
         if let Some(epochs) = &self.clock_epochs
             && (!epochs.periods_fs.contains(&self.ck_period_fs)
                 || epochs
@@ -1068,6 +1163,16 @@ impl Config {
         }
         if let Some(epochs) = &self.clock_epochs {
             let mut seen = std::collections::BTreeSet::new();
+            // tCCDR is checked against the profile's tCCDS, which must be
+            // declared (no default stands in for it).
+            let ccds = if epochs.latency_ranges.iter().any(|r| r.ccdr.is_some()) {
+                self.timings
+                    .get(&Timing::CcdShort)
+                    .ok_or("missing required timing CcdShort")?
+                    .value
+            } else {
+                0
+            };
             for range in &epochs.latency_ranges {
                 let [rl_min, rl_max] = range.read_latency;
                 let [wl_min, wl_max] = range.write_latency;
@@ -1080,10 +1185,7 @@ impl Config {
                     || range
                         .parity_latency
                         .is_some_and(|[min, max]| min > max || max > 4)
-                    || range.ccdr.is_some_and(|v| {
-                        let ccds = self.timings.get(&Timing::CcdShort).map_or(2, |p| p.value);
-                        !(ccds + 1..=ccds + 2).contains(&v)
-                    })
+                    || range.ccdr.is_some_and(|v| !ccdr_supported(ccds, v))
                     || range.evidence.document.trim().is_empty()
                     || range.evidence.locator.trim().is_empty()
                     || (self.kind == ProfileKind::Device
@@ -1145,25 +1247,21 @@ impl Config {
                 );
             }
         }
-        if self.input_mode != InputMode::Command
-            || self.features.iter().any(|f| {
-                f != "auto_precharge"
-                    && f != "refresh"
-                    && f != "rfm"
-                    && f != "mrs"
-                    && f != "self_refresh"
-                    && f != "power_down"
-                    && f != "write_dbi"
-                    && f != "read_dbi"
-                    && f != "mbist"
-                    && f != "ca_parity"
-                    && f != "data_parity"
-                    && f != "metadata"
-                    && f != "on_die_ecc"
-                    && f != "ecc_engine_test"
-            })
+        if self.input_mode != InputMode::Command {
+            return Err(format!(
+                "input_mode {:?} is not implemented; profiles use Command",
+                self.input_mode
+            ));
+        }
+        if let Some(unknown) = self
+            .features
+            .iter()
+            .find(|f| !Feature::ALL.iter().any(|k| k.name() == f.as_str()))
         {
-            return Err("requested mode/startup/features not implemented".into());
+            return Err(format!(
+                "unknown feature \"{unknown}\"; known: {}",
+                Feature::ALL.map(Feature::name).join(", ")
+            ));
         }
         if let Some(duty) = &self.duty_cycle {
             if self.mrs.is_none() {
@@ -1175,7 +1273,11 @@ impl Config {
             if self.mrs.is_none() {
                 return Err("WDQS alignment requires MRS timings".into());
             }
-            validate_parameter(&alignment.detector_delay, self.kind)?;
+            validate_parameter(
+                "wdqs_alignment.detector_delay",
+                &alignment.detector_delay,
+                self.kind,
+            )?;
             if alignment.detector_delay.unit != Unit::Fs {
                 return Err("tWDQS2PD requires fs".into());
             }
@@ -1197,15 +1299,18 @@ impl Config {
         if let Some(ecs) = &self.ecs {
             if self.mrs.is_none()
                 || self.refresh.is_none()
-                || !self.features.iter().any(|f| f == "on_die_ecc")
-                || !self.features.iter().any(|f| f == "mbist")
+                || !self.has(Feature::OnDieEcc)
+                || !self.has(Feature::Mbist)
             {
                 return Err(
                     "ECS requires MRS, refresh, on_die_ecc and IEEE1500 wrapper support".into(),
                 );
             }
-            for p in [&ecs.completion_max, &ecs.period] {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("ecs.completion_max", &ecs.completion_max),
+                ("ecs.period", &ecs.period),
+            ] {
+                validate_parameter(field, p, self.kind)?;
             }
             for p in [&ecs.threshold, &ecs.initial_modes] {
                 if p.unit != Unit::Encoding
@@ -1223,7 +1328,7 @@ impl Config {
                 return Err("ECS initial_modes requires MR9 OP[6:4] and supported ECSSRF".into());
             }
             if let Some(p) = &ecs.refresh_interval {
-                validate_parameter(p, self.kind)?;
+                validate_parameter("ecs.refresh_interval", p, self.kind)?;
                 if p.unit != Unit::Fs || p.value > ecs.period.value {
                     return Err("ECS refresh_interval requires positive fs <= tECS".into());
                 }
@@ -1240,18 +1345,16 @@ impl Config {
                 );
             }
         }
-        if self.features.iter().any(|f| f == "ecc_engine_test")
-            && !self.features.iter().any(|f| f == "on_die_ecc")
-        {
+        if self.has(Feature::EccEngineTest) && !self.has(Feature::OnDieEcc) {
             return Err("ecc_engine_test requires on_die_ecc READ/SEV support".into());
         }
-        if self.features.iter().any(|f| f == "on_die_ecc") && self.mrs.is_none() {
+        if self.has(Feature::OnDieEcc) && self.mrs.is_none() {
             return Err("on_die_ecc requires MR9 mode control".into());
         }
-        if self.features.iter().any(|f| f == "metadata") && self.mrs.is_none() {
+        if self.has(Feature::Metadata) && self.mrs.is_none() {
             return Err("metadata requires MR9 mode control".into());
         }
-        if self.features.iter().any(|f| f == "ca_parity") != self.ca_parity.is_some() {
+        if self.has(Feature::CaParity) != self.ca_parity.is_some() {
             return Err("ca_parity requires explicit tPARAC configuration and feature flag".into());
         }
         if let Some(ca) = &self.ca_parity {
@@ -1266,7 +1369,7 @@ impl Config {
                 return Err("tPARAC requires fs delay, concrete source and vendor evidence for a device profile".into());
             }
         }
-        if self.features.iter().any(|f| f == "data_parity") != self.data_parity.is_some() {
+        if self.has(Feature::DataParity) != self.data_parity.is_some() {
             return Err("data_parity requires explicit PL range and tPARDQ configuration".into());
         }
         if let Some(parity) = &self.data_parity {
@@ -1311,14 +1414,45 @@ impl Config {
                 );
             }
         }
-        if self.features.iter().any(|f| f == "mbist") && self.mrs.is_none() {
+        // Each report delay is n nCK + the analog part at every declared
+        // period; none may overflow.
+        let periods: Vec<u64> = std::iter::once(self.ck_period_fs)
+            .chain(
+                self.clock_epochs
+                    .iter()
+                    .flat_map(|e| e.periods_fs.iter().copied()),
+            )
+            .collect();
+        for (field, delay) in [
+            (
+                "ca_parity",
+                self.ca_parity
+                    .as_ref()
+                    .map(|c| (c.report_delay_cycles, c.report_delay.value)),
+            ),
+            (
+                "data_parity",
+                self.data_parity
+                    .as_ref()
+                    .map(|d| (d.report_delay_cycles, d.report_delay.value)),
+            ),
+        ] {
+            let Some((cycles, analog)) = delay else {
+                continue;
+            };
+            for &period in &periods {
+                parity_delay_at(cycles, analog, period)
+                    .map_err(|e| format!("{field}.report_delay_cycles at tCK {period} fs: {e}"))?;
+            }
+        }
+        if self.has(Feature::Mbist) && self.mrs.is_none() {
             return Err(
                 "MBIST support requires the MRS initialization path for functional reset recovery"
                     .into(),
             );
         }
         for (name, param) in [("RL", &self.read_latency), ("WL", &self.write_latency)] {
-            validate_parameter(param, self.kind)?;
+            validate_parameter(name, param, self.kind)?;
             if param.unit != Unit::CkCycles
                 || param.value < 4
                 || (name == "RL" && param.value > 90)
@@ -1344,7 +1478,7 @@ impl Config {
                 .timings
                 .get(&t)
                 .ok_or_else(|| format!("missing required timing {t:?}"))?;
-            validate_parameter(param, self.kind)?;
+            validate_parameter(&format!("timings.{t:?}"), param, self.kind)?;
             if param.unit != t.unit() {
                 return Err(format!("incorrect unit for {t:?}"));
             }
@@ -1388,13 +1522,10 @@ impl Config {
         }
         // Table 93 note 17: "a range of tCCDS + 1 to 2nCK is supported", read
         // as tCCDS + 1..=tCCDS + 2 (JEDEC-REVIEW).
-        if let Some(ccdr) = self.timings.get(&Timing::CcdReadSid) {
-            let ccds = self.timings[&Timing::CcdShort].value;
-            if !(ccds + 1..=ccds + 2).contains(&ccdr.value) {
-                return Err(
-                    "CcdReadSid outside tCCDS + 1..=tCCDS + 2 nCK (Table 93 note 17)".into(),
-                );
-            }
+        if let Some(ccdr) = self.timings.get(&Timing::CcdReadSid)
+            && !ccdr_supported(self.timings[&Timing::CcdShort].value, ccdr.value)
+        {
+            return Err("CcdReadSid outside tCCDS + 1..=tCCDS + 2 nCK (Table 93 note 17)".into());
         }
         self.read_latency
             .value
@@ -1406,16 +1537,15 @@ impl Config {
             .checked_mul(ck)
             .and_then(|v| v.checked_add(ck.checked_mul(2)?))
             .ok_or("write duration overflow")?;
-        if self
+        if let Some(twice) = self
             .features
             .iter()
-            .filter(|f| f.as_str() == "auto_precharge")
-            .count()
-            > 1
+            .enumerate()
+            .find_map(|(i, f)| self.features[..i].contains(f).then_some(f))
         {
-            return Err("duplicate feature".into());
+            return Err(format!("feature \"{twice}\" is listed twice"));
         }
-        if self.features.iter().any(|f| f == "auto_precharge") != self.auto_precharge.is_some() {
+        if self.has(Feature::AutoPrecharge) != self.auto_precharge.is_some() {
             return Err(
                 "auto_precharge requires explicit MR cycle configuration and feature flag".into(),
             );
@@ -1429,7 +1559,9 @@ impl Config {
             ] {
                 // tRTP is itself in cycles; tWR/tRAS are times.
                 let bound = if timing == Timing::Rtp {
-                    timings[&timing].0 / ck * profile_ck
+                    (timings[&timing].0 / ck)
+                        .checked_mul(profile_ck)
+                        .ok_or("AP cycle conversion overflow")?
                 } else {
                     timings[&timing].0
                 };
@@ -1447,38 +1579,36 @@ impl Config {
                 return Err("MR5 RTP field outside four bits".into());
             }
         }
-        if self
-            .features
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != self.features.len()
-        {
-            return Err("duplicate feature".into());
-        }
-        if self.features.iter().any(|f| f == "refresh") != self.refresh.is_some() {
+        if self.has(Feature::Refresh) != self.refresh.is_some() {
             return Err("refresh requires explicit timings and feature flag".into());
         }
-        if self.features.iter().any(|f| f == "rfm") != self.rfm.is_some() {
+        if self.has(Feature::Rfm) != self.rfm.is_some() {
             return Err("RFM requires explicit configuration and feature flag".into());
         }
         if let Some(port) = &self.mode_register_port {
-            if self.mrs.is_none() || !self.features.iter().any(|f| f == "mbist") {
+            if self.mrs.is_none() || !self.has(Feature::Mbist) {
                 return Err(
                     "MODE_REGISTER_DUMP_SET requires MRS and IEEE1500 wrapper support".into(),
                 );
             }
-            validate_parameter(&port.update_delay, self.kind)?;
+            validate_parameter(
+                "mode_register_port.update_delay",
+                &port.update_delay,
+                self.kind,
+            )?;
             if port.update_delay.unit != Unit::Fs {
                 return Err("tUPDMRS requires fs".into());
             }
         }
         if let Some(lanes) = &self.lane_repair {
-            if !self.features.iter().any(|f| f == "mbist") {
+            if !self.has(Feature::Mbist) {
                 return Err("lane repair requires IEEE1500 wrapper support (mbist feature)".into());
             }
-            for p in [&lanes.soft_delay, &lanes.hard_delay] {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("lane_repair.soft_delay", &lanes.soft_delay),
+                ("lane_repair.hard_delay", &lanes.hard_delay),
+            ] {
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tSLREP/tHLREP require fs".into());
                 }
@@ -1489,7 +1619,7 @@ impl Config {
             ("WOSC", self.wosc.is_some()),
             ("DA lockout", self.direct_access.is_some()),
         ] {
-            if present && !self.features.iter().any(|f| f == "mbist") {
+            if present && !self.has(Feature::Mbist) {
                 return Err(format!(
                     "{name} requires IEEE1500 wrapper support (mbist feature)"
                 ));
@@ -1514,13 +1644,13 @@ impl Config {
             .as_ref()
             .and_then(|c| c.buffer_disable.as_ref())
         {
-            validate_parameter(delay, self.kind)?;
+            validate_parameter("channel_disable.buffer_disable", delay, self.kind)?;
             if delay.unit != Unit::Fs {
                 return Err("tCHDIS requires fs".into());
             }
         }
         if let Some(period) = self.wosc.as_ref().and_then(|w| w.period.as_ref()) {
-            validate_parameter(period, self.kind)?;
+            validate_parameter("wosc.period", period, self.kind)?;
             if period.unit != Unit::Fs {
                 return Err("WOSC period requires fs".into());
             }
@@ -1536,21 +1666,22 @@ impl Config {
             )?;
         }
         if let Some(extest) = &self.extest {
-            if !self.features.iter().any(|f| f == "mbist") {
+            if !self.has(Feature::Mbist) {
                 return Err("EXTEST requires IEEE1500 wrapper support (mbist feature)".into());
             }
-            validate_parameter(&extest.output_valid, self.kind)?;
+            validate_parameter("extest.output_valid", &extest.output_valid, self.kind)?;
             if extest.output_valid.unit != Unit::Fs {
                 return Err("tOVEXT requires fs".into());
             }
             if extest.input_setup.is_some() != extest.input_hold.is_some() {
                 return Err("tSEXT and tHEXT are declared together".into());
             }
-            for p in [&extest.input_setup, &extest.input_hold]
-                .into_iter()
-                .flatten()
-            {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("extest.input_setup", &extest.input_setup),
+                ("extest.input_hold", &extest.input_hold),
+            ] {
+                let Some(p) = p else { continue };
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tSEXT/tHEXT require fs".into());
                 }
@@ -1564,11 +1695,14 @@ impl Config {
             }
         }
         if let Some(loopback) = &self.loopback {
-            if !self.features.iter().any(|f| f == "mbist") {
+            if !self.has(Feature::Mbist) {
                 return Err("loopback requires IEEE1500 wrapper support (mbist feature)".into());
             }
-            for p in [&loopback.capture_delay, &loopback.config_delay] {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("loopback.capture_delay", &loopback.capture_delay),
+                ("loopback.config_delay", &loopback.config_delay),
+            ] {
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tSMISR/tCMISR require fs".into());
                 }
@@ -1585,10 +1719,13 @@ impl Config {
             }
         }
         if let Some(rows) = &self.row_repair {
-            if !self.features.iter().any(|f| f == "mbist") {
+            if !self.has(Feature::Mbist) {
                 return Err("row repair requires IEEE1500 wrapper support (mbist feature)".into());
             }
-            let mut parameters = vec![&rows.soft_delay, &rows.hard_delay];
+            let mut parameters = vec![
+                ("row_repair.soft_delay", &rows.soft_delay),
+                ("row_repair.hard_delay", &rows.hard_delay),
+            ];
             if let Some(resources) = &rows.resources_per_bank {
                 validate_parameter_source(
                     &Parameter {
@@ -1601,10 +1738,10 @@ impl Config {
             }
             if let Some(selfr) = &rows.self_repair {
                 parameters.extend([
-                    &selfr.heal_max,
-                    &selfr.repair_max,
-                    &selfr.test_max,
-                    &selfr.cancel_max,
+                    ("row_repair.self_repair.heal_max", &selfr.heal_max),
+                    ("row_repair.self_repair.repair_max", &selfr.repair_max),
+                    ("row_repair.self_repair.test_max", &selfr.test_max),
+                    ("row_repair.self_repair.cancel_max", &selfr.cancel_max),
                 ]);
                 validate_parameter_source(
                     &Parameter {
@@ -1631,19 +1768,25 @@ impl Config {
                     );
                 }
             }
-            for p in parameters {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in parameters {
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("row repair timings require fs".into());
                 }
             }
         }
         if let Some(channel_id) = &self.channel_id {
-            if !self.features.iter().any(|f| f == "mbist") {
+            if !self.has(Feature::Mbist) {
                 return Err("CHANNEL_ID requires IEEE1500 wrapper support (mbist feature)".into());
             }
-            for p in [&channel_id.drive_high_max, &channel_id.return_default_max] {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("channel_id.drive_high_max", &channel_id.drive_high_max),
+                (
+                    "channel_id.return_default_max",
+                    &channel_id.return_default_max,
+                ),
+            ] {
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tOVCHN/tOZCHN require fs".into());
                 }
@@ -1674,15 +1817,19 @@ impl Config {
                 return Err("RFM with self refresh needs vendor tRAASRF".into());
             }
             if let Some(p) = &rfm.self_refresh_reset {
-                validate_parameter(p, self.kind)?;
+                validate_parameter("rfm.self_refresh_reset", p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("tRAASRF requires fs".into());
                 }
             }
         }
         if let Some(refresh) = &self.refresh {
-            for p in [&refresh.rfc_ab, &refresh.rfc_pb, &refresh.rrefd] {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("refresh.rfc_ab", &refresh.rfc_ab),
+                ("refresh.rfc_pb", &refresh.rfc_pb),
+                ("refresh.rrefd", &refresh.rrefd),
+            ] {
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("refresh recovery parameters require fs".into());
                 }
@@ -1697,7 +1844,11 @@ impl Config {
             if self.refresh.is_none() {
                 return Err("refresh accounting needs refresh feature".into());
             }
-            validate_parameter(&accounting.interval, self.kind)?;
+            validate_parameter(
+                "refresh_accounting.interval",
+                &accounting.interval,
+                self.kind,
+            )?;
             if accounting.interval.unit != Unit::Fs || accounting.epoch_fs != 0 {
                 return Err(
                     "current Preinitialized accounting requires fs interval and epoch 0".into(),
@@ -1718,17 +1869,17 @@ impl Config {
                 );
             }
         }
-        if self.features.iter().any(|f| f == "mrs") != self.mrs.is_some() {
+        if self.has(Feature::Mrs) != self.mrs.is_some() {
             return Err("mrs feature requires explicit timing parameters".into());
         }
         if let Some(mrs) = &self.mrs {
-            for p in [
-                &mrs.mrd,
-                &mrs.mode_delay,
-                &mrs.read_to_mrs,
-                &mrs.write_to_mrs,
+            for (field, p) in [
+                ("mrs.mrd", &mrs.mrd),
+                ("mrs.mode_delay", &mrs.mode_delay),
+                ("mrs.read_to_mrs", &mrs.read_to_mrs),
+                ("mrs.write_to_mrs", &mrs.write_to_mrs),
             ] {
-                validate_parameter(p, self.kind)?;
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("MRS durations require explicit fs".into());
                 }
@@ -1744,21 +1895,21 @@ impl Config {
         if self.startup == Startup::Reset && self.mrs.is_none() {
             return Err("Reset startup requires MRS support and timings".into());
         }
-        if self.features.iter().any(|f| f == "self_refresh") != self.self_refresh.is_some() {
+        if self.has(Feature::SelfRefresh) != self.self_refresh.is_some() {
             return Err("self refresh needs explicit timings and feature".into());
         }
         if let Some(sr) = &self.self_refresh {
             if self.refresh.is_none() {
                 return Err("self refresh requires refresh support".into());
             }
-            for p in [
-                &sr.minimum_stay,
-                &sr.exit_delay,
-                &sr.exit_mrs_delay,
-                &sr.read_to_entry,
-                &sr.command_disable,
+            for (field, p) in [
+                ("self_refresh.minimum_stay", &sr.minimum_stay),
+                ("self_refresh.exit_delay", &sr.exit_delay),
+                ("self_refresh.exit_mrs_delay", &sr.exit_mrs_delay),
+                ("self_refresh.read_to_entry", &sr.read_to_entry),
+                ("self_refresh.command_disable", &sr.command_disable),
             ] {
-                validate_parameter(p, self.kind)?;
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("self refresh times require fs".into());
                 }
@@ -1784,23 +1935,35 @@ impl Config {
                 return Err("self-refresh profile below Table 93 minima".into());
             }
             if let Some(p) = &sr.exit_mrs_delay_after_frequency_change {
-                validate_parameter(p, self.kind)?;
+                validate_parameter(
+                    "self_refresh.exit_mrs_delay_after_frequency_change",
+                    p,
+                    self.kind,
+                )?;
                 if p.unit != Unit::Fs {
                     return Err("tXSMRSF requires fs".into());
                 }
             }
         }
-        if self.features.iter().any(|f| f == "power_down") != self.power_down.is_some() {
+        if self.has(Feature::PowerDown) != self.power_down.is_some() {
             return Err("power_down requires explicit timings and feature".into());
         }
         if let Some(pd) = &self.power_down {
-            for p in [&pd.command_disable, &pd.minimum_stay, &pd.exit_delay] {
-                validate_parameter(p, self.kind)?;
+            for (field, p) in [
+                ("power_down.command_disable", &pd.command_disable),
+                ("power_down.minimum_stay", &pd.minimum_stay),
+                ("power_down.exit_delay", &pd.exit_delay),
+            ] {
+                validate_parameter(field, p, self.kind)?;
                 if p.unit != Unit::Fs {
                     return Err("power-down durations require fs".into());
                 }
             }
-            validate_parameter(&pd.read_tail_cycles, self.kind)?;
+            validate_parameter(
+                "power_down.read_tail_cycles",
+                &pd.read_tail_cycles,
+                self.kind,
+            )?;
             if pd.read_tail_cycles.unit != Unit::CkCycles {
                 return Err("power-down read tail requires cycles".into());
             }
@@ -1821,7 +1984,7 @@ impl Config {
             write.validate(self.kind)?;
         }
         if let Some(wsp) = &self.wsp {
-            if !self.features.iter().any(|f| f == "mbist") {
+            if !self.has(Feature::Mbist) {
                 return Err("WSP pins require IEEE1500 wrapper support (mbist feature)".into());
             }
             wsp.validate(self.kind)?;
@@ -1833,18 +1996,24 @@ impl Config {
         Ok(ValidatedConfig { raw: self, timings })
     }
 }
-fn validate_parameter(p: &Parameter, kind: ProfileKind) -> Result<()> {
+/// Table 93 note 17: tCCDR within tCCDS + 1..=tCCDS + 2 nCK.
+fn ccdr_supported(ccds: u64, ccdr: u64) -> bool {
+    ccdr.checked_sub(ccds).is_some_and(|d| (1..=2).contains(&d))
+}
+/// A profile parameter: positive, with a concrete source. `field` names it
+/// in the error.
+fn validate_parameter(field: &str, p: &Parameter, kind: ProfileKind) -> Result<()> {
     if p.value == 0 {
-        return Err("parameter requires positive value and concrete source".into());
+        return Err(format!("{field}: value must be positive"));
     }
-    validate_parameter_source(p, kind)
+    validate_parameter_source(p, kind).map_err(|e| format!("{field}: {e}"))
 }
 pub(crate) fn validate_parameter_source(p: &Parameter, kind: ProfileKind) -> Result<()> {
     if p.evidence.document.trim().is_empty() || p.evidence.locator.trim().is_empty() {
-        return Err("parameter requires concrete source".into());
+        return Err("evidence needs a concrete source (document and locator)".into());
     }
     if kind == ProfileKind::Device && p.evidence.kind == EvidenceKind::Synthetic {
-        return Err("synthetic parameter in device profile".into());
+        return Err("synthetic evidence in a device profile".into());
     }
     Ok(())
 }

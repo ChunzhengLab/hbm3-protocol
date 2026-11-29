@@ -45,12 +45,13 @@ impl DbiEncoder {
                         choice = Some(invert);
                     }
                 }
-                if ambiguous {
+                // Some count/prior pair always matches, so `choice` is set;
+                // without one the byte stays unknown, as when ambiguous.
+                if ambiguous || choice.is_none() {
                     encoded.known_mask &= !mask;
                     encoded.value &= !mask;
                     self.last_dbi[byte] = Logic::X;
-                } else {
-                    let invert = choice.unwrap();
+                } else if let Some(invert) = choice {
                     self.last_dbi[byte] = if invert { Logic::One } else { Logic::Zero };
                     if invert {
                         encoded.value ^= mask & encoded.known_mask;

@@ -162,11 +162,11 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
     let ca_checked = c.ca_parity.is_some();
     let power_checked = c.power_down.is_some() || c.self_refresh.is_some();
     let data_parity_checked = c.data_parity.is_some();
-    let metadata_checked = c.features.iter().any(|f| f == "metadata");
+    let metadata_checked = c.has(hbm3_model::config::Feature::Metadata);
     let alignment_checked = c.wdqs_alignment.is_some();
     let duty_checked = c.duty_cycle.is_some();
-    let ecc_checked = c.features.iter().any(|f| f == "on_die_ecc");
-    let test_checked = c.features.iter().any(|f| f == "ecc_engine_test");
+    let ecc_checked = c.has(hbm3_model::config::Feature::OnDieEcc);
+    let test_checked = c.has(hbm3_model::config::Feature::EccEngineTest);
     let wsp_checked = c.wsp.is_some();
     let (setup_fs, hold_fs) = ca_window(&header, &c)?;
     let mut model = ActPinSession::with_data_strobes(

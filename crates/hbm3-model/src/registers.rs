@@ -251,11 +251,11 @@ impl ModeRegisters {
     pub fn preinitialized(config: &ValidatedConfig) -> Self {
         let mut values = [None; 16];
         values[0] = Some(
-            4 | if config.raw().features.iter().any(|f| f == "write_dbi") {
+            4 | if config.raw().has(crate::config::Feature::WriteDbi) {
                 2
             } else {
                 0
-            } | if config.raw().features.iter().any(|f| f == "read_dbi") {
+            } | if config.raw().has(crate::config::Feature::ReadDbi) {
                 1
             } else {
                 0
@@ -275,11 +275,8 @@ impl ModeRegisters {
                     << 5),
         );
         if config.raw().data_parity.is_some()
-            || config
-                .raw()
-                .features
-                .iter()
-                .any(|f| f == "metadata" || f == "on_die_ecc")
+            || (config.raw().has(crate::config::Feature::Metadata)
+                || config.raw().has(crate::config::Feature::OnDieEcc))
         {
             values[9] = Some(
                 config
@@ -406,11 +403,11 @@ impl ModeRegisters {
         match address {
             0 => {
                 let supported =
-                    4 | if config.raw().features.iter().any(|f| f == "write_dbi") {
+                    4 | if config.raw().has(crate::config::Feature::WriteDbi) {
                         2
                     } else {
                         0
-                    } | if config.raw().features.iter().any(|f| f == "read_dbi") {
+                    } | if config.raw().has(crate::config::Feature::ReadDbi) {
                         1
                     } else {
                         0
@@ -549,14 +546,11 @@ impl ModeRegisters {
                     );
                 }
                 if value != 0
-                    && config.raw().ck_period_fs
-                        > config
-                            .raw()
-                            .duty_cycle
-                            .as_ref()
-                            .unwrap()
-                            .max_ck_period
-                            .value
+                    && config
+                        .raw()
+                        .duty_cycle
+                        .as_ref()
+                        .is_some_and(|d| config.raw().ck_period_fs > d.max_ck_period.value)
                 {
                     return issue(
                         BelowMinimum,
@@ -606,15 +600,12 @@ impl ModeRegisters {
             8 if value == 0 => {}
             9 if value == 0 => {}
             9 if config.raw().data_parity.is_some()
-                || config
-                    .raw()
-                    .features
-                    .iter()
-                    .any(|f| f == "metadata" || f == "on_die_ecc") =>
+                || (config.raw().has(crate::config::Feature::Metadata)
+                    || config.raw().has(crate::config::Feature::OnDieEcc)) =>
             {
-                let supported = u8::from(config.raw().features.iter().any(|f| f == "metadata"))
-                    | (u8::from(config.raw().features.iter().any(|f| f == "on_die_ecc")) << 1)
-                    | if config.raw().features.iter().any(|f| f == "ecc_engine_test") {
+                let supported = u8::from(config.raw().has(crate::config::Feature::Metadata))
+                    | (u8::from(config.raw().has(crate::config::Feature::OnDieEcc)) << 1)
+                    | if config.raw().has(crate::config::Feature::EccEngineTest) {
                         12
                     } else {
                         0
@@ -671,15 +662,13 @@ impl ModeRegisters {
                         None,
                     );
                 }
+                // Bit 1 is supported only with duty_cycle (checked above).
                 if value & 2 != 0
-                    && config.raw().ck_period_fs
-                        > config
-                            .raw()
-                            .duty_cycle
-                            .as_ref()
-                            .unwrap()
-                            .max_ck_period
-                            .value
+                    && config
+                        .raw()
+                        .duty_cycle
+                        .as_ref()
+                        .is_some_and(|d| config.raw().ck_period_fs > d.max_ck_period.value)
                 {
                     return issue(
                         BelowMinimum,

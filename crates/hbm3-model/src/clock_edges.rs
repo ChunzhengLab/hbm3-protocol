@@ -4,6 +4,10 @@
 //! Intervals that require valid CK cycles count the actual ticks of their
 //! reference's phase across segments, so time spent with CK stopped does not
 //! count, while intervals given in time keep physical elapsed time.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::Result;
 use serde::{Deserialize, Serialize};
 
@@ -103,13 +107,17 @@ impl ClockEdges {
             .rposition(|s| s.origin <= from)
             .unwrap_or(0);
         let base = &self.segments[start];
-        let offset = from.saturating_sub(base.origin) % base.period;
+        let offset = from
+            .saturating_sub(base.origin)
+            .checked_rem(base.period)
+            .ok_or("CK run with a zero period")?;
         let mut remaining = n;
         for segment in &self.segments[start..] {
-            let phase = u64::try_from(
-                u128::from(offset) * u128::from(segment.period) / u128::from(base.period),
-            )
-            .map_err(|_| "CK phase overflow")?;
+            let phase = u128::from(offset)
+                .checked_mul(u128::from(segment.period))
+                .and_then(|v| v.checked_div(u128::from(base.period)))
+                .and_then(|v| u64::try_from(v).ok())
+                .ok_or("CK phase overflow")?;
             let first_tick = segment
                 .origin
                 .checked_add(phase)
@@ -118,26 +126,33 @@ impl ClockEdges {
             let k0 = if from < first_tick {
                 0
             } else {
-                (from - first_tick) / segment.period + 1
+                from.saturating_sub(first_tick)
+                    .checked_div(segment.period)
+                    .and_then(|k| k.checked_add(1))
+                    .ok_or("CK tick overflow")?
             };
             let available = match segment.end {
                 None => None,
                 Some(end) if end <= first_tick => Some(0),
                 Some(end) => Some(
-                    (end - first_tick)
+                    end.saturating_sub(first_tick)
                         .div_ceil(segment.period)
                         .saturating_sub(k0),
                 ),
             };
-            if available.is_none_or(|a| remaining <= a) {
-                let k = k0
-                    .checked_add(remaining - 1)
-                    .and_then(|k| k.checked_mul(segment.period))
-                    .and_then(|span| first_tick.checked_add(span))
-                    .ok_or("CK tick overflow")?;
-                return Ok(Some(k));
+            match available {
+                // This run ends first: count its ticks and go on.
+                Some(a) if remaining > a => remaining = remaining.saturating_sub(a),
+                _ => {
+                    // `remaining` is at least 1 here.
+                    let k = k0
+                        .checked_add(remaining.saturating_sub(1))
+                        .and_then(|k| k.checked_mul(segment.period))
+                        .and_then(|span| first_tick.checked_add(span))
+                        .ok_or("CK tick overflow")?;
+                    return Ok(Some(k));
+                }
             }
-            remaining -= available.expect("bounded");
         }
         Ok(None)
     }
@@ -156,12 +171,19 @@ impl ClockEdges {
             if limit < segment.origin {
                 continue;
             }
-            let count = (limit - segment.origin) / segment.period + 1;
-            let last = segment.origin + (count - 1) * segment.period;
+            // `limit` is at or after the origin; `count` is at least 1.
+            let count = limit
+                .saturating_sub(segment.origin)
+                .checked_div(segment.period)?
+                .checked_add(1)?;
+            let last = count
+                .saturating_sub(1)
+                .checked_mul(segment.period)?
+                .checked_add(segment.origin)?;
             if remaining <= count {
-                return Some(last - (remaining - 1) * segment.period);
+                return last.checked_sub(remaining.saturating_sub(1).checked_mul(segment.period)?);
             }
-            remaining -= count;
+            remaining = remaining.saturating_sub(count);
         }
         None
     }
@@ -171,7 +193,7 @@ impl ClockEdges {
             .segments
             .iter()
             .position(|s| s.end.is_none_or(|end| end > cut))
-            .unwrap_or(self.segments.len() - 1);
+            .unwrap_or(self.segments.len().saturating_sub(1));
         self.segments.drain(..keep_from);
     }
 }

@@ -1,4 +1,8 @@
 //! Shared snapshot framing; the enclosing API determines state and build identity.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::Result;
 use bincode::Options;
 use serde::{Serialize, de::DeserializeOwned};
@@ -22,7 +26,7 @@ pub(crate) fn decode<T: DeserializeOwned>(
     bytes: &[u8],
     compatibility: &str,
 ) -> Result<T> {
-    let offset = magic.len() + 32;
+    let offset = magic.len().saturating_add(32);
     if bytes.len() < offset || !bytes.starts_with(magic) {
         return Err("unsupported or truncated snapshot header".into());
     }

@@ -3,6 +3,10 @@
 //! region, then a sequence that only makes the order deterministic. The core,
 //! its clocked sub-monitors and the label scheduler of `hbm3 schedule` all use
 //! this kernel; payload meaning stays with each owner.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{Result, types::SimTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,9 +72,10 @@ impl<E> Kernel<E> {
             Some(current) if at < current.at => {
                 return Err("cannot schedule before the executing event".into());
             }
-            Some(current) if at == current.at => {
-                current.delta + u32::from(region <= current.region)
-            }
+            Some(current) if at == current.at => current
+                .delta
+                .checked_add(u32::from(region <= current.region))
+                .ok_or("zero-time delta overflow")?,
             _ => 0,
         };
         if delta > DELTA_LIMIT {

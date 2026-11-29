@@ -235,6 +235,11 @@ impl AccountingViolation {
         }
     }
 }
+/// A phase (time x rate) as a signed value for differences; phases stay far
+/// below i128::MAX for any representable time.
+fn signed(phase: u128) -> i128 {
+    i128::try_from(phase).unwrap_or(i128::MAX)
+}
 fn div_ceil_signed(n: i128, d: i128) -> i128 {
     let q = n.div_euclid(d);
     if n.rem_euclid(d) == 0 { q } else { q + 1 }
@@ -289,7 +294,7 @@ impl RefreshAccounting {
     /// The physical time at which the phase reaches `target` at the current
     /// rate (may precede the anchor for a target already passed).
     fn time_of_phase(&self, target: u128, round_up: bool) -> i128 {
-        let delta = target as i128 - self.phase as i128;
+        let delta = signed(target) - signed(self.phase);
         let rate = i128::from(self.rate);
         let steps = if round_up {
             div_ceil_signed(delta, rate)
@@ -302,7 +307,7 @@ impl RefreshAccounting {
     fn equivalent_epoch(&self, at: u64) -> u64 {
         let reference = self.paused.unwrap_or(at.max(self.anchor));
         let epoch =
-            i128::from(reference) - (self.phase_at(reference) / u128::from(self.rate)) as i128;
+            i128::from(reference) - signed(self.phase_at(reference) / u128::from(self.rate));
         u64::try_from(epoch.max(0)).unwrap_or(0)
     }
     /// The last service time on the same scale (shifted by self refresh).
@@ -310,7 +315,7 @@ impl RefreshAccounting {
         let reference = self.paused.unwrap_or(at.max(self.anchor));
         let phase = self.phase_at(reference);
         let back = (phase - ledger.last_phase.min(phase)) / u128::from(self.rate);
-        u64::try_from((i128::from(reference) - back as i128).max(0)).unwrap_or(0)
+        u64::try_from((i128::from(reference) - signed(back)).max(0)).unwrap_or(0)
     }
     /// Effective tREFI (Table 44) for reports and the dense limit.
     fn effective_interval(&self) -> u64 {
@@ -425,8 +430,9 @@ impl RefreshAccounting {
         let violations = self.assess_deadlines(at)?;
         if let Some(v) = violations.first() {
             return Err(format!(
-                "refresh obligation overdue for {:?}; serviced={} elapsed_fs={}; JESD238B.01 6.3.2.5",
-                v.bank.unwrap(),
+                "refresh obligation overdue for {}; serviced={} elapsed_fs={}; JESD238B.01 6.3.2.5",
+                v.bank
+                    .map_or_else(|| "the channel".into(), |b| format!("{b:?}")),
                 v.serviced,
                 v.at - v.epoch.min(v.at)
             ));

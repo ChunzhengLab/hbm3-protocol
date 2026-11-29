@@ -201,10 +201,11 @@ impl Simulator {
             );
             let deadline = scan.deadline;
             let id = self.contracts.start_ecs_scan(scan)?;
-            let view = self
+            let active = self
                 .contracts
-                .ecs_scan_view(self.contracts.active_ecs_scan().unwrap(), SimTime(self.now))
-                .0;
+                .active_ecs_scan()
+                .ok_or("internal: the started ECS scan is not active")?;
+            let view = self.contracts.ecs_scan_view(active, SimTime(self.now)).0;
             self.observe(
                 "EcsScanStarted",
                 "ECS",

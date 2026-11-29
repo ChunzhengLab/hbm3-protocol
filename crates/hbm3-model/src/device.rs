@@ -142,7 +142,9 @@ pub struct WriteInput {
     #[serde(default)]
     pub raw: Option<crate::loopback::RawLanes>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One timestamp of host input. `Default` is an empty batch at time 0, for
+/// `InputBatch { at, commands, ..Default::default() }`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputBatch {
     pub at: SimTime,
@@ -571,17 +573,19 @@ impl Simulator {
             Command::RefreshManagementAll { .. } | Command::RefreshManagementBank { .. }
         ) && !self.rfm_required()
     }
+    /// The current ARFM level's parameters; validation declares every level
+    /// of a device that requires RFM.
     fn rfm_parameters(&self) -> Option<&crate::device_id::RfmParameters> {
-        self.rfm_required().then(|| {
-            self.config
-                .raw()
-                .device_identity
-                .as_ref()
-                .unwrap()
-                .rfm_levels[usize::from(self.rfm_level())]
+        if !self.rfm_required() {
+            return None;
+        }
+        self.config
+            .raw()
+            .device_identity
+            .as_ref()?
+            .rfm_levels
+            .get(usize::from(self.rfm_level()))?
             .as_ref()
-            .unwrap()
-        })
     }
     fn rfm_rule(&self) -> crate::contracts::RuleRef {
         let evidence = &self
@@ -1102,6 +1106,8 @@ impl Simulator {
         self.queue.schedule(SimTime(at), region, event)?;
         Ok(())
     }
+    /// Records an observation at the current time and returns it, for the
+    /// caller to complete.
     fn observe(
         &mut self,
         kind: &str,
@@ -1109,8 +1115,8 @@ impl Simulator {
         detail: String,
         beat: Option<Beat>,
         index: Option<u8>,
-    ) {
-        self.observations.push(Observation {
+    ) -> &mut Observation {
+        let observation = Observation {
             command: None,
             at: SimTime(self.now),
             kind: kind.into(),
@@ -1119,12 +1125,13 @@ impl Simulator {
             beat,
             data_evidence: None,
             index,
-        });
+        };
         if kind == "Violation" {
-            self.last_violation = self.observations.last().cloned();
+            self.last_violation = Some(observation.clone());
         }
+        self.observations.push_mut(observation)
     }
-    fn record_diagnostic(&mut self, mut diagnostic: Diagnostic) -> Result<()> {
+    fn record_diagnostic(&mut self, mut diagnostic: Diagnostic) -> Result<&mut Observation> {
         diagnostic.id = self.diagnostics.len() as u64;
         // A8: an explanation is either complete (causes and sourced rules) or
         // names its typed limit; never both, never neither.
@@ -1140,18 +1147,13 @@ impl Simulator {
             ));
         }
         let detail = serde_json::to_string(&diagnostic).map_err(|e| e.to_string())?;
-        self.observe(
-            "Diagnostic",
-            &format!("diagnostic:{}", diagnostic.id),
-            detail,
-            None,
-            None,
-        );
+        let id = format!("diagnostic:{}", diagnostic.id);
         if diagnostic.host_action == HostAction::Pause {
             self.paused_after_report = Some(diagnostic.id);
         }
         self.diagnostics.push(diagnostic);
-        Ok(())
+        // Returned so a caller can date it at the fault rather than now.
+        Ok(self.observe("Diagnostic", &id, detail, None, None))
     }
     fn report_unknown_metadata(
         &mut self,
@@ -1214,7 +1216,8 @@ impl Simulator {
             message: "WRITE metadata unknown; known DQ data retained".into(),
             timing: vec![],
             decision: None,
-        })
+        })?;
+        Ok(())
     }
     /// A pin-level CA parity report enters the common diagnostics as a
     /// report-type response: nothing is rejected or cancelled.
@@ -1315,7 +1318,8 @@ impl Simulator {
             consequence: DeviceConsequence::DataCommitted { obligation: reference, unknown: DataRegion { address, index, mask } },
             host_action: match self.report_policy { ReportPolicy::Continue => HostAction::Continue, ReportPolicy::Pause => HostAction::Pause },
             message: format!("WRITE data committed with unknown bits 0x{mask:08x}; remaining operation effects retained; not a parity/AERR report"),
-        })
+        })?;
+        Ok(())
     }
     /// The adapter produces timing declarations and observed evidence; common
     /// obligations own deadline/phase assessment and accepted operation scope.
@@ -1914,8 +1918,8 @@ impl Simulator {
             },
             host_action: HostAction::Stop,
             message: fault.message(),
-        })?;
-        self.observations.last_mut().unwrap().at = at;
+        })?
+        .at = at;
         Ok(())
     }
     pub(crate) fn read_wdqs_owed_from(&self, pc: u8, at: SimTime) -> bool {
@@ -2032,8 +2036,8 @@ impl Simulator {
                 format!("physical WRITE {:?} at {} fs; accepted train effects retained and unfinished work failed", fault.kind, fault.detected_at.0)
             },
             timing: vec![], decision: None,
-        })?;
-        self.observations.last_mut().unwrap().at = fault.detected_at;
+        })?
+        .at = fault.detected_at;
         Ok(())
     }
     fn handle_failure(&mut self, failure: Failure, causes: Vec<Cause>) -> Result<()> {
@@ -2365,8 +2369,8 @@ impl Simulator {
             message: failure.message.clone(),
             timing: failure.timing,
             decision: failure.decision,
-        })?;
-        self.observations.last_mut().unwrap().at = diagnostic_at;
+        })?
+        .at = diagnostic_at;
         self.observe("Violation", "", failure.message.clone(), None, None);
         if self.stopped {
             Err(failure.message)
@@ -2405,8 +2409,8 @@ impl Simulator {
         let submitted = batch.commands.clone();
         let mut automatic = BTreeSet::new();
         for input in &mut batch.commands {
-            self.validate_command_feature(&input.command)
-                .map_err(|e| format!("command {}: {e}", input.id))?;
+            // The same message a timing query gives for this candidate.
+            self.validate_command_feature(&input.command)?;
             input.command = match input.command {
                 Command::ReadAuto { bank, column } => {
                     automatic.insert(input.id.clone());
@@ -2438,8 +2442,7 @@ impl Simulator {
             if self.ids.contains(&input.id) || !ids.insert(input.id.clone()) {
                 return Err(format!("command ID {} is already used", input.id));
             }
-            self.validate_command_address(&input.command, &catalog)
-                .map_err(|e| format!("command {}: {e}", input.id))?;
+            self.validate_command_address(&input.command, &catalog)?;
         }
         batch.commands.sort_by(|a, b| a.id.cmp(&b.id));
         // SPEC section 6 same-time policy, identical for normalized and
@@ -2969,7 +2972,7 @@ impl Simulator {
         if outcomes.is_empty() {
             return Ok(());
         }
-        if !self.config.raw().features.iter().any(|f| f == "on_die_ecc") {
+        if !self.config.raw().has(crate::config::Feature::OnDieEcc) {
             return Err("vendor ECC outcomes require on_die_ecc support".into());
         }
         let mut incoming = BTreeSet::new();
@@ -3517,8 +3520,7 @@ impl Simulator {
                         .map_err(Failure::internal);
                 }
                 let md_enabled = mode.mr9.is_some_and(|m| m & 1 != 0);
-                let ecc = if !write && self.config.raw().features.iter().any(|f| f == "on_die_ecc")
-                {
+                let ecc = if !write && self.config.raw().has(crate::config::Feature::OnDieEcc) {
                     if index == 0 && crate::ecc_test::enabled(mode.mr9) {
                         let result = self
                             .ecc_test
@@ -3573,12 +3575,14 @@ impl Simulator {
                             vec![],
                         )
                     });
-                    if self.config.raw().features.iter().any(|f| f == "metadata")
+                    // Absent metadata (never with MD enabled) counts as both
+                    // bits unknown.
+                    if self.config.raw().has(crate::config::Feature::Metadata)
                         && evidence.metadata_samples.is_empty()
                     {
                         evidence.set_metadata_unknown(
                             if md_enabled {
-                                u32::from(!beat.metadata.unwrap().known_mask & 3)
+                                beat.metadata.map_or(3, |m| u32::from(!m.known_mask & 3))
                             } else {
                                 3
                             },
@@ -3630,17 +3634,6 @@ impl Simulator {
                 };
                 self.contracts
                     .capture_parity_data(&operation, index, beat, expected);
-                self.observe(
-                    if write {
-                        "WriteBeatCommitted"
-                    } else {
-                        "ReadBeatProduced"
-                    },
-                    &operation,
-                    format!("obligation={operation}:beat{index}"),
-                    Some(beat),
-                    Some(index),
-                );
                 let mut evidence = self.transfer_memory(&operation)?.read_evidence(address)
                     [index as usize]
                     .clone();
@@ -3676,7 +3669,7 @@ impl Simulator {
                     && evidence.metadata_unknown.is_empty()
                 {
                     evidence.set_metadata_unknown(
-                        u32::from(!beat.metadata.unwrap().known_mask & 3),
+                        beat.metadata.map_or(3, |m| u32::from(!m.known_mask & 3)),
                         evidence
                             .unknown
                             .first()
@@ -3685,7 +3678,18 @@ impl Simulator {
                             }),
                     );
                 }
-                self.observations.last_mut().unwrap().data_evidence = Some(evidence);
+                self.observe(
+                    if write {
+                        "WriteBeatCommitted"
+                    } else {
+                        "ReadBeatProduced"
+                    },
+                    &operation,
+                    format!("obligation={operation}:beat{index}"),
+                    Some(beat),
+                    Some(index),
+                )
+                .data_evidence = Some(evidence);
                 if let Some(outcome) = &ecc {
                     let enabled = mode.mr9.is_some_and(|m| m & 2 != 0);
                     let output = crate::ecc::SeverityOutput {
@@ -3713,7 +3717,7 @@ impl Simulator {
                         &operation,
                         index,
                         address,
-                        !beat.metadata.unwrap().known_mask & 3,
+                        beat.metadata.map_or(3, |m| !m.known_mask & 3),
                     )
                     .map_err(Failure::internal)?;
                 }
@@ -4054,7 +4058,11 @@ impl Simulator {
                 .raw()
                 .mode_register_port
                 .as_ref()
-                .unwrap()
+                .ok_or_else(|| {
+                    Failure::internal(
+                        "mode registers set through a wrapper the profile does not declare",
+                    )
+                })?
                 .update_delay
                 .value;
             self.lifecycle.record_wrapper_origin(
@@ -4582,12 +4590,8 @@ impl Simulator {
             _ => return Err("not a column data operation".into()),
         };
         if (crate::data_parity::enabled(issued.mr0, write)
-            || self
-                .config
-                .raw()
-                .features
-                .iter()
-                .any(|f| f == "metadata" || f == "on_die_ecc"))
+            || (self.config.raw().has(crate::config::Feature::Metadata)
+                || self.config.raw().has(crate::config::Feature::OnDieEcc)))
             && issued.mr9.is_none()
         {
             return Err("data/metadata interface requires explicitly initialized MR9".into());
@@ -5019,8 +5023,8 @@ impl Simulator {
             } else {
                 issued.command
             };
-            self.observe("CommandCommitted", &issued.id, String::new(), None, None);
-            self.observations.last_mut().unwrap().command = Some(CommandRecord {
+            self.observe("CommandCommitted", &issued.id, String::new(), None, None)
+                .command = Some(CommandRecord {
                 command,
                 start: SimTime(issued.start),
                 read_latency_cycles: issued.read_latency,
@@ -5186,7 +5190,10 @@ impl Simulator {
                 if plan.mode.mr0 & 0x20 != 0 {
                     // tPARDQ (n nCK + analog, note 26) and the 1 nCK DERR
                     // pulse bind the WRITE's own tCK.
-                    let p = self.config.raw().data_parity.as_ref().unwrap();
+                    let p =
+                        self.config.raw().data_parity.as_ref().ok_or(
+                            "internal: WRITE parity enabled without a data_parity profile",
+                        )?;
                     let ck = plan.mode.ck_fs;
                     let delay = crate::config::parity_delay_at(
                         p.report_delay_cycles,
@@ -5800,7 +5807,7 @@ impl Simulator {
             Command::ModeRegisterSet { .. } => ("MRS feature not enabled", c.mrs.is_some()),
             Command::TestPort { .. } => (
                 "MBIST/IEEE1500 feature not enabled",
-                c.features.iter().any(|f| f == "mbist"),
+                c.has(crate::config::Feature::Mbist),
             ),
             Command::AwordLoopbackCycle { .. } => {
                 ("loopback test modes not configured", c.loopback.is_some())
@@ -5926,7 +5933,7 @@ impl Simulator {
         self.contracts
             .fulfill(operation, index, SimTime(self.now))?;
         self.contracts
-            .set_parity_expected(operation, index, expected);
+            .set_parity_expected(operation, index, expected)?;
         self.observe(
             if write {
                 "WriteParityChecked"
@@ -6022,8 +6029,14 @@ impl Simulator {
             let plan = self.contracts.get(id)?;
             let pc = usize::from(plan.address.pc);
             for index in 8 + group * 4..12 + group * 4 {
-                let o = &plan.obligations[usize::from(index)];
-                let parity = o.parity.as_ref().unwrap();
+                let o = plan
+                    .obligations
+                    .get(usize::from(index))
+                    .ok_or("internal: DERR window beyond the plan's obligations")?;
+                let parity = o
+                    .parity
+                    .as_ref()
+                    .ok_or("internal: DERR window over a UI without parity")?;
                 let error = if o.status == crate::contracts::Status::Confirmed {
                     crate::data_parity::mismatch(
                         parity.expected.unwrap_or(Logic::X),

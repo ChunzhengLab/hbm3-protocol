@@ -60,7 +60,12 @@ impl TestState {
             });
             self.vectors.insert(id.into(), SparseMemory::default());
         } else {
-            let pair = self.pairs[usize::from(address.pc)].as_mut().unwrap();
+            // `assess` admitted the READ, so a test WRITE is pending here.
+            let pair = self
+                .pairs
+                .get_mut(usize::from(address.pc))
+                .and_then(Option::as_mut)
+                .ok_or("internal: ECC test READ without its WRITE")?;
             pair.read = Some(id.into());
             self.reads.insert(id.into(), pair.clone());
         }

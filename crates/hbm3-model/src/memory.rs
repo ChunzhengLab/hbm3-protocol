@@ -1,4 +1,8 @@
 //! Sparse logical BL8 storage: unwritten bits are unknown, independently of their value bits.
+// Ledger and kernel arithmetic (times, counts, sequence numbers): overflow
+// and narrowing must be handled, not wrapped. Map indexing by the core's own
+// IDs stays: a miss there is a broken invariant.
+#![warn(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
 use crate::{Result, act::Catalog, data_trust::DataEvidence, types::Address};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

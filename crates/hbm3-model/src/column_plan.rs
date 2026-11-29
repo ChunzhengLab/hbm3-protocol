@@ -582,25 +582,17 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
                 ),
             )
         };
-        plan.add_fact(
-            FactKey::PowerDownReady,
-            at,
-            vec![Dependency::Fact(
-                if input.write && !input.automatic && !test_mode {
-                    FactKey::RowCloseReady
-                } else {
-                    FactKey::DataEnd
-                },
-            )],
-            evidence,
-        );
+        let mut dependencies = vec![Dependency::Fact(
+            if input.write && !input.automatic && !test_mode {
+                FactKey::RowCloseReady
+            } else {
+                FactKey::DataEnd
+            },
+        )];
         if parity_enabled {
-            plan.facts
-                .get_mut(&FactKey::PowerDownReady)
-                .unwrap()
-                .dependencies
-                .push(Dependency::Fact(FactKey::ParityEnd));
+            dependencies.push(Dependency::Fact(FactKey::ParityEnd));
         }
+        plan.add_fact(FactKey::PowerDownReady, at, dependencies, evidence);
         plan.restrictions.push(Restriction {
             capability: Capability::PowerDown,
             scope: Scope::Channel,
@@ -771,44 +763,44 @@ fn drive_windows(
     ck: u64,
 ) -> Result<((SimTime, SimTime), (SimTime, SimTime))> {
     let raw = config.raw();
-    let ui = (ck / 4) as i64;
-    let ck = ck as i64;
-    let dqss = raw.pin_timing.as_ref().map_or(0, |p| p.dqss_fs);
-    let pl = mode.pl_cycles as i64 * ck;
-    let at = |offset: i64| -> Result<SimTime> {
-        start
-            .checked_add_signed(offset)
+    // In i128: the terms are validated profile and mode values, but a
+    // product of them must not wrap; the result is checked back into time.
+    let wide = |v: u64| i128::from(v);
+    let ui = wide(ck / 4);
+    let dqss = i128::from(raw.pin_timing.as_ref().map_or(0, |p| p.dqss_fs));
+    let pl = wide(mode.pl_cycles) * wide(ck);
+    let at = |offset: i128| -> Result<SimTime> {
+        i128::from(start)
+            .checked_add(offset)
+            .and_then(|t| u64::try_from(t).ok())
             .map(SimTime)
             .ok_or_else(|| "drive occupancy time overflow".into())
     };
     let window = |parity: bool| -> Result<(SimTime, SimTime)> {
         let shift = if parity { pl } else { 0 };
         if write {
-            let (setup, hold, _) = crate::config::write_data_window(ck as u64);
+            let (setup, hold, _) = crate::config::write_data_window(ck);
             let (first, last) = raw
                 .write_input
                 .as_ref()
                 .map_or((0, 0), |w| w.latch_range(parity));
-            let edge0 = mode.wl_cycles as i64 * ck + dqss + shift;
+            let edge0 = wide(mode.wl_cycles) * wide(ck) + dqss + shift;
             Ok((
-                at(edge0 + first - setup as i64)?,
-                at(edge0 + 7 * ui + last + hold as i64)?,
+                at(edge0 + i128::from(first) - wide(setup))?,
+                at(edge0 + 7 * ui + i128::from(last) + wide(hold))?,
             ))
         } else {
             let (low, high) = raw.pin_timing.as_ref().map_or((0, 0), |p| {
-                (
-                    p.read_output_min.value as i64,
-                    p.read_output_max.value as i64,
-                )
+                (p.read_output_min.value, p.read_output_max.value)
             });
-            let (qh, _) = crate::config::read_data_window(ck as u64);
+            let (qh, _) = crate::config::read_data_window(ck);
             // tDQSQtra(max), Table 92.
-            const DQSQ_TRA: i64 = 20_000;
-            let train = (mode.rl_cycles as i64 - 2) * ck + dqss + shift;
+            const DQSQ_TRA: i128 = 20_000;
+            let train = (wide(mode.rl_cycles) - 2) * wide(ck) + dqss + shift;
             let enable = if parity { 6 } else { 4 };
             Ok((
-                at(train + enable * ui + low - qh as i64)?,
-                at(train + 16 * ui + high + DQSQ_TRA)?,
+                at(train + enable * ui + wide(low) - wide(qh))?,
+                at(train + 16 * ui + wide(high) + DQSQ_TRA)?,
             ))
         }
     };

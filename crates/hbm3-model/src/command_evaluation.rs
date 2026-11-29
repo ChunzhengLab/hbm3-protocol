@@ -35,16 +35,17 @@ pub(super) fn migrated(command: &Command) -> bool {
             | Command::TestPort { .. }
     )
 }
-fn gate(
-    out: &mut CommandDecision,
+/// Records a blocker and returns it, for the caller to refine.
+fn gate<'a>(
+    out: &'a mut CommandDecision,
     status: S,
     rule: &str,
     source: &str,
     earliest: Option<u64>,
     detail: impl Into<String>,
     causes: Vec<Cause>,
-) {
-    out.blockers.push(Blocker {
+) -> &'a mut Blocker {
+    out.blockers.push_mut(Blocker {
         facts: vec![],
         status,
         scope: Scope::Channel,
@@ -53,7 +54,7 @@ fn gate(
         conditional_earliest_start: earliest.map(SimTime),
         evidence: Evidence::References(causes),
         detail: detail.into(),
-    });
+    })
 }
 fn fact_cause(plan: &OperationPlan, key: FactKey) -> Cause {
     Cause::Fact(FactRef {
@@ -446,14 +447,9 @@ impl Simulator {
         if !automatic
             && !matches!(issued.command, Command::RowNop | Command::ColumnNop)
             && let Some(update) = &self.wrapper_mode_update
+            && let Some(port) = &self.config.raw().mode_register_port
         {
-            let parameter = &self
-                .config
-                .raw()
-                .mode_register_port
-                .as_ref()
-                .unwrap()
-                .update_delay;
+            let parameter = &port.update_delay;
             let ready = Self::add(update.start.0, parameter.value)?;
             if issued.start >= update.start.0 && issued.start < ready {
                 gate(
@@ -473,18 +469,18 @@ impl Simulator {
                             fact: FactKey::ModeProgramming,
                         }),
                     ],
-                );
-                out.blockers.last_mut().unwrap().rule.parameters.push(
-                    crate::contracts::ParameterBinding {
-                        name: "tUPDMRS".into(),
-                        value: parameter.value,
-                        unit: parameter.unit,
-                        origin: crate::contracts::ParameterOrigin::Profile {
-                            field: "mode_register_port.update_delay".into(),
-                            evidence: Some(parameter.evidence.clone()),
-                        },
+                )
+                .rule
+                .parameters
+                .push(crate::contracts::ParameterBinding {
+                    name: "tUPDMRS".into(),
+                    value: parameter.value,
+                    unit: parameter.unit,
+                    origin: crate::contracts::ParameterOrigin::Profile {
+                        field: "mode_register_port.update_delay".into(),
+                        evidence: Some(parameter.evidence.clone()),
                     },
-                );
+                });
             }
         }
         self.assess_lifecycle(issued, &mut out);
@@ -786,8 +782,7 @@ impl Simulator {
                                     "bank unavailable until auto precharge completes"
                                 },
                                 vec![fact_cause(plan, close.completion)],
-                            );
-                            out.blockers.last_mut().unwrap().scope = Scope::Bank(bank);
+                            ).scope = Scope::Bank(bank);
                         }
                     }
                 }
@@ -871,7 +866,9 @@ impl Simulator {
                 &issued.id,
                 plan.address,
                 plan.is_write(),
-                issued.mr9.unwrap(),
+                issued
+                    .mr9
+                    .ok_or("internal: ECC test access without an MR9 snapshot")?,
             ) {
                 gate(
                     &mut out,
@@ -1304,44 +1301,50 @@ impl Simulator {
                     0
                 };
                 match range.parity_latency {
-                    Some([min, max]) if parity_on && !(min..=max).contains(&pl) => gate(
-                        out,
-                        S::NeedsAction,
-                        "MR latency applicability",
-                        source,
-                        None,
-                        format!(
-                            "PL {pl} outside the declared {min}..={max} at tCK {ck} fs; reprogram with MRS"
-                        ),
-                        vec![self.source_cause(StateSubject::Mode(1))],
-                    ),
+                    Some([min, max]) if parity_on && !(min..=max).contains(&pl) => {
+                        gate(
+                            out,
+                            S::NeedsAction,
+                            "MR latency applicability",
+                            source,
+                            None,
+                            format!(
+                                "PL {pl} outside the declared {min}..={max} at tCK {ck} fs; reprogram with MRS"
+                            ),
+                            vec![self.source_cause(StateSubject::Mode(1))],
+                        );
+                    }
                     // The data_parity PL range is certified at the profile's
                     // own tCK only.
-                    None if parity_on && !own && pl != 0 => gate(
-                        out,
-                        S::Indeterminate,
-                        "MR latency applicability",
-                        source,
-                        None,
-                        format!(
-                            "PL {pl} at tCK {ck} fs: the profile declares no PL range for this period"
-                        ),
-                        vec![self.source_cause(StateSubject::Mode(1))],
-                    ),
+                    None if parity_on && !own && pl != 0 => {
+                        gate(
+                            out,
+                            S::Indeterminate,
+                            "MR latency applicability",
+                            source,
+                            None,
+                            format!(
+                                "PL {pl} at tCK {ck} fs: the profile declares no PL range for this period"
+                            ),
+                            vec![self.source_cause(StateSubject::Mode(1))],
+                        );
+                    }
                     _ => {}
                 }
             }
-            None if self.config.raw().profile_ck_fs.is_some_and(|p| p != ck) => gate(
-                out,
-                S::Indeterminate,
-                "MR latency applicability",
-                source,
-                None,
-                format!(
-                    "{name} {latency} at tCK {ck} fs: the profile declares no speed-bin range for this period"
-                ),
-                vec![self.source_cause(StateSubject::Mode(register))],
-            ),
+            None if self.config.raw().profile_ck_fs.is_some_and(|p| p != ck) => {
+                gate(
+                    out,
+                    S::Indeterminate,
+                    "MR latency applicability",
+                    source,
+                    None,
+                    format!(
+                        "{name} {latency} at tCK {ck} fs: the profile declares no speed-bin range for this period"
+                    ),
+                    vec![self.source_cause(StateSubject::Mode(register))],
+                );
+            }
             None => {}
         }
         if auto {
@@ -1467,15 +1470,17 @@ impl Simulator {
                 Some(c.exit(self.self_refresh_exit_ck.unwrap_or(self.ck()))?)
             };
             match delay {
-                None => gate(
-                    out,
-                    S::Indeterminate,
-                    "tXSMRSF",
-                    "JESD238B.01 section 6.3.4.2 Figure 56 note 1; Table 41; Table 93",
-                    None,
-                    "MRS after a self-refresh frequency change needs vendor tXSMRSF, which the profile does not declare",
-                    vec![self.source_cause(StateSubject::SelfRefresh)],
-                ),
+                None => {
+                    gate(
+                        out,
+                        S::Indeterminate,
+                        "tXSMRSF",
+                        "JESD238B.01 section 6.3.4.2 Figure 56 note 1; Table 41; Table 93",
+                        None,
+                        "MRS after a self-refresh frequency change needs vendor tXSMRSF, which the profile does not declare",
+                        vec![self.source_cause(StateSubject::SelfRefresh)],
+                    );
+                }
                 Some(delay) => {
                     let until = Self::add(exit, delay)?;
                     if issued.start < until {

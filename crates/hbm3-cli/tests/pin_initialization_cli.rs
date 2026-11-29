@@ -245,10 +245,13 @@ fn checkpoint_before_power_evidence_confirmation_recovers_without_source_files()
         .spawn()
         .unwrap();
     let mut controls = child.stdin.take().unwrap();
-    let mut records = vec![];
+    let mut final_status = None;
+    let mut read = vec![];
     let mut previous = None;
     // Follow actual completion boundaries rather than assuming a fixed
     // number of host steps for a fixture with two confirmation domains.
+    // Keep only the latest status and produced read beats rather than
+    // retaining every step's full core inspection tree in memory.
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         let record: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if record["type"] == "status" {
@@ -261,8 +264,10 @@ fn checkpoint_before_power_evidence_confirmation_recovers_without_source_files()
                 writeln!(controls, "next").unwrap();
             }
             controls.flush().unwrap();
+            final_status = Some(record);
+        } else if record["event"]["kind"] == "ReadBeatProduced" {
+            read.push(record);
         }
-        records.push(record);
     }
     let restored = child.wait_with_output().unwrap();
     assert!(
@@ -270,17 +275,9 @@ fn checkpoint_before_power_evidence_confirmation_recovers_without_source_files()
         "{}",
         String::from_utf8_lossy(&restored.stderr)
     );
-    let final_status = records
-        .iter()
-        .rev()
-        .find(|r| r["type"] == "status")
-        .unwrap();
+    let final_status = final_status.unwrap();
     assert_eq!(final_status["finished"], true);
     assert_eq!(final_status["core"]["initialization"], "Ready");
-    let read: Vec<_> = records
-        .iter()
-        .filter(|r| r["event"]["kind"] == "ReadBeatProduced")
-        .collect();
     assert_eq!(read.len(), 16);
     assert!(
         read.iter()

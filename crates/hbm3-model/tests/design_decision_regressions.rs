@@ -1,6 +1,6 @@
-//! 设计决策 #7/#9/#13 的独立回归。
+//!/#9/#13 的独立回归。
 //! Oracle: ref/hbm3/JESD238B.01-HBM3.md §6.3.2.4、§6.4.1/Figures
-//! 58–60 note 2、§4.1/§4.3/Table 7/Figure 5、§6.6.2；SPEC §§4.7/9/13。
+//! 58–60 note 2、§4.1/§4.3/Table 7/Figure 5、§6.6.2；docs/architecture.md and docs/profiles-and-adaptation.md。
 //! PRE/REF/RFM 的 access 分类是裁决指定的项目策略，不声称原文逐项列举。
 //! 所有 profile/改写参数均 synthetic；只执行并观察，不调用 evaluate/checker/计划作答。
 use Logic::{One, X, Zero};
@@ -167,7 +167,7 @@ fn d7_integral_read_recovery_respects_rising_and_falling_pre_edges() {
     rtp.unit = Unit::CkCycles;
     rtp.value = 12;
     c.auto_precharge.as_mut().unwrap().rtp_cycles = 12;
-    // JEDEC-REVIEW R.1 #15 / SPEC §15: use the sourced, quantized tRTP.
+    // docs/standards-and-limits.md / docs/standards-and-limits.md: use the sourced, quantized tRTP.
     // §6.3.2.4: READ at 100 CK gives a 112 CK lower bound. The first
     // eligible rising PRE is 112 CK; the first falling PRE is 112.5 CK,
     // half a cycle later. The preceding falling edge at 111.5 CK is illegal.
@@ -191,7 +191,7 @@ fn d7_fs_rtp_is_rejected_as_an_explicit_profile_scope_limit() {
     c.timings.get_mut(&Timing::Rtp).unwrap().value = 12;
     c.auto_precharge.as_mut().unwrap().rtp_cycles = 13;
     c.clone().validate().unwrap();
-    // docs/JEDEC-REVIEW.md R.1 #15, incorporated by SPEC §15: the profile
+    // docs/standards-and-limits.md, incorporated by docs/standards-and-limits.md: the profile
     // accepts only a sourced, single quantized tRTP in CkCycles. Vendor mapping
     // from fractional analog tRTP is uncertified; Fs rejection is an explicit
     // scope limit, not a model discrepancy or a PRE timing verdict.

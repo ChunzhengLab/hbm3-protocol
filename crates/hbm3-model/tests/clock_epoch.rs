@@ -107,7 +107,7 @@ fn frequency_change_only_in_self_refresh_after_tcksre() {
 }
 
 /// Entry-bound quantities keep the entry epoch's tCK; exit recovery and later
-/// commands use the new one (SPEC section 6 clock epochs).
+/// commands use the new one (docs/architecture.md clock epochs).
 #[test]
 fn entry_bounds_keep_entry_epoch_exit_bounds_use_the_new_one() {
     let t = 8 * NS;
@@ -237,10 +237,10 @@ fn mrs_after_frequency_change_needs_declared_txsmrsf() {
     }
 }
 
-/// Figure 56 note 1 (REF:4376–4378): during tXS only RNOP/CNOP, except MRS
+/// Figure 56 note 1: during tXS only RNOP/CNOP, except MRS
 /// after tXSMRS, or tXSMRSF after a frequency change, which "can be required
 /// longer than tXS". Project contract: a non-MRS command needs tXS only, also
-/// while a longer tXSMRSF still holds MRS back (JEDEC-REVIEW R.1).
+/// while a longer tXSMRSF still holds MRS back (docs/standards-and-limits.md).
 #[test]
 fn non_mrs_commands_follow_txs_while_a_longer_txsmrsf_holds_mrs() {
     let t = 2 * NS;
@@ -594,7 +594,7 @@ mod pins {
         assert!(err.contains("CK period change"), "{err}");
     }
 
-    /// Table 92 tIS/tIH/tCIPW are speed-bin data (REF:10169–10201): after a
+    /// Table 92 tIS/tIH/tCIPW are speed-bin data: after a
     /// change to a period the profile declares no CA timing for, no CA sample
     /// is certified. The run stops as Indeterminate, not as a controller or
     /// CA parity fault; the declared period runs on.

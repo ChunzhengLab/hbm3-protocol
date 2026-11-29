@@ -1,9 +1,9 @@
 //! Phase 7 joint acceptance on one PinStack execution path: Figure 7 floating
 //! CK, CHANNEL_DISABLE with tCHDIS, EXTEST_RX tSEXT/tHEXT on another channel,
 //! an unavailable channel floating, the DA shell, and the re-enable.
-//! Sources: ref/hbm3/JESD238B.01-HBM3.md Figure 7 note 1 (REF:995-997),
-//! sections 13.1 (REF:12552-12556), 13.5.2 (REF:13229-13263), 13.5.16
-//! (REF:15580-15596), Table 94 note 2, Table 134 notes 6/19/20. All profile
+//! Sources: ref/hbm3/JESD238B.01-HBM3.md Figure 7 note 1,
+//! sections 13.1, 13.5.2, 13.5.16
+//! Table 94 note 2, Table 134 notes 6/19/20. All profile
 //! parameters are synthetic.
 use hbm3_model::{
     act_pin_session::ActPinSession,
@@ -362,7 +362,7 @@ impl Joint {
 }
 #[test]
 fn pin_stack_power_off_keeps_fuses_and_drops_soft_lanes() {
-    // Sections 6.7/13.5.15 (REF:14159, 15470-15472): the hard lane fuses
+    // Sections 6.7/13.5.15: the hard lane fuses
     // survive power removal, the soft vector does not; a fuse still being
     // blown when power goes is outside the model.
     let mut j = powered_lane_stack();

@@ -471,7 +471,7 @@ fn s1_hold_parity_is_an_input_requirement_not_an_aerr_pulse() {
             let mut s = session(power_config(), DELAY);
             // The device no longer checks (no AERR); the violated host input
             // requirement is rejected like the PDE/CNOP hold requirement of
-            // the same sentence (project choice, SPEC section 5).
+            // the same sentence (project choice, docs/standards-and-limits.md).
             let err = run(&mut s, &e, 0, 30 * CK + HOLD).unwrap_err();
             assert!(
                 err.contains("correct CA parity through tCPDED")
@@ -903,7 +903,7 @@ fn s4_one_core_diagnostic_per_cycle_without_rejecting_commands() {
     );
 }
 
-// Host policy control through the session's public API (SPEC §10).
+// Host policy control through the session's public API (docs/architecture.md).
 #[derive(Clone, Copy)]
 enum HostControl {
     Policy(ReportPolicy),
@@ -916,7 +916,7 @@ fn host_control(s: &mut ActPinSession, control: HostControl) {
     }
 }
 /// S4 / §6.4.1 execution despite parity; Pause/Continue are host policies from
-/// SPEC §10, not different device behavior. Resume does not replay the MRS.
+/// docs/architecture.md, not different device behavior. Resume does not replay the MRS.
 #[test]
 fn s4_pause_then_core_resume_matches_continue_device_state_and_aerr() {
     let mut e = nops(30);

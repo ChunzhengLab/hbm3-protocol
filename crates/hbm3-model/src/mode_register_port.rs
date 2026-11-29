@@ -107,7 +107,7 @@ impl Simulator {
                     scope: crate::contracts::Scope::Channel,
                     rule: crate::contracts::RuleRef::new(
                         "WDR mode update across a CA command decode",
-                        "JESD238B.01 section 13.5.13; Table 134 note 14; SPEC MODE_REGISTER_DUMP_SET",
+                        "JESD238B.01 section 13.5.13; Table 134 note 14; project MODE_REGISTER_DUMP_SET",
                     ),
                     at: SimTime(at),
                     conditional_earliest_start: None,

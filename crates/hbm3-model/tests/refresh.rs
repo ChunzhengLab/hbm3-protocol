@@ -66,7 +66,7 @@ fn per_sid_round_order_barrier_and_resynchronization() {
     assert_ne!(rounds.mask(1, 0), 0);
 }
 /// The retention view reports background facts, so a retention check can see
-/// them. They are not compacted yet (guide 07, open item F): each REFab stays,
+/// them. They are not compacted yet (docs/standards-and-limits.md, known limits): each REFab stays,
 /// long after it completed.
 #[test]
 fn retention_view_reports_background_facts() {
@@ -359,7 +359,7 @@ fn monitored_refresh_scenario_catches_later_average_deficit() {
 }
 #[test]
 fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
-    // Table 34 (REF:2962–3140), reproduced step by step on one SID of 16
+    // Table 34, reproduced step by step on one SID of 16
     // banks: each completed set of 16 REFpb advances the refresh counter;
     // REFab interrupts the third set, refreshes every bank at the current
     // counter (n + 2, banks 2, 9 and 0 included again), resets the bank
@@ -456,7 +456,7 @@ fn refab_advances_only_its_pc_and_self_refresh_makes_the_counter_unknown() {
     assert!(!r.is_empty() && r.iter().all(|r| r.generation.is_none() && r.mask == 0));
 }
 
-/// Table 93 tRREFD = MAX(3 x tCK, 8 ns) (REF:11663): the profile's time
+/// Table 93 tRREFD = MAX(3 x tCK, 8 ns): the profile's time
 /// term is at least 8 ns; the 3 nCK term binds above tCK = 8/3 ns. At a
 /// 4 ns CK an ACT to another bank activating (its second rising edge) 8 ns
 /// after REFpb meets 8 ns but not 3 tCK = 12 ns.

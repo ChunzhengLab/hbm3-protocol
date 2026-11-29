@@ -310,7 +310,7 @@ fn initialization_ready_before_the_confirmation_frontier_is_an_explicit_error() 
 }
 /// §4.1 step 3 / Table 7: PDE/CNOP may already be driven while RESET_n is
 /// LOW; the levels sampled together with the release are evaluated after it
-/// (SPEC section 6 Release region), not rejected as preceding it.
+/// (docs/architecture.md Release region), not rejected as preceding it.
 #[test]
 fn pde_cnop_driven_before_the_reset_release_is_accepted_with_it() {
     let (mut s, mut e, _) = fixture(true);

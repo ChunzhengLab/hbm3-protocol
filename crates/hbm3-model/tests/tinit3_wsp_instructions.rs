@@ -1,6 +1,6 @@
 //! 物理 WSP 的 tINIT3 指令资格；所有配置参数均为 synthetic。
 //! Oracle: JESD238B.01 §4.1 step 4、§4.4、§13.2、§13.5.3、
-//! Tables 7/106/108/111/112/122/133/134，SPEC §2（tINIT3 内的指令资格，待定决策 #15 的现行读法）。
+//! Tables 7/106/108/111/112/122/133/134，docs/standards-and-limits.md（tINIT3 内的指令资格，待定决策 #15 的现行读法）。
 //! “subset” 未列成员；Table 133 的 at any time 属于 mission-mode 交互。
 //! 因而早期非 BYPASS 是 Unsupported，不是推断标准禁止；保持 HBM_RESET
 //! 时只豁免其自身清除。所有输入均物理 pins，不调用核心 evaluate/计划作答。
@@ -364,7 +364,7 @@ fn retained_wdr(code: u16, kind: Action, at: u64) -> Wire {
         }
     }
     // Ready is explicit Preinitialized fixture scope. Functional RESET_n does
-    // not clear the WSP shift stage; WRST_n stays HIGH (SPEC §2, §4.3).
+    // not clear the WSP shift stage; WRST_n stays HIGH (docs/standards-and-limits.md and docs/architecture.md).
     w.reset_n(10 * US, true);
     w.reset_n(12 * US, false);
     action(&mut w, at, kind);

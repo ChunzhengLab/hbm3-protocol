@@ -1,5 +1,5 @@
 //! Synthetic initialization/stack differential tests. Source oracle: JESD238B.01
-//! §§3/3.1, 4.1/4.3, Table 7, Tables 30/31, §5, §6.6.2 and SPEC §§2,4.7,6,10.
+//! §§3/3.1, 4.1/4.3, Table 7, Tables 30/31, §5, §6.6.2 and docs/standards-and-limits.md and docs/architecture.md.
 //! Encoding below is transcribed from differential.rs, never from Catalog.
 //! Physical setup/hold, CK/WDQS and initial PDX drive qualification have no
 //! normalized-command equivalent. Logical protocol timestamps remain unshifted.
@@ -1632,7 +1632,7 @@ fn stack_two_channels_concurrent_local_storage_modes_and_shared_reset() {
 /// Minimal reproduction: two preinitialized channels; only channel 2 programs
 /// MR7.OP7 at 2 ns. Both MRS commits are at 2.5 ns, but the device fact is
 /// 2.5 ns (Stack) versus 2.51 ns (PinStack). §6.6.2/Table 18 bind CATTRIP to
-/// the channel's force bit; SPEC §4.7 derives the device fact from that MRS
+/// the channel's force bit; docs/architecture.md derives the device fact from that MRS
 /// fact, while §6 distinguishes protocol time from later hold confirmation.
 /// No common-time offset is applied to hide this suspected core divergence.
 #[test]
@@ -1684,7 +1684,7 @@ fn device_cattrip_fact_timestamp_minimal_divergence() {
     assert_eq!(a.cattrip(), b.cattrip());
     assert_eq!(device_facts(a.facts(), &al), device_facts(b.facts(), &bl));
 }
-/// §4.3 resets the whole device; SPEC §4.7 derives force/ARFM facts from
+/// §4.3 resets the whole device; docs/architecture.md derives force/ARFM facts from
 /// each channel's lifecycle fact. RESET_n and both lifecycle transitions
 /// happen at 2 ns, but PinStack dates the derived device facts at 2.01 ns.
 #[test]
@@ -1786,7 +1786,7 @@ fn device_reset_fact_timestamp_minimal_divergence() {
 }
 /// Minimal cancellation/hold overlap: ACT at 2 ns, WRA at 14 ns, beat3
 /// sampled at 18.75 ns, RESET_n at 18.750001 ns (hold ends 18.76 ns).
-/// SPEC §2 physical reset contract / §6 reset-before-unfinished-effects and
+/// docs/standards-and-limits.md physical reset contract / §6 reset-before-unfinished-effects and
 /// §10 cancellation require a reset to cancel unfinished sampling work;
 /// JESD238B.01 §4.3 permits RESET_n anytime, other mission inputs undefined.
 /// Command mode accepts four beats then resets; pins raise an internal

@@ -1,4 +1,4 @@
-//! Command-level versus pin-level differential consistency (SPEC section 13.1
+//! Command-level versus pin-level differential consistency (project acceptance property
 //! M3 threshold). One logical command trace drives the normalized command
 //! path and, encoded to pins by an independent transcription of JESD238B.01
 //! Tables 30/31 and the WDQS/DQ timing of sections 6.3.3.2/6.3.3.3, the
@@ -433,7 +433,7 @@ fn logical(observations: &[hbm3_model::device::Observation]) -> Vec<Logical> {
             (o.at, o.kind.clone(), content)
         })
         .collect();
-    // Same-time order is not logical content (SPEC section 6).
+    // Same-time order is not logical content (docs/architecture.md).
     out.sort();
     out
 }

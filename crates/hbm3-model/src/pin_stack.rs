@@ -1,4 +1,4 @@
-//! Pin-level stack, SPEC section 4.7. One pin session per available channel
+//! Pin-level stack, docs/architecture.md. One pin session per available channel
 //! with its own CK, AWORD and DWORD pins (channels are independently clocked,
 //! section 3); RESET_n, power and the IEEE1500 inputs are common to all
 //! channels (section 3.1) and reach every channel's pins unchanged, while WSO
@@ -9,7 +9,7 @@
 //! The stack advances in global physical time steps: every channel's due
 //! work at a time runs in the same step. A step that carries common inputs
 //! is a device transaction: if any channel fails, every channel returns to
-//! the state before the step and the stack stops (SPEC 4.7; a model choice,
+//! the state before the step and the stack stops (docs/architecture.md; a model choice,
 //! physical RESET_n or WRCK edges cannot be withdrawn).
 //! A step that breaks a device-wide restriction (hard lane repair while a
 //! channel is in normal operation, Table 133 note 4) is withdrawn the same way.
@@ -403,7 +403,7 @@ impl PinStack {
                 ..Default::default()
             })?;
             // A report pause ends the host call between global steps; the
-            // requested step is delivered again after resume (SPEC 10).
+            // requested step is delivered again after resume (docs/architecture.md).
             self.ensure_not_paused()?;
         }
         // Section 13.1: DA0 (internal pull-down: Z reads LOW) selects the
@@ -864,7 +864,7 @@ impl PinStack {
                     causes: vec![],
                     rules: vec![crate::contracts::RuleRef::new(
                         "model.input-evidence",
-                        "SPEC sections 4.2/9/10: rejected pin evidence never becomes a ledger fact",
+                        "docs/architecture.md and docs/profiles-and-adaptation.md: rejected pin evidence never becomes a ledger fact",
                     )],
                     evidence_complete: false,
                     evidence_limit: Some(EvidenceLimit::InputEvidence),

@@ -341,7 +341,7 @@ fn mbist_cancels_unfinished_write_invalidates_data_and_requires_functional_reset
         .unwrap();
     }
     // Strictly before beat 4's deadline at 105 CK: a same-time wrapper update
-    // would follow the missing-beat audit (SPEC section 6 same-time policy).
+    // would follow the missing-beat audit (docs/standards-and-limits.md same-time policy).
     issue(
         &mut s,
         UPDATE,

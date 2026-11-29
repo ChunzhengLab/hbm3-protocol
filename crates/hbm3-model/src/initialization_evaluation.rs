@@ -61,7 +61,7 @@ impl Simulator {
                 &mut missing_parameters,
                 S::Unsupported,
                 "initialization MRS parameters",
-                "JESD238B.01 section 4; Table 7; SPEC parameter contract",
+                "JESD238B.01 section 4; Table 7; project parameter contract",
                 "initialization requires MRS timings",
                 self.lifecycle.configuration_origin(),
             );

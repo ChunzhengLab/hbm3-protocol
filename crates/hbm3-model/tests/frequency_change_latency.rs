@@ -358,7 +358,7 @@ fn the_profile_configuration_must_fit_its_own_declared_speed_bin() {
     c.clock_epochs.as_mut().unwrap().latency_ranges[0].parity_latency = Some([2, 1]);
     assert!(c.validate().is_err());
 }
-/// Section 6.4.3 (REF:6054): the supported PL "may be interface speed
+/// Section 6.4.3: the supported PL "may be interface speed
 /// specific". With a per-period PL range, a parity-enabled READ/WRITE after
 /// the change needs a supported PL, and MRS may only program one.
 #[test]
@@ -514,7 +514,7 @@ fn mr3_mr4_mr5_codes_must_be_vendor_supported() {
 }
 
 /// Table 93 note 17: tCCDR is vendor specific and frequency dependent,
-/// within tCCDS + 1..=tCCDS + 2 nCK (read as such, JEDEC-REVIEW).
+/// within tCCDS + 1..=tCCDS + 2 nCK (read as such, docs/standards-and-limits.md).
 #[test]
 fn tccdr_must_lie_within_tccds_plus_one_to_two() {
     use hbm3_model::config::Timing;

@@ -1,9 +1,9 @@
 //! Independent CHANNEL_ID/WSP combinations. Oracles: JESD238B.01 §§3.1, 6.1.1,
 //! 6.7.2, 6.11.2, 13.5.9, 13.5.13; Tables 20/23/28/65/106/108/118/
-//! 122/133/134; SPEC v0.3. No evaluate()/core constraint compiler oracle.
+//! 122/133/134; the project design. No evaluate()/core constraint compiler oracle.
 //! All AC numbers/internal clock offsets below are synthetic, not device
-//! compliance. Exact CHANNEL_ID deadlines are SPEC's maximum-delay realization;
-//! DCM starting at UpdateWR (not UpdateWR+tUPDMRS) is the project policy (design decision #14).
+//! compliance. Exact CHANNEL_ID deadlines are the project's maximum-delay realization;
+//! DCM starting at UpdateWR (not UpdateWR+tUPDMRS) is the project policy.
 use hbm3_model::{
     act_pin_session::ActPinSession,
     config::Config,

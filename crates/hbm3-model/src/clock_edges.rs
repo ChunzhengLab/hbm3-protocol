@@ -1,5 +1,5 @@
-//! Valid CK edges across clock epochs (SPEC section 6, "时间经过与有效边沿";
-//! design decision #3). A segment is one run of valid CK with a fixed period
+//! Valid CK edges across clock epochs (docs/architecture.md, "时间经过与有效边沿").
+//! A segment is one run of valid CK with a fixed period
 //! and rising-edge origin; no edge of it occurs at or after its `end`.
 //! Intervals that require valid CK cycles count the actual ticks of their
 //! reference's phase across segments, so time spent with CK stopped does not

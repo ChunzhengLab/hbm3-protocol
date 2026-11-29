@@ -105,7 +105,7 @@ impl SamplingBus {
     }
     /// An asynchronous reset at `at` ends the hold requirement of samples
     /// taken before it: the device neither samples nor needs mission inputs
-    /// once in reset (SPEC section 6, a cancellation covers later faults).
+    /// once in reset (docs/architecture.md, a cancellation covers later faults).
     pub(crate) fn truncate_holds(&mut self, at: SimTime) {
         for sample in self.pending.values_mut() {
             if sample.sampled_at < at && sample.finalized_at > at {

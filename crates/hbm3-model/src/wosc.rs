@@ -62,7 +62,7 @@ impl WoscState {
             self.result = (Some(false), None);
         }
     }
-    /// HBM_RESET while running. Section 13.5.3 (REF:13933) makes HBM_RESET
+    /// HBM_RESET while running. Section 13.5.3 makes HBM_RESET
     /// equivalent to RESET_n, but section 6.10.1 names only RESET_n and
     /// WRST_n for the oscillator: the run's result is unknown (project
     /// contract), not invalid and not continued.

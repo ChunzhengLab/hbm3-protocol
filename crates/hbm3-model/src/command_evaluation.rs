@@ -155,7 +155,7 @@ impl Simulator {
                 &mut out,
                 S::Unsupported,
                 "command coverage",
-                "SPEC sections 2,4.5",
+                "docs/standards-and-limits.md and docs/architecture.md",
                 None,
                 reason,
                 vec![],
@@ -188,7 +188,7 @@ impl Simulator {
                 &mut decision,
                 S::NeedsAction,
                 "session frontier",
-                "SPEC section 10; host policy",
+                "docs/architecture.md; host policy",
                 None,
                 "session is stopped or paused",
                 vec![],
@@ -199,7 +199,7 @@ impl Simulator {
                 &mut decision,
                 S::NeedsAction,
                 "command identity",
-                "SPEC sections 4.2,9; input contract",
+                "docs/architecture.md and docs/profiles-and-adaptation.md; input contract",
                 None,
                 "empty or duplicate command ID",
                 vec![],
@@ -210,7 +210,7 @@ impl Simulator {
                 &mut decision,
                 S::NeedsAction,
                 "input frontier",
-                "SPEC section 9; one batch per timestamp",
+                "docs/profiles-and-adaptation.md; one batch per timestamp",
                 None,
                 "closed or already queued input timestamp",
                 vec![],
@@ -251,7 +251,7 @@ impl Simulator {
                     out,
                     S::Indeterminate,
                     "pending input before control",
-                    "SPEC sections 9/10; query does not execute queued inputs",
+                    "docs/profiles-and-adaptation.md and docs/architecture.md; query does not execute queued inputs",
                     None,
                     format!("queued input {id} at {time} may change the control view"),
                     vec![
@@ -976,7 +976,7 @@ impl Simulator {
                             S::Indeterminate
                         },
                         "future bank state",
-                        "SPEC section 4.2; JESD238B.01 Table 33",
+                        "docs/architecture.md; JESD238B.01 Table 33",
                         None,
                         "auto precharge depends on unconfirmed or failed evidence",
                         vec![Cause::Fact(reference)],
@@ -1041,13 +1041,13 @@ impl Simulator {
         // Perceived RNOP changes effects, not the received opcode's edge rule.
         let received = issued.received_command.as_ref().unwrap_or(&issued.command);
         let grid = self.command_grid(received);
-        // A stopped CK carries no edge to register any command (SPEC section 6).
+        // A stopped CK carries no edge to register any command (docs/architecture.md).
         if !self.clock_edges.running_at(issued.start) {
             gate(
                 out,
                 S::NeedsAction,
                 "CK running",
-                "JESD238B.01 sections 6.3.4.1/6.3.4.2; SPEC section 6 clock epochs",
+                "JESD238B.01 sections 6.3.4.1/6.3.4.2; docs/architecture.md clock epochs",
                 None,
                 "CK stopped: restart it before issuing commands",
                 vec![Cause::Fact(self.lifecycle.configuration_origin())],
@@ -1236,7 +1236,7 @@ impl Simulator {
                     out,
                     S::Indeterminate,
                     "auto precharge across a CK stop",
-                    "JESD238B.01 Table 93 notes 7/19; design decision #6",
+                    "JESD238B.01 Table 93 notes 7/19;",
                     None,
                     format!(
                         "{bank:?}: the CK stop cut its MR4 RAS count short; completion certain only {}",
@@ -1710,7 +1710,7 @@ impl Simulator {
                         out,
                         S::Indeterminate,
                         "queued command dependency",
-                        "SPEC sections 4.2,4.4,4.5; unaccepted input is not a fact",
+                        "docs/architecture.md; unaccepted input is not a fact",
                         None,
                         "relevant queued command has not committed",
                         vec![

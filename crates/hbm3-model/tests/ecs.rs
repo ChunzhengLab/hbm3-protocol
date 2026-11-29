@@ -1067,7 +1067,7 @@ fn ended_or_cancelled_sre_cannot_supply_a_later_ecs_result() {
 }
 #[test]
 fn table57_log_overwrite_priority_all_sixteen_cells() {
-    // Table 57 (REF:6480–6508), transcribed by hand; rows previous log,
+    // Table 57, transcribed by hand; rows previous log,
     // columns current error. ERRTH 0 lets every CEs qualify for logging, so
     // the threshold filter is not what is being observed.
     #[derive(Clone, Copy, PartialEq, Debug)]

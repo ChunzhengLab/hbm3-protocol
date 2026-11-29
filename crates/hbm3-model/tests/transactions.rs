@@ -392,7 +392,7 @@ fn state_requirements_use_activation_reference_not_first_encoding_edge() {
 
 #[test]
 fn rejected_new_commands_preserve_evidence_for_an_already_accepted_write() {
-    // SPEC sections 8/10: data is evidence for an earlier accepted operation,
+    // docs/architecture.md: data is evidence for an earlier accepted operation,
     // not a proposed effect of the unrelated new command. A host stop may
     // leave its deadline pending; it must not erase already received evidence.
     for policy in [

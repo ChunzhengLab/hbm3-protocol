@@ -384,9 +384,9 @@ fn bank_groups_are_always_effective_without_a_mode_register_enable() {
 }
 #[test]
 fn ma4_and_test_mode_are_unsupported_without_committing_registers() {
-    // Table 10 note 1 REF:1149 (MA4 must be 0) and REF:1171 (TM is a vendor
+    // Table 10 note 1 (MA4 must be 0) and (TM is a vendor
     // test mode with no functional definition): neither is executed as a
-    // normal register write (project contract, JEDEC-REVIEW R.1).
+    // normal register write (project contract, docs/standards-and-limits.md).
     let decide = |s: &Simulator, address: u8, value: u8| {
         s.evaluate(
             SimTime(10 * CK),
@@ -419,7 +419,7 @@ fn ma4_and_test_mode_are_unsupported_without_committing_registers() {
 }
 #[test]
 fn mr13_is_rfu_zero_programs_and_any_one_is_reserved() {
-    // Table 25 (REF:1697-1708): MR13 OP[7:0] RFU. A zero MRS is accepted
+    // Table 25: MR13 OP[7:0] RFU. A zero MRS is accepted
     // with no effect; a one in any RFU bit is refused atomically. MR14/15
     // (Tables 26/27): every VREF code is legal, only OP7/OP0 must be zero.
     let mut s = Simulator::new(config().validate().unwrap());

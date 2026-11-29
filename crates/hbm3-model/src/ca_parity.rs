@@ -68,7 +68,7 @@ pub struct CaParity {
     #[serde(default)]
     monitor_only: bool,
     /// AWORD MISR modes re-enable the AWORD buffers and keep the parity
-    /// logic active in power-down/self refresh (section 6.8.2 h, REF:6054).
+    /// logic active in power-down/self refresh (section 6.8.2 h).
     #[serde(default)]
     aword_loopback: bool,
 }
@@ -445,7 +445,7 @@ impl CaParity {
         })
     }
     /// Mission invalidation (destructive wrapper work) runs after all
-    /// same-time mission work (SPEC section 6): a pulse that has started, at
+    /// same-time mission work (docs/architecture.md): a pulse that has started, at
     /// or before `at`, is delivered whole; pulses not yet started are
     /// cancelled. No zero-width pulse arises.
     pub(crate) fn cancel(&mut self, at: SimTime) -> Result<Option<CaParityReport>> {

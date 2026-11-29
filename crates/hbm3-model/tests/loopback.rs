@@ -301,10 +301,10 @@ fn read_data(obs: &[Observation]) -> Vec<Beat> {
 
 #[test]
 fn dword_figure68_zero_input_checkpoints_and_wdr_result() {
-    // Figure 68 L5912–5920 is Galois: FF0 feeds the indicated XORs,
-    // others move toward bit 0. §6.8.1.2 L5966–5974 gives taps 39,37,20,18.
+    // Figure 68 is Galois: FF0 feeds the indicated XORs,
+    // others move toward bit 0. §6.8.1.2 gives taps 39,37,20,18.
     // AAAAAAAAAA even -> 5555555555; odd -> 2AAAAAAAAA xor A000140000
-    // = 8AAABEAAAA. One BL8 WRITE is TWO four-UI groups (L5898/L6092).
+    // = 8AAABEAAAA. One BL8 WRITE is TWO four-UI groups.
     let mut c = Core::fresh();
     c.dword(3, false);
     assert_word(c.s.loopback().dword[0], 0xaaaaaaaaaa, MASK40);
@@ -346,9 +346,9 @@ fn dword_figure68_zero_input_checkpoints_and_wdr_result() {
 
 #[test]
 fn aword_figure68_checkpoints_and_first_cycle_filter() {
-    // §6.8.1.1 L5956–5962: x38+x6+x5+x+1 -> XORs at 37,5,4,0.
+    // §6.8.1.1: x38+x6+x5+x+1 -> XORs at 37,5,4,0.
     // 2AAAAAAAAA >>1 =1555555555; then 0AAAAAAAAA xor2000000031
-    // =2AAAAAAA9B. §6.8.2(n) L6074–6082: exactly the first CK is filtered.
+    // =2AAAAAAA9B. §6.8.2(n): exactly the first CK is filtered.
     let mut c = Core::fresh();
     c.aword(3);
     c.cycle(vec![Logic::One; 19], vec![Logic::One; 19]);
@@ -361,7 +361,7 @@ fn aword_figure68_checkpoints_and_first_cycle_filter() {
 
 #[test]
 fn table116_seed_roundtrip_lsb_first_and_shift_leaves_unknown() {
-    // Table 116 L14253–14505, ascending WDR bits: ECC0 Q3..Q0,
+    // Table 116, ascending WDR bits: ECC0 Q3..Q0,
     // DQ0 Q3..Q0 ... DQ7, DBI0, then bytes1/2/3 and DWORD1.
     let seeds = [
         0x8123456789,
@@ -382,12 +382,12 @@ fn table116_seed_roundtrip_lsb_first_and_shift_leaves_unknown() {
         assert_word(*w, v, MASK40);
     }
     assert_eq!(c.capture(320, Logic::One), input);
-    assert_eq!(c.capture(320, Logic::Zero), vec![Logic::X; 320]); // §13.5.7 L14235.
+    assert_eq!(c.capture(320, Logic::Zero), vec![Logic::X; 320]); // §13.5.7.
 }
 
 #[test]
 fn table117_aword_register_layout_readonly_wsi_and_recapture_unknown() {
-    // Table 117 L14533–14736: 37 R1_R, 31 R0_R, 16 ARFU_F,
+    // Table 117: 37 R1_R, 31 R0_R, 16 ARFU_F,
     // 15 C7_R, 0 C0_F. Literal positions, not the model encoder.
     let mut c = Core::fresh();
     c.aword(2);
@@ -406,12 +406,12 @@ fn table117_aword_register_layout_readonly_wsi_and_recapture_unknown() {
     let mut other = c.fork();
     assert_eq!(c.capture(38, Logic::Zero), expected);
     assert_eq!(other.capture(38, Logic::One), expected);
-    assert_eq!(c.capture(38, Logic::One), vec![Logic::X; 38]); // §13.5.8 L14513.
+    assert_eq!(c.capture(38, Logic::One), vec![Logic::X; 38]); // §13.5.8.
 }
 
 #[test]
 fn preset_reads_alternate_raw_lanes_and_writes_do_not_change_it() {
-    // Table 19 L1464–1471 and §6.8.2(i) L6050–6054.
+    // Table 19 and §6.8.2(i).
     let mut c = Core::fresh();
     c.dword(0, false);
     c.write(0, &zero_data(), None);
@@ -444,8 +444,8 @@ fn preset_reads_alternate_raw_lanes_and_writes_do_not_change_it() {
 
 #[test]
 fn register_storage_second_half_all_and_unspecified() {
-    // Table 19 note 2 L1494: implementations may retain four or eight UI.
-    // With no declaration SPEC preserves only bits agreeing in both readings.
+    // Table 19 note 2: implementations may retain four or eight UI.
+    // With no declaration project preserves only bits agreeing in both readings.
     let data = std::array::from_fn(|i| {
         sample(
             if i < 4 { 0x12345678 } else { 0x12345679 },
@@ -484,7 +484,7 @@ fn register_storage_second_half_all_and_unspecified() {
 
 #[test]
 fn lfsr_reads_current_two_groups_then_advances() {
-    // §6.8.6 L6206–6228 / Table 19: two groups of the hand-calculated
+    // §6.8.6 / Table 19: two groups of the hand-calculated
     // AAAAAAAAAA and 5555555555, leaving 8AAABEAAAA after the BL8 read.
     let mut c = Core::fresh();
     c.dword(1, false);
@@ -504,7 +504,7 @@ fn lfsr_reads_current_two_groups_then_advances() {
 
 #[test]
 fn dword_compare_sticky_layout_and_op1_read_mux() {
-    // Tables 116/123 L15380–15446: ECC0 bit0, DQ0 bit1, DBI0 bit9;
+    // Tables 116/123: ECC0 bit0, DQ0 bit1, DBI0 bit9;
     // DWORD1 starts at bit59. Compare a matching preset and next state,
     // except ECC0/DQ0/DBI0 in the first UI; only those sticky bits become1.
     let mut c = Core::fresh();
@@ -530,7 +530,7 @@ fn dword_compare_sticky_layout_and_op1_read_mux() {
     c.port(update(false));
     c.write(0, &zero_data(), None);
     assert_word(c.s.loopback().dword_sticky[0], 0x203, 0x3ff);
-    c.mrs(7, 0x23); // OP1=1: sticky read; Table19 writes ignored (design decision #22).
+    c.mrs(7, 0x23); // OP1=1: sticky read; Table19 writes ignored.
     let before = c.s.loopback().dword;
     c.write(0, &[sample(u32::MAX, 3, 15, 3); 8], None);
     assert_eq!(c.s.loopback().dword, before);
@@ -557,8 +557,8 @@ fn dword_compare_sticky_layout_and_op1_read_mux() {
 
 #[test]
 fn table123_aword_sticky_position_and_preset_domains() {
-    // Table123 L15264–15380: R0 sticky is bit55, C0 is bit40.
-    // §13.5.14 L15240: preset clears only its domain, other domain undefined.
+    // Table123: R0 sticky is bit55, C0 is bit40.
+    // §13.5.14: preset clears only its domain, other domain undefined.
     let mut c = Core::fresh();
     c.aword(1);
     c.zeros();
@@ -583,7 +583,7 @@ fn table123_aword_sticky_position_and_preset_domains() {
 
 #[test]
 fn missing_write_beat_makes_misr_unknown() {
-    // §6.8.2(o) L6090: all valid data UI contribute. Missing input cannot
+    // §6.8.2(o): all valid data UI contribute. Missing input cannot
     // be invented as zero. Continue policy is a project diagnostic facility.
     let mut config = cfg(Some("SecondHalf"));
     config.transfer_failure_policy = TransferFailurePolicy::InvalidateBeatAndContinue;
@@ -596,7 +596,7 @@ fn missing_write_beat_makes_misr_unknown() {
 
 #[test]
 fn disabled_wdbi_supplies_zero_instead_of_raw_pin_value() {
-    // §6.8.2(f) L6034: WDBI disabled means internal DBI write data zero.
+    // §6.8.2(f): WDBI disabled means internal DBI write data zero.
     let mut c = Core::fresh();
     c.mrs(0, 1);
     c.mrs(7, 0x11);
@@ -610,8 +610,8 @@ fn disabled_wdbi_supplies_zero_instead_of_raw_pin_value() {
 
 #[test]
 fn power_down_allows_plain_reads_writes_but_not_act() {
-    // §6.8.2(c) L5998–6000 permits RD/WR without an active row.
-    // Auto-precharge has no specified loopback meaning (SPEC scope).
+    // §6.8.2(c) permits RD/WR without an active row.
+    // Auto-precharge has no specified loopback meaning (project scope).
     let mut config = cfg(Some("SecondHalf"));
     config.features.push("auto_precharge".into());
     config.auto_precharge = Some(AutoPrechargeConfig {
@@ -637,7 +637,7 @@ fn power_down_allows_plain_reads_writes_but_not_act() {
 
 #[test]
 fn power_down_loopback_rda_is_unsupported() {
-    // §6.8.2(c) L5998–6000 lists RD/WR only. SPEC §2 explicitly
+    // §6.8.2(c) lists RD/WR only. docs/standards-and-limits.md explicitly
     // leaves RDA/WRA Unsupported, rather than a timing/action prerequisite.
     let mut config = cfg(Some("SecondHalf"));
     config.features.push("auto_precharge".into());
@@ -661,7 +661,7 @@ fn power_down_loopback_rda_is_unsupported() {
 
 #[test]
 fn aword_entry_requires_low_power_and_excludes_dword() {
-    // §6.8.2(a,b) L5980–5988. No Ready loophole into AWORD mode.
+    // §6.8.2(a,b). No Ready loophole into AWORD mode.
     let mut c = Core::fresh();
     c.load(0x0d);
     c.shift(&bits(4, 8));
@@ -689,7 +689,7 @@ fn aword_entry_requires_low_power_and_excludes_dword() {
 
 #[test]
 fn tcmisr_before_boundary_is_unknown_at_and_after_are_defined() {
-    // §13.5.10 L14795–14797/Table134 tCMISR: configuration valid after delay.
+    // §13.5.10/Table134 tCMISR: configuration valid after delay.
     for delta in [-1i64, 0, 1] {
         let mut c = Core::fresh();
         c.aword(2);
@@ -713,7 +713,7 @@ fn tcmisr_before_boundary_is_unknown_at_and_after_are_defined() {
 
 #[test]
 fn tsmisr_capture_boundaries_for_both_registers() {
-    // §§13.5.7/8 L14245/L14521 and Table134 note11: last data capture
+    // §§13.5.7/8 and Table134 note11: last data capture
     // to CaptureWR, not ShiftWR or the confirmation of a physical hold.
     for aword in [true, false] {
         let mut config = cfg(Some("SecondHalf"));
@@ -775,9 +775,9 @@ fn tsmisr_capture_boundaries_for_both_registers() {
 
 #[test]
 fn wrapper_reset_disables_aword_both_resets_forget_misrs() {
-    // §13.3.4 L12804–12814: WRST_n specifically clears AWORD enable.
-    // RESET_n alone supplies no WRST_n event (SPEC §2); neither reset
-    // supplies a known MISR seed (SPEC §2 conservative unknown state).
+    // §13.3.4: WRST_n specifically clears AWORD enable.
+    // RESET_n alone supplies no WRST_n event (docs/standards-and-limits.md); neither reset
+    // supplies a known MISR seed (docs/standards-and-limits.md conservative unknown state).
     for wrapper in [true, false] {
         let mut c = Core::fresh();
         c.aword(2);
@@ -802,8 +802,8 @@ fn wrapper_reset_disables_aword_both_resets_forget_misrs() {
 
 #[test]
 fn memory_is_preserved_in_self_refresh_and_unknown_otherwise() {
-    // Table133 note1 L16142: *operating* loopback may lose array content
-    // unless in self refresh. SPEC conservatively invalidates outside SR.
+    // Table133 note1: *operating* loopback may lose array content
+    // unless in self refresh. project conservatively invalidates outside SR.
     for sr in [false, true] {
         let mut c = Core::fresh();
         c.send(
@@ -913,7 +913,7 @@ impl Wire {
 }
 #[test]
 fn physical_aword_r0_repair_routes_r4_to_the_same_misr_bit() {
-    // §6.8.2(e) L6026: MISR follows logical signals after lane repair.
+    // §6.8.2(e): MISR follows logical signals after lane repair.
     // Table46 row chain: physicalR4 -> logicalR0, ... RA -> R9.
     // Table124 row nibble[23:20]=0 repairsR0; other nine nibblesF.
     // Table117: R0 rise bit31, hence 1555555555 xor0080000000
@@ -1100,10 +1100,10 @@ fn physical_aword_r0_repair_routes_r4_to_the_same_misr_bit() {
 
 #[test]
 fn table116_raw_ui_lanes_land_in_literal_wdr_positions() {
-    // Table116 L14253–14505. Four distinct UI select DQ0/Q0 (bit7),
+    // Table116. Four distinct UI select DQ0/Q0 (bit7),
     // DQ7/Q1 (34), DQ16/Q2 (byte2 bit5), DQ31/Q3 (byte3 bit32).
     // ECC/SEV heads occupy 3..0, DBI occupies39..36 in EACH byte.
-    // Raw DBI=1 does not invert DQ (§6.8.2 f L6030–6044).
+    // Raw DBI=1 does not invert DQ (§6.8.2 f).
     let group = [
         sample(1, 2, 8, 0),
         sample(0x80, 0, 4, 1),
@@ -1132,7 +1132,7 @@ fn table116_raw_ui_lanes_land_in_literal_wdr_positions() {
 
 #[test]
 fn declaring_loopback_without_capar_preserves_ordinary_cnop() {
-    // Table133 first group L16120–16130: accessing MISR registers has
+    // Table133 first group: accessing MISR registers has
     // no interaction with mission mode; mere feature declaration must not
     // change the normal eight C[7:0] lanes (Table31). Table117's ARFU is
     // an additional AWORD loopback input, not a ninth column-command bit.
@@ -1199,7 +1199,7 @@ fn wrapper_config() -> Config {
     c
 }
 fn prepare_modes(c: &mut Core, mr0: u8, mr7: u8) {
-    // Table122 L15118–15225: MRn occupies bits8n+7:8n, LSB first.
+    // Table122: MRn occupies bits8n+7:8n, LSB first.
     // Tables12–16: synthetic WL4, RL6, WR10, RAS20, RTP4; Table17
     // driver settings12h. Remaining unsupported vendor/RFU bits are zero.
     // This is a literal host image, not an image obtained from the model.
@@ -1217,8 +1217,8 @@ fn prepare_modes(c: &mut Core, mr0: u8, mr7: u8) {
 
 #[test]
 fn wrapper_mr7_update_obeys_aword_dword_exclusion_atomically() {
-    // §6.8.2(a) L5980–5982 forbids simultaneous AWORD/DWORD modes;
-    // §13.5.13 L15105–15111 makes the WDR update simultaneous for all MRs.
+    // §6.8.2(a) forbids simultaneous AWORD/DWORD modes;
+    // §13.5.13 makes the WDR update simultaneous for all MRs.
     let mut c = Core::new(wrapper_config());
     c.aword(3);
     let mut allowed = c.fork();
@@ -1248,8 +1248,8 @@ fn wrapper_mr7_update_obeys_aword_dword_exclusion_atomically() {
 
 #[test]
 fn aword_disables_normalized_decode_until_wrapper_disable() {
-    // §6.8.2(d) L6022–6024 disables command decode, including commands
-    // that would otherwise exit low power. §6.8.2(b) step5 L5988 orders
+    // §6.8.2(d) disables command decode, including commands
+    // that would otherwise exit low power. §6.8.2(b) step5 orders
     // AWORD disable BEFORE PDX/SRX. Test both low-power entry states.
     for sr in [false, true] {
         let mut c = Core::fresh();
@@ -1310,9 +1310,9 @@ fn aword_disables_normalized_decode_until_wrapper_disable() {
 
 #[test]
 fn lfsr_progress_and_tsmisr_are_tied_to_completed_four_ui_groups() {
-    // §6.8.6 L6208 and §13.5.7 L14239: current LFSR state supplies Q0–Q3.
+    // §6.8.6 and §13.5.7: current LFSR state supplies Q0–Q3.
     // Figure68 hand calculation: AAAAAAAAAA ->5555555555 ->8AAABEAAAA.
-    // §13.5.7 L14243/Table134 note11 + SPEC: tSMISR starts when each
+    // §13.5.7/Table134 note11 + project contract: tSMISR starts when each
     // four-UI output group completes, not when UI0 schedules the burst.
     const DELAY: u64 = NS / 8;
     let mut config = cfg(Some("SecondHalf"));
@@ -1389,9 +1389,9 @@ fn lfsr_progress_and_tsmisr_are_tied_to_completed_four_ui_groups() {
 }
 
 fn check_missing_write_modes(cases: &[(u8, bool)]) {
-    // Table19 L1464–1494 ignores writes in Preset/LFSR or whenever OP1=1.
+    // Table19 ignores writes in Preset/LFSR or whenever OP1=1.
     // Register/MISR/Compare need their UI evidence; a missing beat must not
-    // invent data. §6.8.7 L6238 makes an already-set sticky bit persistent.
+    // invent data. §6.8.7 makes an already-set sticky bit persistent.
     for &(mode, mux) in cases {
         let mut config = cfg(Some("SecondHalf"));
         config.transfer_failure_policy = TransferFailurePolicy::InvalidateBeatAndContinue;
@@ -1493,8 +1493,8 @@ fn initializing_loopback_host() -> Core {
 
 #[test]
 fn initialization_aword_is_explicitly_unsupported_after_tinit3() {
-    // §6.8.2(a–c) L5980/L5986/L5988/L6002 admits initialization training,
-    // but conflicts on tINIT3 vs tINIT4. SPEC §2 currently excludes BOTH
+    // §6.8.2(a–c) admits initialization training,
+    // but conflicts on tINIT3 vs tINIT4. docs/standards-and-limits.md currently excludes BOTH
     // initialization loopback paths: Unsupported is a project scope limit,
     // not a claim that JEDEC prohibits these operations.
     let base = initializing_loopback_host();
@@ -1513,10 +1513,10 @@ fn initialization_aword_is_explicitly_unsupported_after_tinit3() {
 
 #[test]
 fn initialization_dword_is_explicitly_unsupported_after_tinit3() {
-    // §6.8.2(c) L6002–6012 describes this training sequence; SPEC §2
+    // §6.8.2(c) describes this training sequence; docs/standards-and-limits.md
     // excludes its data path. This is a support limit, not a JEDEC ban.
     let mut base = initializing_loopback_host();
-    // L6004: start CK with PDE/CNOP before the wrapper DWORD setup.
+    // start CK with PDE/CNOP before the wrapper DWORD setup.
     base.send(
         base.t + NS,
         Command::Initialize {
@@ -1530,7 +1530,7 @@ fn initialization_dword_is_explicitly_unsupported_after_tinit3() {
         },
     );
     base.wait(base.t + 12 * NS);
-    // L6002 uses the wrapper, not CA MRS, to set MR7 before tINIT5.
+    // uses the wrapper, not CA MRS, to set MR7 before tINIT5.
     // Register programming is distinct from the unsupported READ/WRITE path.
     prepare_modes(&mut base, 3, 1);
     base.port(update(false));
@@ -1566,7 +1566,7 @@ fn parity_wrapper_config() -> Config {
 
 #[test]
 fn aword_with_ca_parity_enabled_first_is_accepted() {
-    // §6.8.2(h) REF:6054: the parity evaluation stays active in the AWORD
+    // §6.8.2(h): the parity evaluation stays active in the AWORD
     // MISR modes when MR0 enables it (formerly an Unsupported support
     // limit; the pin-level check is in tests/pin_loopback.rs).
     let mut base = Core::new(parity_wrapper_config());
@@ -1601,9 +1601,9 @@ fn wrapper_may_enable_capar_while_aword_is_enabled() {
 
 #[test]
 fn missing_final_write_ui_cannot_leave_register_misr_fully_known() {
-    // Table19 note2 L1494: WDR contains the LAST four UI; §6.8.2(o)
-    // L6090 includes every valid UI. Without UI7, the previous complete
-    // group is not evidence for the missing second-half data. SPEC §2
+    // Table19 note2: WDR contains the LAST four UI; §6.8.2(o)
+    // includes every valid UI. Without UI7, the previous complete
+    // group is not evidence for the missing second-half data. docs/standards-and-limits.md
     // uses unknown MISR data under the synthetic continue-on-failure policy.
     let mut config = cfg(Some("SecondHalf"));
     config.transfer_failure_policy = TransferFailurePolicy::InvalidateBeatAndContinue;
@@ -1688,7 +1688,7 @@ fn tccdr_applies_to_array_reads_but_not_to_dword_loopback_reads() {
     assert!(!violated(&s, first + 4 * NS, read(1)));
 }
 
-/// Section 6.8.2 h (REF:6054): in DWORD Register, MISR and LFSR Compare
+/// Section 6.8.2 h: in DWORD Register, MISR and LFSR Compare
 /// modes the WRITE parity logic stays active over the received lanes; in
 /// Preset and LFSR modes the write data is ignored (Table 19) and the
 /// result is not defined (X). WPAR on, PL 0, WDBI off, MD off: the parity

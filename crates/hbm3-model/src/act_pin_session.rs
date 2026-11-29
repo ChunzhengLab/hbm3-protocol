@@ -78,7 +78,7 @@ pub struct ActPinSession {
     next_id: u64,
     stopped: bool,
     confirmed_until: Option<SimTime>,
-    /// Pin work of the session on the shared kernel (SPEC section 6): drive
+    /// Pin work of the session on the shared kernel (docs/architecture.md): drive
     /// batches and the per-timestamp region stages.
     kernel: crate::sim::Kernel<PinWork>,
     /// Data carried between the region stages of the current timestamp.
@@ -483,7 +483,7 @@ impl ActPinSession {
                 ("APAR".into(), Direction::Input),
             ]);
             // ARFU and APAR must be valid with every command (Tables 30/31
-            // note 2; REF:1991) whether or not CA parity is supported.
+            // note 2) whether or not CA parity is supported.
             // ARFU is also an AWORD MISR lane (Table 117).
             lanes.extend(["ARFU".into(), "APAR".into()]);
         }
@@ -1004,7 +1004,7 @@ impl ActPinSession {
             }
             let report: crate::ieee1500::PortReport =
                 serde_json::from_str(&observation.detail).map_err(|e| e.to_string())?;
-            // Section 6.8.2 b (REF:5988 steps 2-5): the AWORD MISR modes are
+            // Section 6.8.2 b (steps 2-5): the AWORD MISR modes are
             // entered and left with CK stopped (CK_t LOW, CK_c HIGH) and R0
             // LOW. Checked at the UpdateWR that flips Enable, on the levels
             // the mission receivers held up to it; an asynchronous WRST_n
@@ -1083,7 +1083,7 @@ impl ActPinSession {
                         observation.at.checked_add(SimDuration(delay))?
                     };
                     // The host has put its AWORD/DWORD drivers into High-Z
-                    // before loading EXTEST_TX (REF:13233).
+                    // before loading EXTEST_TX.
                     // A release confirmed after the UpdateWIR edge was
                     // still a host driver at that edge.
                     if !rx && self.boundary_tx.is_none() {
@@ -1606,7 +1606,7 @@ impl ActPinSession {
         result
     }
     /// One timestamp of pin input enters the kernel as a Drive event; the
-    /// pipeline then runs as region stages (SPEC section 6): Resolve, Sample,
+    /// pipeline then runs as region stages (docs/architecture.md): Resolve, Sample,
     /// Evaluate, Commit and Audit at the same time and delta.
     fn apply(&mut self, at: SimTime, input: BufferedPinInput) -> Result<()> {
         if self.stopped {
@@ -1837,7 +1837,7 @@ impl ActPinSession {
         if self.buffers_off_at.is_some_and(|off| at >= off) {
             physical_drives.retain(|d| crate::pin_stack::SHARED_PINS.contains(&d.pin.as_str()));
         }
-        // Section 13.5.2 (REF:13233-13235): under EXTEST_TX every AWORD and
+        // Section 13.5.2: under EXTEST_TX every AWORD and
         // DWORD bump is a device output; a host driver on one contends.
         if self.boundary_tx.is_some() {
             self.check_extest_tx_bumps(physical_drives.iter().map(|d| (&d.pin, d.value)))?;
@@ -2016,7 +2016,7 @@ impl ActPinSession {
         // edge sampled is still an input violation while the receivers are
         // enabled (mission mode; in low power only R0, Tables 40/41). A
         // sampled one faults its sample instead. Before mission mode (reset,
-        // initialization) the monitor is not applied (SPEC: not covered).
+        // initialization) the monitor is not applied (project contract: not covered).
         let ck = self.core.config().raw().ck_period_fs;
         let low_power = self
             .power
@@ -2530,8 +2530,8 @@ impl ActPinSession {
                 }
                 self.advance_power_outputs(frame.at)?;
                 let ck = self.core.config().raw().ck_period_fs;
-                // DWORD loopback in PD/SR after tCPDED (section 6.8.2 c,
-                // REF:5998-6000): the column bus stays live, the row bus
+                // DWORD loopback in PD/SR after tCPDED (section 6.8.2 c):
+                // the column bus stays live, the row bus
                 // carries only R0 static LOW until PDX/SRX.
                 let mut loopback_frame = false;
                 if let Some(power) = &self.power {
@@ -2690,7 +2690,7 @@ impl ActPinSession {
                     {
                         self.pending_mrs = Some(column_frame.at);
                     }
-                    // DWORD loopback: RNOP with R0 = LOW (REF:6000 step 5).
+                    // DWORD loopback: RNOP with R0 = LOW (step 5).
                     if self.pending_mrs.is_some()
                         && !frame.lanes.iter().enumerate().all(|(i, l)| {
                             l.value.is_some()
@@ -3115,7 +3115,7 @@ impl ActPinSession {
                                     && self.read_config.is_some()
                                 {
                                     // SRX resets the READ DBIac state of both
-                                    // PCs (section 6.2.1.1, REF:1951).
+                                    // PCs (section 6.2.1.1).
                                     for pc in 0..2 {
                                         self.output_queue
                                             .entry(observation.at)
@@ -3503,7 +3503,7 @@ fn clock_monitor(config: &ValidatedConfig) -> Result<crate::clock_monitor::Clock
             .collect(),
     )
 }
-/// EXTEST_TX outputs (section 13.5.2, REF:13257-13263): the bumps follow
+/// EXTEST_TX outputs (section 13.5.2): the bumps follow
 /// the WBR shift stage and each ShiftWR's value is stable tOVEXT after its
 /// WRCK rising edge. `stable` is the last folded value (X when TX starts);
 /// `pending` holds `(shift, valid, value)` not yet settled, in shift order.

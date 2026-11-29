@@ -602,7 +602,7 @@ fn cnop_falling_edge_allows_valid_low_bits_during_entry_exit_and_recovery() {
     }
 }
 
-/// Section 6.1 (REF:1798): the WDQS divider is initialized to its
+/// Section 6.1: the WDQS divider is initialized to its
 /// predefined state after power-down or self-refresh exit. One WDQS1 rising
 /// edge before PDE flips PC1's divider (predefined 1); it stays flipped
 /// through the low-power state and is 1 again once PDX/SRX registers. PC0

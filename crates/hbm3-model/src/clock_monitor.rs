@@ -1,4 +1,4 @@
-//! CK monitor with clock epochs (SPEC section 6, "时间经过与有效边沿"). An
+//! CK monitor with clock epochs (docs/architecture.md, "时间经过与有效边沿"). An
 //! epoch is one run of valid CK with fixed period and phase; phase is checked
 //! against the epoch's first rising edge, not against time zero. While CK is
 //! required every half-cycle must carry its edge. After a low-power entry has
@@ -142,7 +142,7 @@ impl ClockMonitor {
                 ClockFaultKind::FrequencyChange => {
                     "JESD238B.01 sections 6.3.4.2, 6.5; profile clock_epochs".into()
                 }
-                _ => "JESD238B.01 section 6.1; Table 93 tCK; SPEC clock epoch contract".into(),
+                _ => "JESD238B.01 section 6.1; Table 93 tCK; project clock epoch contract".into(),
             },
         };
         let message = fault.message();

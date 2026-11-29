@@ -305,7 +305,7 @@ fn channel_id_cancels_pending_write_preserves_receipt_history_and_marks_data_unk
         .unwrap();
     }
     // Strictly before beat 4's deadline at 105 CK: a same-time wrapper update
-    // would follow the missing-beat audit (SPEC section 6 same-time policy).
+    // would follow the missing-beat audit (docs/standards-and-limits.md same-time policy).
     issue(
         &mut s,
         UPDATE,

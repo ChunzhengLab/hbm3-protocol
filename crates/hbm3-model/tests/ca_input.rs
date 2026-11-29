@@ -1,4 +1,4 @@
-//! Table 92 command/address input timings (REF:10169–10201) as profile
+//! Table 92 command/address input timings as profile
 //! parameters of the pin path: tIS/tIH bound each CA sample and tCIPW the
 //! narrowest CA level. Values are synthetic. The pin file header or the
 //! constructor may restate tIS/tIH but never override them.
@@ -58,7 +58,7 @@ fn ca_input_values_are_validated_against_the_ck_grid() {
 }
 
 mod window {
-    //! tIS/tIH at ±1 fs on every kind of CA sample (REF:10169–10185): a
+    //! tIS/tIH at ±1 fs on every kind of CA sample: a
     //! level change exactly tIS before or tIH after the edge is in time, one
     //! fs closer is not. R5/C5 are don't-care bits of RNOP/CNOP (Tables
     //! 30/31), so only the timing of the change matters.

@@ -1,4 +1,4 @@
-//! Generated command combinations (SPEC §13.1). Fixed seeds drive the real
+//! Generated command combinations (project acceptance property). Fixed seeds drive the real
 //! Simulator with ACT/READ/WRITE/RDA/WRA/PRE/PDE/PDX/MRS sequences on two PCs.
 //!
 //! Expectations never come from the plan compiler or the checker:
@@ -1412,7 +1412,7 @@ fn shrinker_reduces_to_a_minimal_counterexample() {
 }
 
 // ---------------------------------------------------------------------------
-// Stack (SPEC 4.7): channels share no timing and no state. Each channel of a
+// Stack (docs/architecture.md): channels share no timing and no state. Each channel of a
 // stack must behave exactly like the same sequence on a lone Simulator, also
 // on a different CK, whichever channel index (and so processing order) it has.
 

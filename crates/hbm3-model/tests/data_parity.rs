@@ -847,7 +847,7 @@ fn read_parity_values(s: &mut Simulator) -> Vec<Logic> {
 }
 #[test]
 fn write_to_read_turnaround_resets_read_dbi_history_of_its_own_pc_only() {
-    // Section 6.2.1.1 REF:1949–1953: a write-to-read turnaround resets the
+    // Section 6.2.1.1: a write-to-read turnaround resets the
     // DBIac state; the project scopes it per PC (each PC has its own data
     // bus). A WRITE on PC1 leaves PC0's READ history in place.
     let other = BankKey { pc: 1, ..bank() };
@@ -931,7 +931,7 @@ fn write_to_read_turnaround_resets_read_dbi_history_of_its_own_pc_only() {
 }
 #[test]
 fn self_refresh_exit_resets_read_dbi_history() {
-    // Section 6.2.1.1 REF:1951: SRX resets the internal DBIac state to LOW;
+    // Section 6.2.1.1: SRX resets the internal DBIac state to LOW;
     // without the reset the second READ would continue the first one's
     // history. Observed through the READ parity the core produces.
     let mut c = config(4);

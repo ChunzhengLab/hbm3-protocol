@@ -2,7 +2,7 @@
 //! ref/hbm3/JESD238B.01-HBM3.md, Tables 10–27 and 55.
 //!
 //! §5: no default states except where explicitly noted; a listed encoding is
-//! not itself a reset default. SPEC.md's MODE_REGISTER_DUMP_SET paragraph maps
+//! not itself a reset default. the project's MODE_REGISTER_DUMP_SET contract maps
 //! RFU/unmodeled vendor fields to X (including RFU entries printed as zero).
 //! Expected strings below are OP7..OP0, as printed in the tables. They do not
 //! come from register implementation masks or the synthetic profile's values.
@@ -189,7 +189,7 @@ reset_default_test!(mr3_has_no_reset_defaults, 3, b"XXXXXXXX");
 reset_default_test!(mr4_has_no_reset_defaults, 4, b"XXXXXXXX");
 
 // Table 16 (p34): Read to Auto Pre-charge (RTP) OP[3:0]: no default;
-// OP[7:4] RFU, whose printed 0000 is not a known dump value under SPEC.
+// OP[7:4] RFU, whose printed 0000 is not a known dump value under the project contract.
 reset_default_test!(mr5_no_default_and_rfu_are_unknown, 5, b"XXXXXXXX");
 
 // Table 17 (p34): Pullup Driver Strength OP[5:3]=010 and Pulldown Driver
@@ -226,7 +226,7 @@ fn mr8_ecslog_reset_default() {
 // ECCVEC OP3, SEVR OP1 and MD OP0 have no default -> X.
 reset_default_test!(mr9_reset_defaults_include_table55_ecscem, 9, b"0000X0XX");
 
-// Table 22 (p37): Vendor Specific OP[7:0]; no standard default, SPEC -> X.
+// Table 22 (p37): Vendor Specific OP[7:0]; no standard default, model -> X.
 reset_default_test!(mr10_vendor_fields_are_unknown, 10, b"XXXXXXXX");
 
 // Table 23 (p38): DCA code for WDQS1 (PC1) OP[7:4]=0000 and
@@ -237,7 +237,7 @@ reset_default_test!(mr11_dca_reset_defaults, 11, b"00000000");
 // The printed 00000000 is not labeled Default; unmodeled vendor bits -> X.
 reset_default_test!(mr12_vendor_fields_are_unknown, 12, b"XXXXXXXX");
 
-// Table 25 (p38): RFU OP[7:0]; §5 entire RFU MR is Don't Care, SPEC -> X.
+// Table 25 (p38): RFU OP[7:0]; §5 entire RFU MR is Don't Care, model -> X.
 reset_default_test!(mr13_rfu_is_unknown, 13, b"XXXXXXXX");
 
 // Table 26 (p39): Reference voltage for AWORD inputs (VREFCA)

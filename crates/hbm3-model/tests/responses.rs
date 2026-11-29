@@ -1,4 +1,4 @@
-//! SPEC sections 8/10 and A7's typed report interface. Unknown data is a logical
+//! docs/architecture.md and A7's typed report interface. Unknown data is a logical
 //! model report, not an implementation or conformance test of CA parity/AERR.
 use hbm3_model::{
     config::{Config, ViolationPolicy},
@@ -137,11 +137,10 @@ fn report_executes_data_and_preserves_future_ap_independently_of_host_policy() {
                     .iter()
                     .any(|c| matches!(c, Cause::Obligation(r) if r == obligation))
             );
-            assert!(
-                d.rules
-                    .iter()
-                    .any(|r| r.source.contains("SPEC sections 8 and 10"))
-            );
+            assert!(d.rules.iter().any(|r| {
+                r.source
+                    .contains("separate value certainty, input evidence")
+            }));
             assert!(!s.stopped());
             let plan = s.inspect().operations.remove(0);
             assert!(

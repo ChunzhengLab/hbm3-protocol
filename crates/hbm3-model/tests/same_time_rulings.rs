@@ -1,7 +1,7 @@
 //! Independent same-time boundary tests. Row numbers below count the eight body rows
-//! of SPEC §6's “同刻与晚确认裁决” table (also identified by their row titles).
+//! of docs/standards-and-limits.md's “同刻与晚确认裁决” table (also identified by their row titles).
 //! JEDEC references are to ref/hbm3/JESD238B.01-HBM3.md. Same-time ordering is
-//! the SPEC policy, not an assertion that JEDEC specifies a cross-clock race.
+//! the project policy, not an assertion that JEDEC specifies a cross-clock race.
 //! All times use explicit synthetic fixtures, not vendor compliance values.
 //! Expected times/results never use evaluate(), operation plans or a checker.
 
@@ -232,7 +232,7 @@ fn reset_at_later_read_beat_preserves_only_the_delivered_prefix() {
 #[test]
 fn reset_ignores_later_beats_of_an_accepted_cancelled_write() {
     // Row 2 “复位与同刻采样／输出”; §4.3 permits arbitrary other inputs
-    // during reset; ignored-evidence observation is the SPEC policy.
+    // during reset; ignored-evidence observation is the project policy.
     let mut s = Simulator::new(config().validate().unwrap());
     write_prefix(&mut s, 4);
     reset(&mut s, 35 * CK - 1);
@@ -261,7 +261,7 @@ fn reset_ignores_later_beats_of_an_accepted_cancelled_write() {
 #[test]
 fn reset_does_not_excuse_a_beat_for_a_never_accepted_write() {
     // Row 2 “复位与同刻采样／输出”; §4.3 supplies physical reset context.
-    // Rejecting a nonexistent logical transfer is SPEC input-API policy, not
+    // Rejecting a nonexistent logical transfer is project input-API policy, not
     // a claim about interpreting arbitrary physical DQ during reset.
     let mut s = Simulator::new(config().validate().unwrap());
     reset(&mut s, 35 * CK - 1);
@@ -367,7 +367,7 @@ fn check_missing_beat_vs_update(opcode: u16, early: bool) {
 #[test]
 fn channel_id_at_missing_beat_deadline_preserves_failure() {
     // Row 3 “输出／审计与同刻 WSP 取消”; §6.3.3.3, §13.5.9, Table 133.
-    // JEDEC defines the destructive interaction; SPEC defines the tie.
+    // JEDEC defines the destructive interaction; project defines the tie.
     check_missing_beat_vs_update(0x0b, false);
 }
 
@@ -531,7 +531,7 @@ fn write_pins() -> Events {
 fn wdqs_at_data_deadline_waits_for_hold_then_commits_the_beat() {
     // Row 8 “截止输入：已到达但在 hold 内 vs 完全缺失”; §6.3.3.3
     // (successive WDQS captures, data valid window tDIVW), §6.3.3.3.1.
-    // SPEC §6/§8 supplies the pending-versus-missing digital audit policy.
+    // docs/architecture.md supplies the pending-versus-missing digital audit policy.
     let mut s = pin_session();
     let e = write_pins();
     let due = 17 * CK;
@@ -573,7 +573,7 @@ fn wdqs_at_data_deadline_waits_for_hold_then_commits_the_beat() {
 #[test]
 fn absent_wdqs_fails_at_deadline_without_a_fictitious_hold_extension() {
     // Row 8 “截止输入：已到达但在 hold 内 vs 完全缺失”; §6.3.3.3
-    // (required preamble and data edges), §6.3.3.3.1; SPEC §6/§8.
+    // (required preamble and data edges), §6.3.3.3.1; docs/architecture.md.
     // Test both first preamble and first data edge; CK still arrives normally.
     for due in [16 * CK, 17 * CK] {
         let mut s = pin_session();

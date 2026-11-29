@@ -31,7 +31,7 @@ pub enum DiagnosticKind {
     DataUncertainty,
     DataParity,
     EcsSupply,
-    /// A cross-channel coupling of the stack (SPEC 4.7).
+    /// A cross-channel coupling of the stack (docs/architecture.md).
     DeviceCoupling,
     /// A CA parity error, unknown result or invalid APAR (section 6.4.1).
     CaParity,

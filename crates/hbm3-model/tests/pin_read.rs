@@ -330,7 +330,7 @@ fn write_during_read_activity_is_rejected_from_common_facts() {
     assert!(error.contains("Rtw"), "{error}");
 }
 
-/// A4 (SPEC §13.1): each of the 20 WDQS edges a READ owes the device
+/// A4 (project acceptance property): each of the 20 WDQS edges a READ owes the device
 /// (§6.1/§6.3.3, Figure 40) is its own obligation. Deleting any one fails at
 /// that edge's deadline with no later controller input (CK continues); before
 /// it the edge is pending; the READ's outputs fail and the array is untouched.

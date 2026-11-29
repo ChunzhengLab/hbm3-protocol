@@ -1,4 +1,4 @@
-//! DWORD loopback on the pins (section 6.8.2 c/f, REF:5998-6042): MR7
+//! DWORD loopback on the pins (section 6.8.2 c/f): MR7
 //! enables loopback before PDE, so the AWORD/DWORD buffers stay on in
 //! power-down; WRITE beats are latched by the same tWDQS2DQ_I/tDIVW receiver
 //! as mission WRITEs and their raw DQ, DBI, ECC and SEV lanes enter the
@@ -357,7 +357,7 @@ fn a_loopback_write_in_power_down_feeds_the_raw_lanes_to_the_misr() {
 
 #[test]
 fn power_down_exit_still_registers_after_the_loopback_operation() {
-    // R0 HIGH with RNOP/CNOP on a rising edge is PDX (REF:6000 step 6).
+    // R0 HIGH with RNOP/CNOP on a rising edge is PDX (step 6).
     let (mut e, end) = events();
     let pdx = end - 4 * NS;
     for cycle in pdx / NS..end / NS + 1 {
@@ -393,7 +393,7 @@ fn a_sev_lane_window_violation_fails_the_loopback_beat() {
     assert!(err.contains("setup/hold"), "{err}");
 }
 
-/// Section 6.8.2 f/g (REF:6038-6050): a loopback READ outputs raw lanes —
+/// Section 6.8.2 f/g: a loopback READ outputs raw lanes —
 /// DQ not DBI-encoded even with RDBI on, DBI/ECC/SEV as stored — and, in
 /// Register mode, DPAR carries the beat's DQ2 with PL 0. Register mode with
 /// all-UI storage reads back the WRITE's raw lanes. Oracle: the
@@ -461,7 +461,7 @@ fn a_loopback_read_drives_raw_lanes_and_copies_dq2_onto_dpar() {
 }
 #[test]
 fn dpar_is_unspecified_outside_lfsr_and_register_reads() {
-    // MISR-mode read: REF:6050 defines the copy only for LFSR and Register
+    // MISR-mode read: defines the copy only for LFSR and Register
     // reads; elsewhere DPAR is X.
     let (e, end) = events_with(3, true);
     let mut s = session();
@@ -594,7 +594,7 @@ fn aword_setup(ck_runs_on: bool) -> (ActPinSession, Wire, u64) {
     }
     (s, w, tparac)
 }
-/// Section 6.8.2 b/h (REF:5988, 6054): with CAPAR on, PDE, CK stopped and
+/// Section 6.8.2 b/h: with CAPAR on, PDE, CK stopped and
 /// the AWORD MISR modes enabled, the CA parity logic stays active: an odd
 /// CA cycle among the MISR test cycles is checked and AERR follows tPARAC
 /// (the profile's 2 nCK + analog part), even though the device is in
@@ -635,7 +635,7 @@ fn aword_misr_cycles_keep_ca_parity_checking_in_power_down() {
     assert!(s.inspect_core().power_down);
 }
 
-/// Section 6.8.2 b (REF:5988): Enable 0->1 and 1->0 need CK stopped
+/// Section 6.8.2 b: Enable 0->1 and 1->0 need CK stopped
 /// (CK_t LOW, CK_c HIGH) and R0 LOW at the UpdateWR; during the test R0 is
 /// AWORD data and may toggle.
 #[test]
@@ -875,7 +875,7 @@ fn loopback_writes_on_both_pcs_feed_their_own_misr_bytes() {
     assert_ne!(s.loopback().dword[4..], single.loopback().dword[4..]);
 }
 /// RESET_n during the burst (after beat 3's latch) forgets the MISR
-/// (REF:6020; tests/loopback.rs wrapper_reset_disables_aword_both_resets_forget_misrs)
+/// (tests/loopback.rs wrapper_reset_disables_aword_both_resets_forget_misrs)
 /// and the later WDQS edges and data do not bring an update back.
 #[test]
 fn reset_inside_a_loopback_burst_forgets_the_misr_without_revival() {

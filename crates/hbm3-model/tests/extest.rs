@@ -24,7 +24,7 @@ const OV: u64 = 30 * NS;
 const SEXT: u64 = NS;
 const HEXT: u64 = NS;
 const SNAP: &str = "synthetic-l5-extest";
-// Table110, manually transcribed in ASCENDING bit order. L13715–13923:
+// Table110, manually transcribed in ASCENDING bit order.
 const DWORD0: [&str; 48] = [
     "ECC0", "DQ0", "DQ1", "DQ2", "DQ3", "DPAR0", "RD0", "DQ4", "DQ5", "DQ6", "DQ7", "DBI0", "ECC1",
     "DQ8", "DQ9", "DQ10", "DQ11", "WDQS0_t", "WDQS0_c", "DQ12", "DQ13", "DQ14", "DQ15", "DBI1",
@@ -32,12 +32,12 @@ const DWORD0: [&str; 48] = [
     "DBI2", "SEV1", "DQ24", "DQ25", "DQ26", "DQ27", "DERR0", "RD1", "DQ28", "DQ29", "DQ30", "DQ31",
     "DBI3",
 ];
-// Table110 L13548–13665, bits48..71. R0 is63, RA59, CK_t53, CK_c66.
+// Table110, bits48..71. R0 is63, RA59, CK_t53, CK_c66.
 const AWORD: [&str; 24] = [
     "C0", "C1", "C2", "C3", "C4", "CK_t", "C5", "C6", "C7", "APAR", "ARFU", "RA", "R1", "R2", "R3",
     "R0", "R4", "R5", "CK_c", "R6", "R7", "R8", "R9", "AERR",
 ];
-// Table110 L13291–13545, bits72..119. Keep this separate literal list:
+// Table110, bits72..119. Keep this separate literal list:
 // no arithmetic conversion of DWORD0 and no call to the implementation map.
 const DWORD1: [&str; 48] = [
     "ECC2", "DQ32", "DQ33", "DQ34", "DQ35", "DPAR1", "RD2", "DQ36", "DQ37", "DQ38", "DQ39", "DBI4",
@@ -53,7 +53,7 @@ fn names(channel: u8) -> Vec<Option<String>> {
         .chain(DWORD1)
         .map(|p| Some(p.into()))
         .collect();
-    // Table110 L13279–13288: n=13:120 TEMP1,121 TEMP0; o=14:120 CATTRIP.
+    // Table110: n=13:120 TEMP1,121 TEMP0; o=14:120 CATTRIP.
     out.extend(match channel {
         13 => [Some("TEMP1".into()), Some("TEMP0".into())],
         14 => [Some("CATTRIP".into()), None],
@@ -396,7 +396,7 @@ fn device_pin(log: &[(u8, ReadPinSnapshot)], pc: u8, pin: &str) -> Logic {
 
 #[test]
 fn table110_tx_all_122_positions_are_physical_and_lsb_first() {
-    // §13.5.2 L13225–13259, §13.8 L16557: bit0 first; no update stage.
+    // §13.5.2, §13.8: bit0 first; no update stage.
     let mut p = Physical::new(0);
     p.release_ck();
     p.load(2);
@@ -427,7 +427,7 @@ fn table110_midstack_tail_positions_on_channels_n_and_o() {
 }
 #[test]
 fn physical_rx_captures_bumps_unknown_and_reserved_bits() {
-    // §13.5.2 CaptureWR L13247 and Table110: actual input levels,
+    // §13.5.2 CaptureWR and Table110: actual input levels,
     // not the TX shift pattern or core logical data; reserved MSBs read0.
     let mut p = Physical::new(0);
     p.load(1);
@@ -469,7 +469,7 @@ fn physical_rx_captures_bumps_unknown_and_reserved_bits() {
 }
 #[test]
 fn physical_rx_high_row_bump_is_scan_data_not_initial_pdx() {
-    // §13.5.2 L13225/L13247 and §13.8 L16561–16567: every physical
+    // §13.5.2 and §13.8: every physical
     // input supports boundary capture, including before CK starts toggling.
     // R0 HIGH is scan data, not a request to exit initialization power-down.
     // Also cover R4→logical R0 after repair, without changing scan indices.
@@ -490,7 +490,7 @@ fn physical_rx_high_row_bump_is_scan_data_not_initial_pdx() {
 }
 #[test]
 fn normalized_rx_has_no_physical_evidence() {
-    // SPEC evidence policy: without pins there is no Capture sample,
+    // project evidence policy: without pins there is no Capture sample,
     // including no physical reserved-bit view; all122 bits are X.
     for channel in [0, 13, 14] {
         let mut c = Core::new(channel, false);
@@ -503,7 +503,7 @@ fn normalized_rx_has_no_physical_evidence() {
 }
 #[test]
 fn physical_rx_turns_device_dword_drivers_to_z() {
-    // §13.5.2 L13229 and §13.8 L16565 explicitly include output-only pins.
+    // §13.5.2 and §13.8 explicitly include output-only pins.
     let mut p = Physical::new(0);
     p.s.drain_read_pins();
     p.load(1);
@@ -518,7 +518,7 @@ fn physical_rx_turns_device_dword_drivers_to_z() {
 }
 #[test]
 fn tx_tovext_minus_exact_plus_and_no_update_stage() {
-    // Table134 tOVEXT/note7 L16284/L16483 and §13.5.2 L13255:
+    // Table134 tOVEXT/note7 and §13.5.2:
     // ShiftWR rise is the source of output timing, not a later UpdateWR.
     let mut p = Physical::new(0);
     p.release_ck();
@@ -541,7 +541,7 @@ fn assert_tx_contention(result: Result<(), String>, pin: &str) {
 }
 #[test]
 fn tx_load_requires_host_aword_dword_drivers_high_z() {
-    // §13.5.2 REF:13233-13235: the host puts every AWORD/DWORD driver into
+    // §13.5.2: the host puts every AWORD/DWORD driver into
     // High-Z before EXTEST_TX becomes current; the bumps then turn outputs.
     // CK held static (no release) is a host driver on CK_t/CK_c.
     let mut p = Physical::new(0);
@@ -696,7 +696,7 @@ fn tx_capture_and_update_do_not_change_wbr_or_outputs() {
 }
 #[test]
 fn repaired_r0_still_has_its_own_rx_scan_position() {
-    // Table110 names physical bumps. design decision #25 resolves unspecified repair
+    // Table110 names physical bumps. resolves unspecified repair
     // precedence in favor of scanning ALL bumps, including badR0 and RA.
     let mut p = Physical::new(0);
     p.repair(0xffff0fffff); // Table124 row nibble[23:20]=0.
@@ -735,7 +735,7 @@ fn repaired_dq3_is_driven_by_tx_scan_including_rd0() {
 }
 #[test]
 fn extest_load_is_destructive_and_wrst_does_not_satisfy_reset() {
-    // Table133 third group L16137 and §13.8 L16567; design decision #24 chooses
+    // Table133 third group and §13.8; chooses
     // these mandatory reset requirements over Figure6 note1's "may".
     for opcode in [1, 2] {
         // Inside the entry window: tINIT3 has elapsed, CK has not started.
@@ -767,10 +767,10 @@ fn extest_load_is_destructive_and_wrst_does_not_satisfy_reset() {
 }
 #[test]
 fn extest_entry_window_closes_at_the_first_ck_edge() {
-    // §4.4 L949 opens the port after tINIT3; §13.8 L16567 places boundary
+    // §4.4 opens the port after tINIT3; §13.8 places boundary
     // scan before normal operation, "e.g. before CK starts toggling". The
     // project contract closes the window at the first CK edge since reset,
-    // also before Ready (SPEC EXTEST paragraph; JEDEC-REVIEW R.1).
+    // also before Ready (project EXTEST paragraph; docs/standards-and-limits.md).
     for opcode in [1, 2] {
         let mut open = Core::new(0, false);
         open.send(
@@ -807,9 +807,9 @@ fn extest_entry_window_closes_at_the_first_ck_edge() {
 }
 #[test]
 fn changing_instruction_ends_scan_but_does_not_satisfy_reset() {
-    // §13.5.2 L13235: another instruction ends output mode; §13.8
-    // L16567 still requires reset. Only WRST_n makes WBR undefined
-    // (§13.3.4 L12808); switching WIR retains its contents (SPEC §2).
+    // §13.5.2: another instruction ends output mode; §13.8
+    // still requires reset. Only WRST_n makes WBR undefined
+    // (§13.3.4); switching WIR retains its contents (docs/standards-and-limits.md).
     let mut p = Physical::new(0);
     p.release_ck();
     p.load(2);
@@ -836,7 +836,7 @@ fn functional_reset_clears_extest_reset_requirement() {
 }
 #[test]
 fn ready_channel_rejects_selected_extest_but_unselected_is_unchanged() {
-    // §4.4 L949 / §13.8 L16567: the project's entry window is tINIT3 to the
+    // §4.4 / §13.8: the project's entry window is tINIT3 to the
     // first CK edge; a Ready channel is past it.
     for op in [1, 2] {
         let mut c = Core::new(0, true);
@@ -961,8 +961,8 @@ impl Shared {
 }
 #[test]
 fn two_channel_pin_stack_selection_broadcast_and_unselected_state() {
-    // §13.2.3 L12751 gates WDR Capture/Shift/Update for unselected channels;
-    // §13.8 L16559 gives equal122-bit chains for simultaneous1Fh loading.
+    // §13.2.3 gates WDR Capture/Shift/Update for unselected channels;
+    // §13.8 gives equal122-bit chains for simultaneous1Fh loading.
     let mut p = Shared::new(&[0, 1]);
     p.release_ck();
     p.load(2);
@@ -1081,7 +1081,7 @@ impl NormalStack {
 }
 #[test]
 fn normalized_stack_temp_cattrip_are_owned_by_n_o_scan_chains() {
-    // Table110 L13279–13288 / §13.8 L16559: TEMP1/TEMP0 in n,
+    // Table110 / §13.8: TEMP1/TEMP0 in n,
     // CATTRIP in o. RX Z must override the normal thermal output logic.
     let mut p = NormalStack::new();
     p.load(0x1f01);
@@ -1159,7 +1159,7 @@ fn captured(p: &Physical, pin: &str) -> Logic {
 }
 #[test]
 fn capture_setup_and_hold_windows_uncertify_only_the_changed_bump() {
-    // §13.5.2 REF:13251 and Table 134 note 6: inputs are stable tSEXT
+    // §13.5.2 and Table 134 note 6: inputs are stable tSEXT
     // before and tHEXT after the CaptureWR cycle's WRCK rising edge. A
     // change exactly at the window edges is legal; one fs inside is X.
     // The WSP hold confirms the capture 600ps after the edge, so a hold
@@ -1360,7 +1360,7 @@ fn extest_only(hold: u64, output_delay: u64) -> Physical {
 
 #[test]
 fn rx_captures_host_driven_output_bumps_including_global_pins() {
-    // §13.5.2 L13225–13247 and §13.8 L16559–16565 make even output-only
+    // §13.5.2 and §13.8 make even output-only
     // pins bidirectional for EXTEST. Table110 indices below are literals.
     for channel in [13, 14] {
         let mut p = Physical::new(channel);
@@ -1421,7 +1421,7 @@ fn rx_captures_host_driven_output_bumps_including_global_pins() {
 
 #[test]
 fn rx_capture_uses_protocol_edge_before_longer_mission_hold() {
-    // §13.5.2 L13247: Capture samples the micro-bump at CaptureWR, not
+    // §13.5.2: Capture samples the micro-bump at CaptureWR, not
     // at a later simulator confirmation. Synthetic mission hold=100ps,
     // WSP hold=10ps. Change R0 at C+20ps, strictly after the WSP window
     // and after the synthetic tHEXT=10ps.
@@ -1447,7 +1447,7 @@ fn rx_capture_uses_protocol_edge_before_longer_mission_hold() {
 
 #[test]
 fn extest_only_tx_wakes_and_delivers_after_last_shift_without_more_clocks() {
-    // §13.5.2 L13253–13259: Shift drives after tOVEXT, without UpdateWR
+    // §13.5.2: Shift drives after tOVEXT, without UpdateWR
     // or READ support. Table134 tOVEXT is elapsed time, not a WRCK count.
     let hold = 10_000;
     let mut p = extest_only(hold, OV);
@@ -1485,8 +1485,8 @@ fn extest_only_tx_wakes_and_delivers_after_last_shift_without_more_clocks() {
 
 #[test]
 fn exit_before_tovext_cancels_pending_tx_drives() {
-    // §13.5.2 L13235: output mode lasts ONLY until WRST_n or a different
-    // WIR update; §13.3.4 L12808 resets WBR only for WRST_n. An outstanding
+    // §13.5.2: output mode lasts ONLY until WRST_n or a different
+    // WIR update; §13.3.4 resets WBR only for WRST_n. An outstanding
     // Shift+tOVEXT cannot put the device back into TX after either exit,
     // nor drive after TX->RX tri-states the bumps.
     // The longer synthetic delay leaves time to serially load BYPASS.
@@ -1543,7 +1543,7 @@ fn exit_before_tovext_cancels_pending_tx_drives() {
 
 #[test]
 fn overlapping_shifts_keep_bumps_unknown_until_the_last_one_settles() {
-    // §13.5.2 REF:13257-13259: each ShiftWR updates the outputs, stable
+    // §13.5.2: each ShiftWR updates the outputs, stable
     // tOVEXT later. With tOVEXT longer than the WRCK period, an earlier
     // shift's deadline does not make its value stable while a later shift
     // is still settling; the bus and the bump query agree at every deadline.
@@ -1594,8 +1594,8 @@ fn overlapping_shifts_keep_bumps_unknown_until_the_last_one_settles() {
 }
 #[test]
 fn rx_shift_ignores_wsi_and_exhausted_capture_is_unknown() {
-    // §13.3.1 L12791: read-only Shift ignores WSI. §13.5.2 L13247 and
-    // Table109 classify RX as captured input. SPEC keeps exhausted bits X.
+    // §13.3.1: read-only Shift ignores WSI. §13.5.2 and
+    // Table109 classify RX as captured input. project keeps exhausted bits X.
     let mut p = Physical::new(0);
     p.load(1);
     p.at(p.t + NS, vec![d("DQ0", Logic::One), d("DQ1", Logic::Zero)]);

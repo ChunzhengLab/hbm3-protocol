@@ -818,9 +818,9 @@ fn arfm_cannot_start_without_alternate_parameters_or_select_unknown_capability()
 }
 #[test]
 fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
-    // Table 35 note 1 REF:3321 and REF:3355: RFMpb is scheduled like REFpb,
+    // Table 35 note 1 and: RFMpb is scheduled like REFpb,
     // which counts toward tFAW; RFMab like REFab, which needs every bank of
-    // its PC idle. Project contract (JEDEC-REVIEW R.1). tFAW 32 ns here:
+    // its PC idle. Project contract (docs/standards-and-limits.md). tFAW 32 ns here:
     // with tRREFD 8 ns (Table 93) an ACT cannot follow the REFpb/RFMpb to
     // another bank closely enough for three ACTs and it to share 16 ns.
     let status = |s: &Simulator, ns: u64, command: Command| {
@@ -833,7 +833,7 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
         bank: bank(pc, b),
         row: 7,
     };
-    // Table 35 note 1 (REF:3321) names ACT and REFpb; RFMpb follows REFpb.
+    // Table 35 note 1 names ACT and REFpb; RFMpb follows REFpb.
     for third in [
         Some(Command::RefreshManagementBank { bank: bank(0, 8) }),
         Some(Command::RefreshBank { bank: bank(0, 8) }),
@@ -879,7 +879,7 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
 }
 #[test]
 fn table32_matrix_separates_encoding_permission_from_timing() {
-    // Table 32 (REF:2433–2498), transcribed by hand: which PRE may sit on
+    // Table 32, transcribed by hand: which PRE may sit on
     // the falling edge after a rising-edge row command. Only the "Table 32
     // PRE edge" rule is asserted here; tPPD, recovery and state rules are
     // separate blockers and may also apply (R.1-10).
@@ -1048,7 +1048,7 @@ fn table32_matrix_separates_encoding_permission_from_timing() {
 }
 #[test]
 fn refpb_needs_its_bank_idle_and_trp_satisfied() {
-    // Table 35 note 2 (REF:3321): REFpb to a bank requires the bank idle
+    // Table 35 note 2: REFpb to a bank requires the bank idle
     // with tRP met. tRP 10 ns (synthetic).
     let status = |s: &Simulator, ns: u64| {
         s.evaluate(
@@ -1086,7 +1086,7 @@ fn refpb_needs_its_bank_idle_and_trp_satisfied() {
 }
 #[test]
 fn rfm_neither_advances_the_refresh_counter_nor_counts_banks() {
-    // REF:3363: RFM does not replace periodic refresh nor advance the
+    // RFM does not replace periodic refresh nor advance the
     // internal refresh counter; REFpb/REFab do (Table 34).
     let mut s = Simulator::new(config().validate().unwrap());
     issue_at_ck(

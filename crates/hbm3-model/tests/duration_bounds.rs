@@ -1,5 +1,5 @@
-//! Table 93 tRAS(max) = tPD(max) = 9 x tREFI (REF:11159–11161,
-//! REF:11309–11311) as obligations that expire by time alone. Synthetic
+//! Table 93 tRAS(max) = tPD(max) = 9 x tREFI
+//! as obligations that expire by time alone. Synthetic
 //! tREFI 100 ns, so both bounds are 900 ns; tCK 1 ns.
 //!
 //! An open bank or a power-down cannot be refreshed, so while refresh

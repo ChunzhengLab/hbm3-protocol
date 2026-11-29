@@ -218,7 +218,7 @@ impl WriteStrobeReceiver {
             false,
         )
     }
-    /// DWORD loopback WRITE (section 6.8.2 f, REF:6030–6042): the same WDQS
+    /// DWORD loopback WRITE (section 6.8.2 f): the same WDQS
     /// train, latch and windows; DQ, DBI (with WDBI on), ECC and SEV are all
     /// sampled as raw lanes and none is decoded.
     pub fn new_loopback(
@@ -644,7 +644,7 @@ impl WriteStrobeReceiver {
                 }
                 let data_reports = frame.lanes[..data_lane_count].to_vec();
                 // DWORD loopback raw lanes: DBI as received (0 is assumed
-                // with WDBI off, REF:6034), SEV as received (REF:6036).
+                // with WDBI off), SEV as received.
                 let (raw, raw_reports) = if self.loopback {
                     let mut raw = crate::loopback::RawLanes::default();
                     let known = |r: &SampleReport| r.value.filter(|_| r.faults.is_empty());

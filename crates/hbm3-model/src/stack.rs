@@ -1,4 +1,4 @@
-//! Stack container, SPEC section 4.7. One channel Simulator per available
+//! Stack container, docs/architecture.md. One channel Simulator per available
 //! channel plus the device-scoped facts that couple them. Channels never read
 //! each other's state: cross-channel consequences come only from broadcast
 //! inputs (power, RESET_n, the IEEE1500 port) and from stack facts derived
@@ -104,7 +104,7 @@ pub struct StackDiagnostic {
     /// The channel the diagnostic belongs to, if any.
     pub channel: Option<u8>,
     pub diagnostic: Diagnostic,
-    /// The step was rolled back in every channel (SPEC 4.7). The diagnostic
+    /// The step was rolled back in every channel (docs/architecture.md). The diagnostic
     /// and its causes describe the withdrawn attempt, which no ledger holds.
     pub withdrawn: bool,
     /// Observations of the withdrawn attempt, kept out of the committed trace.
@@ -198,7 +198,7 @@ type ThermalState = (
 );
 /// A channel's CATTRIP force bit and ARFM level with their source facts.
 type ChannelModes = (u8, Option<bool>, Option<u8>, FactRef, FactRef);
-/// Level-dependent commands for the ARFM agreement check (SPEC 4.7 choice):
+/// Level-dependent commands for the ARFM agreement check (docs/architecture.md choice):
 /// ACT increments RAA against the level's thresholds; RFM services them.
 fn arfm_dependent(command: &Command) -> bool {
     matches!(
@@ -438,7 +438,7 @@ impl DeviceState {
                 } else if cattrip.sensor {
                     // A real trip during the reset hold drives HIGH at once
                     // and stays (6.6.2); the hold only keeps the old level
-                    // from being cleared (design decision #13).
+                    // from being cleared.
                     Logic::One
                 } else {
                     value
@@ -556,7 +556,7 @@ impl DeviceState {
             .collect()
     }
 
-    /// SPEC 4.7 choice for section 6.3.2.8: a level-dependent command that
+    /// docs/architecture.md choice for section 6.3.2.8: a level-dependent command that
     /// executes while known levels disagree is reported, not rejected.
     pub(crate) fn check_arfm(
         &mut self,
@@ -612,7 +612,7 @@ impl DeviceState {
                 causes,
                 rules: vec![RuleRef::new(
                     "ARFM level agreement",
-                    "JESD238B.01 section 6.3.2.8 (same RFM level on all channels); SPEC 4.7 report choice",
+                    "JESD238B.01 section 6.3.2.8 (same RFM level on all channels); docs/architecture.md report choice",
                 )],
                 evidence_complete: resolved,
                 evidence_limit: (!resolved).then_some(EvidenceLimit::UnstructuredRule),
@@ -1250,7 +1250,7 @@ impl Stack {
                     causes: vec![],
                     rules: vec![RuleRef::new(
                         "model.input-evidence",
-                        "SPEC sections 4.2/9/10: rejected input evidence never becomes a ledger fact; the input item is the cause",
+                        "docs/architecture.md and docs/profiles-and-adaptation.md: rejected input evidence never becomes a ledger fact; the input item is the cause",
                     )],
                     evidence_complete: false,
                     evidence_limit: Some(EvidenceLimit::InputEvidence),

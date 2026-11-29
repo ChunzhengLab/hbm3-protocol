@@ -146,7 +146,7 @@ impl Simulator {
                 if enabled && !self.loopback.aword_config.enabled {
                     // Section 6.8.2 a/b: not with the DWORD modes; in
                     // precharge power-down or self refresh, or during
-                    // initialization after tINIT3 (design decision #21).
+                    // initialization after tINIT3.
                     if self.registers.read(7)?.is_some_and(|mr7| mr7 & 1 != 0) {
                         block(
                             S::NeedsAction,
@@ -338,7 +338,7 @@ impl Simulator {
             }
             if q == 3 {
                 // Table 19: OP1=1 ignores write data (Table 18 reads OP1 for
-                // READ only; design decision #22).
+                // READ only).
                 if !sticky {
                     for (byte, group) in groups.iter().enumerate() {
                         self.loopback.dword_write_group(
@@ -434,7 +434,7 @@ impl Simulator {
             }
         }
         beat.metadata = Some(metadata);
-        // Section 6.8.2 g (REF:6050): in LFSR and Register read modes DPAR
+        // Section 6.8.2 g: in LFSR and Register read modes DPAR
         // carries a copy of the DWORD's logical DQ2 (DQ34 on PC1) with PL 0,
         // whatever MR0 RPAR says; reading the sticky bits leaves it
         // unspecified, as do the other modes (X).

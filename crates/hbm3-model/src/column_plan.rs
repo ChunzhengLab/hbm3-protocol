@@ -260,7 +260,7 @@ pub(crate) fn compile(input: ColumnInput, config: &ValidatedConfig) -> Result<Op
     let first = add(input.start, cycles(latency, ck)?)?;
     let end = add(first, cycles(2, ck)?)?;
     // WRITE samples are referenced to T + WL x tCK + tDQSS (Figure 40;
-    // SPEC strobe contract): the controller's declared tDQSS moves them,
+    // project strobe contract): the controller's declared tDQSS moves them,
     // not the data interval or the WL + BL/4 recovery start.
     let dqss = if input.write {
         config.raw().pin_timing.as_ref().map_or(0, |p| p.dqss_fs)

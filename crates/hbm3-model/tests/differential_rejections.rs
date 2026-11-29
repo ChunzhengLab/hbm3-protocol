@@ -1,5 +1,5 @@
 //! Rejection differential, JESD238B.01 §§6.3.2–6.3.4, Tables 30/31/33/93;
-//! SPEC v0.3 §§6,10,13.1. All timings are synthetic, not device compliance.
+//! docs/architecture.md. All timings are synthetic, not device compliance.
 //! Only public execution/observation APIs are used. The Tables 30/31 encoder
 //! below is copied from differential.rs; no Catalog, checker or query oracle.
 //! A case ends at its rejected input: StrictStop does not process a suffix.
@@ -410,7 +410,7 @@ fn semantic(s: &Step) -> u64 {
         | Command::WriteAuto { .. }
         | Command::ModeRegisterSet { .. } => CK / 2,
         // PDE/SRE decode at their second edge, but entry eligibility is
-        // judged at the first (Table 30 R/F; SPEC section 5, JEDEC-REVIEW
+        // judged at the first (Table 30 R/F; docs/standards-and-limits.md, docs/standards-and-limits.md
         // R.1 #14), on both paths.
         _ => 0,
     }
@@ -1520,7 +1520,7 @@ fn seeded_rejections_have_observed_rule_and_input_coverage() {
 /// Minimal boundary reproducer: ACT@2, WR@30 (WL=4, WR=10), PDE@46.
 /// Command rejection at 46.5 confirms RowCloseFallingReady@46.5; pin first-edge
 /// precheck stops at 46 and leaves it Planned. Both reject tWRPDE (47), but
-/// the accepted prefix differs. SPEC sections 6/10 require retained prior
+/// the accepted prefix differs. docs/architecture.md require retained prior
 /// work; JESD238B.01 6.3.4.1 and Table 93 notes 20/21 define the entry bound.
 #[test]
 fn pde_write_boundary_prefix_diverges() {

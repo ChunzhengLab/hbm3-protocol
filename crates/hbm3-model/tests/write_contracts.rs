@@ -438,7 +438,7 @@ fn pre_and_pde_use_distinct_boundaries_and_falling_pre_rounding() {
             let rounded = wr.div_ceil(CK);
             // Section 6.3.2.4: 0.5 x RU(2 x tWR/tCK), the first edge of the
             // PRE's kind at or after the analog bound (20.25 CK -> 20.5 on a
-            // falling edge, not note 32's RU + 0.5 = 21.5; design decision #7).
+            // falling edge, not note 32's RU + 0.5 = 21.5).
             let falling_offset = (wr + CK / 2).div_ceil(CK) * CK - CK / 2;
             let boundary = 106 * CK
                 + if falling {
@@ -860,8 +860,8 @@ fn independent_same_time_row_and_column_operations_commute_and_keep_scope() {
 
 #[test]
 fn explicit_prepb_after_rda_or_wra_needs_no_extra_interval_and_keeps_the_ap_barrier() {
-    // Section 6.3.2.3 REF:2634: AP may run beside an explicit PRE; Table 33
-    // note 8 REF:2831: an explicit precharge's tRP never replaces the AP's
+    // Section 6.3.2.3: AP may run beside an explicit PRE; Table 33
+    // note 8: an explicit precharge's tRP never replaces the AP's
     // own. Project contract: PREpb to the same bank after RDA/WRA needs only
     // the ordinary READ/WRITE-to-PRE recovery, no extra interval, and the
     // bank is idle only at max(PRE + tRP, AP done). AP cycles are set past

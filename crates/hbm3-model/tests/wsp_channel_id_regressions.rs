@@ -1,8 +1,8 @@
-//! CHANNEL_ID/WSP regressions, with expectations from JESD238B.01 and SPEC v0.3.
-//! R1: section 6.7.2 and SPEC section 2 (CHANNEL_ID): without lane repair,
+//! CHANNEL_ID/WSP regressions, with expectations from JESD238B.01 and the project design.
+//! R1: section 6.7.2 and docs/standards-and-limits.md (CHANNEL_ID): without lane repair,
 //! RD inputs are disabled and device RD outputs remain high impedance.
-//! R2: sections 6.1.1/6.11.1, Table 23, section 13.5.13/Table 122 and SPEC
-//! section 2 (MODE_REGISTER_DUMP_SET): an unsupported image is atomic.
+//! R2: sections 6.1.1/6.11.1, Table 23, section 13.5.13/Table 122 and
+//! docs/standards-and-limits.md (MODE_REGISTER_DUMP_SET): an unsupported image is atomic.
 //! Keeping alignment enabled while changing DCA is Unsupported; clearing OP3
 //! in the same image permits the change under the wrapper final-image policy.
 //! Helpers copied from wsp_channel_id_combinations; no core evaluator is an oracle.

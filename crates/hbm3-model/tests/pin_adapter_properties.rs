@@ -1,5 +1,5 @@
 //! Independent M3 properties. Sources: ref/hbm3/JESD238B.01-HBM3.md and
-//! SPEC v0.3 §§4.7/6. All expected times below are hand calculations from
+//! docs/architecture.md. All expected times below are hand calculations from
 //! the cited rules and the named synthetic profiles, never model queries,
 //! plans, timing helpers, or the independent checker. Public APIs are used
 //! only to supply inputs and observe execution. These are mechanism tests,
@@ -446,7 +446,7 @@ fn device_id_wave(offset: u64) -> (PinSteps, u64, u64) {
 /// reaches every wrapper. With tHR=0.5 ns and CA hold=0.01 ns, polling
 /// 0.25 ns after an edge is inside WSP hold yet beyond CA hold. Therefore
 /// unselected channel 0 may pass a WDR edge, while channel 2 must wait;
-/// both wait for WIR. The frontier is a SPEC §6 digital confirmation
+/// both wait for WIR. The frontier is a docs/architecture.md digital confirmation
 /// contract, not an extra JEDEC pin timing. Repeat after a 37 ns translation.
 #[test]
 fn b_wdr_hold_blocks_only_selected_channel_while_wir_blocks_both() {
@@ -503,7 +503,7 @@ fn b_wdr_hold_blocks_only_selected_channel_while_wir_blocks_both() {
 }
 
 /// B3 — §3.1 supplies the shared RESET_n scope. Whole-step rollback and
-/// StrictStop are SPEC §4.7 policy, NOT a JEDEC physical undo requirement.
+/// StrictStop are docs/architecture.md policy, NOT a JEDEC physical undo requirement.
 /// At 9 ns one shared assertion plus one invalid local pin must change no
 /// channel snapshot. Fail first, middle, and last in the [0,2,7] channel
 /// order, checking ALL sessions (including the failing/unvisited ones).
@@ -561,8 +561,8 @@ fn b_shared_step_failure_rolls_back_every_channel_and_stops() {
     }
 }
 
-/// C1 — SPEC v0.3 §6 "事件顺序", not a JEDEC timing parameter.
-/// Explicit SPEC order below is the oracle (no Region comparison/helper).
+/// C1 — docs/architecture.md "事件顺序", not a JEDEC timing parameter.
+/// Explicit project order below is the oracle (no Region comparison/helper).
 /// Start at delta 0, self-schedule => delta 1. From there, each same/earlier
 /// region must be delta 2 and every later region delta 1. All 10x10 pairs
 /// are exercised; at time+1 fs every region must restart at delta 0.
@@ -611,7 +611,7 @@ fn c_kernel_region_order_advances_delta_only_when_required() {
     }
 }
 
-/// C2 — SPEC v0.3 §6 run_until/open_through/seal contract: sealing t
+/// C2 — docs/architecture.md run_until/open_through/seal contract: sealing t
 /// closes every time <=t, including times with no event. Drain first;
 /// seal 20 ns; 0, 19.999999 ns, 20 ns all reject, 20.000001 ns accepts.
 /// A later attempt to seal 10 ns cannot reopen the closed interval.

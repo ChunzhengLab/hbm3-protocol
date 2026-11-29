@@ -1,4 +1,4 @@
-//! Multi-channel pin layer (SPEC section 4.7; JESD238B.01 sections 3, 3.1,
+//! Multi-channel pin layer (docs/architecture.md; JESD238B.01 sections 3, 3.1,
 //! 13.2.3; Table 108 NOTE 2; Table 134 NOTE 1). Expected values follow the
 //! standard's scope rules and the synthetic profiles' declared numbers.
 use hbm3_model::{
@@ -184,7 +184,7 @@ fn shared_reset_n_reaches_every_channel() {
     ));
 }
 
-/// SPEC 4.7: a step with common inputs is a device transaction. One channel
+/// docs/architecture.md: a step with common inputs is a device transaction. One channel
 /// rejecting its part withdraws the step everywhere (a model choice).
 #[test]
 fn a_common_step_rejected_by_one_channel_takes_effect_nowhere() {

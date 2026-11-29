@@ -173,7 +173,7 @@ fn wdr_update_latches_reset_without_resetting_wrapper_and_ignores_channel_bits()
 
 #[test]
 fn both_reset_sources_must_clear_in_either_order() {
-    // Table 112 (REF:13988–14015), by hand: RESET_n LOW / HBM_RESET 0 and 1
+    // Table 112, by hand: RESET_n LOW / HBM_RESET 0 and 1
     // hold reset; HIGH / 1 holds reset; only HIGH / 0 leaves it (to the
     // initialization sequence, not straight to Ready).
     for external_first in [false, true] {

@@ -393,7 +393,7 @@ impl Simulator {
                 out,
                 S::Unsupported,
                 "DCM/alignment simultaneous DERR selection",
-                "SPEC digital training scope; JESD238B.01 sections 6.1.1/6.11.2",
+                "project digital training scope; JESD238B.01 sections 6.1.1/6.11.2",
                 None,
                 "simultaneous DCM and phase-detector output selection is not modeled",
                 vec![],

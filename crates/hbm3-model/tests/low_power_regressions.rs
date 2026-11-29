@@ -1,5 +1,5 @@
 //! Low-power regressions. Oracles are JESD238B.01 §6.3.4.1/2, Table 30,
-//! and SPEC v0.3 §§5/10, not Simulator::evaluate or the independent checker.
+//! and docs/standards-and-limits.md and docs/architecture.md, not Simulator::evaluate or the independent checker.
 //! Parameters are synthetic; these tests do not certify device compliance.
 use hbm3_model::{
     act_pin_session::ActPinSession,
@@ -90,7 +90,7 @@ fn assert_one_sre_rejection(s: &Simulator, log: &[Observation], action: HostActi
 #[test]
 fn r1_rejected_sre_releases_second_edge_slot_and_never_revives() {
     let mut s = simulator(ViolationPolicy::RejectAndContinue);
-    // PRE on an idle bank is legal (SPEC §5/§6.3.2.3). Its tRP=10 ns
+    // PRE on an idle bank is legal (docs/standards-and-limits.md; §6.3.2.3). Its tRP=10 ns
     // makes SRE@2 ns illegal: §6.3.4.2 requires precharge to be complete.
     enqueue(&mut s, 0, "pre-prefix", Command::Precharge { bank: BANK });
     enqueue(&mut s, 2 * NS, "sre", Command::SelfRefreshEnter);
@@ -155,7 +155,7 @@ fn r1_act_then_illegal_sre_is_rejected_once() {
 #[test]
 fn r2_strict_first_edge_verdict_is_independent_of_prequeued_future_pre() {
     // Both the illegal and legal control prevent equality-by-rejecting-all.
-    // Future PRE is input, not a fact at SRE's first edge (SPEC §§5/10).
+    // Future PRE is input, not a fact at SRE's first edge (docs/standards-and-limits.md and docs/architecture.md).
     for precharging in [true, false] {
         let run = |prequeued: bool| {
             let mut s = simulator(ViolationPolicy::StrictStop);
@@ -328,7 +328,7 @@ fn r3_real_reset_inside_write_hold_confirms_prefix_and_cancels_suffix() {
     // Ledger and Simulator::enqueue_sampled_{writes,parities} are crate-private.
     // Use the authorized fallback: actual RESET_n, strictly after beat3's
     // sample and before its hold endpoint, through ActPinSession.
-    // §4.3 permits asynchronous reset; SPEC §§6/10 retain the confirmed
+    // §4.3 permits asynchronous reset; docs/architecture.md retain the confirmed
     // prefix and cancel unfinished work. No command-path oracle is used.
     // Beat 3 latches tWDQS2DQ_I (synthetic 150 ps) after its WDQS edge and
     // is confirmed 100 ps later (Table 92 tDIPW - tDIVW/2).
@@ -373,7 +373,7 @@ fn reset_between_a_wdqs_edge_and_its_latch_leaves_that_beat_unknown_without_revi
     // after its WDQS edge. RESET_n 1 fs after the edge, before the latch:
     // the edge arrived but no lane was latched, and the standard does not
     // say what an interrupted burst leaves in the array. Declared
-    // conservative choice (JEDEC-REVIEW): the three latched beats are
+    // conservative choice (docs/standards-and-limits.md): the three latched beats are
     // retained, beat 3 is written all-unknown with a DataUncertainty report
     // (not an obligation failure or a host error), the beats whose edges
     // never came are cancelled. Running past the old latch and

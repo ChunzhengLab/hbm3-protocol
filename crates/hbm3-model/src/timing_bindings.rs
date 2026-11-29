@@ -287,7 +287,7 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                         evidence: crate::config::Evidence {
                             kind: crate::config::EvidenceKind::Jedec,
                             document: "JESD238B.01".into(),
-                            locator: "Table 93 note 17 (REF:11879): supported maximum tCCDS + 2 nCK; no tCCDR declared for this period".into(),
+                            locator: "Table 93 note 17: supported maximum tCCDS + 2 nCK; no tCCDR declared for this period".into(),
                         },
                     }
                 };
@@ -418,7 +418,7 @@ pub(crate) fn rules(c: &ValidatedConfig, family: Family) -> Result<Vec<Rule>> {
                 evidence: crate::config::Evidence {
                     kind: crate::config::EvidenceKind::Jedec,
                     document: "JESD238B.01".into(),
-                    locator: "Table 93 tRREFD MAX(3 x tCK, 8 ns) (REF:11663)".into(),
+                    locator: "Table 93 tRREFD MAX(3 x tCK, 8 ns)".into(),
                 },
             };
             for to in [K::Activate, K::RefreshBank] {

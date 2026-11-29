@@ -192,9 +192,9 @@ impl Simulator {
             operation: input.id.clone(),
             fact: FactKey::TestPortAction,
         };
-        // Section 13.8 (REF:16567): boundary scan is entered before normal
+        // Section 13.8: boundary scan is entered before normal
         // memory operation, "e.g. before CK starts toggling"; section 4.4
-        // (REF:949) opens the port after tINIT3. Project contract: the entry
+        // opens the port after tINIT3. Project contract: the entry
         // window closes at the first CK edge since reset; later is not
         // modeled.
         if matches!(

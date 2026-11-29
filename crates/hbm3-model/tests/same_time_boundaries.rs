@@ -1,4 +1,4 @@
-//! Same-time and late-confirmation boundaries (SPEC section 6, "同刻与晚确认
+//! Same-time and late-confirmation boundaries (docs/standards-and-limits.md, "同刻与晚确认
 //! 裁决"). Each test names its table row. Expected values follow that table
 //! and the cited JESD238B.01 text; no core plan or decision answers them.
 use hbm3_model::{

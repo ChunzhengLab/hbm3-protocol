@@ -1,0 +1,14 @@
+HBM3 Protocol Model
+Copyright 2026 Chunzheng Wang
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Standards and Trademarks
+------------------------
+JEDEC, HBM3, and JESD238B.01 are trademarks or published standards of the
+JEDEC Solid State Technology Association. IEEE and IEEE Std 1500 are
+trademarks or published standards of the Institute of Electrical and
+Electronics Engineers (IEEE). This project is an independent behavioral
+implementation and is neither affiliated with nor endorsed by JEDEC or IEEE.
+No license is granted under this repository to reproduce or redistribute
+copyrighted JEDEC or IEEE standard documents.

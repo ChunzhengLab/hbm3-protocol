@@ -1,4 +1,4 @@
-//! SPEC §10 digital fault contract, exercised through real scheduling and
+//! docs/architecture.md digital fault contract, exercised through real scheduling and
 //! shared future effects. Synthetic times are independent of the plan compiler.
 use hbm3_model::{
     config::{Config, Timing, TransferFailurePolicy, ViolationPolicy},
@@ -336,7 +336,7 @@ fn duplicate_slot_does_not_erase_independent_data_or_fail_again_at_its_audit() {
 }
 
 /// Waiting cannot meet a bound whose write data failed, so a blocked PRE
-/// before that bound offers no earliest start (guide 03 section 4.4); the
+/// before that bound offers no earliest start (docs/architecture.md, conditional earliest start); the
 /// same PRE after a clean WRITE does.
 #[test]
 fn a_failed_bound_offers_no_earliest_start_before_its_time() {

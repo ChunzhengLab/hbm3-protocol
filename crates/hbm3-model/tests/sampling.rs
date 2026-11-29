@@ -18,7 +18,7 @@ fn request(id: &str) -> SampleRequest {
         hold: SimDuration(3),
         pulse_width: SimDuration(0),
         rule: "synthetic-window".into(),
-        source: "SPEC section 6; mechanism fixture".into(),
+        source: "docs/architecture.md; mechanism fixture".into(),
     }
 }
 fn bus() -> SamplingBus {

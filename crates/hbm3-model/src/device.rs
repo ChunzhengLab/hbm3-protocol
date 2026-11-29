@@ -49,7 +49,7 @@ pub enum BankState {
     Precharging { until: u64 },
     Refreshing { until: u64 },
 }
-/// Same-time event order (SPEC section 6), as kernel regions: an asynchronous
+/// Same-time event order (docs/architecture.md), as kernel regions: an asynchronous
 /// RESET_n or supply assertion precedes every device effect of its timestamp;
 /// completions, mission inputs (Sample), decode (Evaluate), obligation audits
 /// and outputs (Commit) and refresh/DERR audits (Audit) follow;
@@ -196,7 +196,7 @@ pub struct Inspection {
     pub mode_registers: Vec<Option<u8>>,
     pub self_refresh: bool,
     pub power_down: bool,
-    /// Valid CK runs still within retention (SPEC section 6 clock epochs).
+    /// Valid CK runs still within retention (docs/architecture.md clock epochs).
     pub clock_runs: Vec<crate::clock_edges::Segment>,
     pub last_violation: Option<Observation>,
     pub operations: Vec<OperationPlan>,
@@ -499,7 +499,7 @@ pub struct Simulator {
     wosc: crate::wosc::WoscState,
     duration_bounds: crate::duration_bounds::DurationBounds,
     /// Auto precharges whose MR4 RAS count a CK stop cut short (Table 93
-    /// note 19; design decision #6): bank -> (operation, certain-done time
+    /// note 19): bank -> (operation, certain-done time
     /// once CK has restarted).
     #[serde(default)]
     ap_across_stop: BTreeMap<BankKey, (String, Option<u64>)>,
@@ -737,7 +737,7 @@ impl Simulator {
                 constraints: vec![],
                 evidence: crate::contracts::RuleRef::new(
                     "initial configuration",
-                    "SPEC configuration contract; explicit startup assumption",
+                    "project configuration contract; explicit startup assumption",
                 ),
                 dependencies: vec![],
             })
@@ -1196,7 +1196,7 @@ impl Simulator {
             rules: vec![
                 crate::contracts::RuleRef::new(
                     "MD.unknown-input",
-                    "JESD238B.01 §6.9.2; Table 21 MR9 OP0; SPEC §10 unknown input policy",
+                    "JESD238B.01 §6.9.2; Table 21 MR9 OP0; docs/architecture.md unknown input policy",
                 )
                 .with_parameters(
                     plan.mode
@@ -1294,7 +1294,7 @@ impl Simulator {
         ];
         let mut rules = vec![crate::contracts::RuleRef::new(
             "model.write.unknown-data",
-            "SPEC sections 8 and 10: separate value certainty, input evidence and protocol confidence",
+            "docs/architecture.md: separate value certainty, input evidence and protocol confidence",
         )];
         for unknown in
             &self.transfer_memory(operation)?.read_evidence(address)[index as usize].unknown
@@ -1462,7 +1462,7 @@ impl Simulator {
     }
     /// The registered low-power entry and its tCKPDE/tCKSRE valid-cycle count
     /// in the entry epoch. The pin monitor counts these edges; the
-    /// command-level ideal clock compiles them to time (SPEC section 6).
+    /// command-level ideal clock compiles them to time (docs/architecture.md).
     pub(crate) fn clock_stop_rule(&self) -> Result<Option<(u64, u64)>> {
         let ck = self.low_power_ck.unwrap_or(self.ck());
         let (start, disable) = if let Some(start) = self.self_refresh_entered {
@@ -1888,7 +1888,7 @@ impl Simulator {
             "ClockStopped",
             "CK",
             format!(
-                "no CK edge from {end} fs until a new epoch; cycle-counted intervals pause; SPEC section 6"
+                "no CK edge from {end} fs until a new epoch; cycle-counted intervals pause; docs/architecture.md"
             ),
             None,
             None,
@@ -1910,7 +1910,7 @@ impl Simulator {
                 crate::contracts::RuleRef::new("CK", &fault.source),
                 crate::contracts::RuleRef::new(
                     "model.clock.stop",
-                    "SPEC sections 6 (clock epochs) and 10: stop at a CK fault, retain accepted effects; no clock continuation contract",
+                    "docs/architecture.md (clock epochs) and 10: stop at a CK fault, retain accepted effects; no clock continuation contract",
                 ),
             ],
             evidence_complete: true,
@@ -2025,10 +2025,10 @@ impl Simulator {
             kind: DiagnosticKind::ExternalObligationFailed, causes,
             rules: if read {
                 vec![crate::contracts::RuleRef::new("READ.WDQS", &fault.source),
-                    crate::contracts::RuleRef::new("model.read.abort-physical-train", "SPEC section 10: stop at physical READ WDQS fault; array and delivered outputs retained, undelivered dependent outputs failed; no physical continuation contract")]
+                    crate::contracts::RuleRef::new("model.read.abort-physical-train", "docs/architecture.md: stop at physical READ WDQS fault; array and delivered outputs retained, undelivered dependent outputs failed; no physical continuation contract")]
             } else {
                 vec![crate::contracts::RuleRef::new("WRITE.WDQS", &fault.source),
-                    crate::contracts::RuleRef::new("model.write.abort-physical-train", "SPEC section 10: stop at physical WRITE fault; preserve confirmed effects, fail unfinished scoped work; no physical continuation contract")]
+                    crate::contracts::RuleRef::new("model.write.abort-physical-train", "docs/architecture.md: stop at physical WRITE fault; preserve confirmed effects, fail unfinished scoped work; no physical continuation contract")]
             },
             evidence_complete: true,
             evidence_limit: None,
@@ -2079,7 +2079,7 @@ impl Simulator {
         self.stopped = host_action == HostAction::Stop;
         let mut rules = vec![crate::contracts::RuleRef::new(
             "model.failure-policy",
-            "SPEC section 10: separate rejected candidates, accepted obligations, internal errors and host policy",
+            "docs/architecture.md: separate rejected candidates, accepted obligations, internal errors and host policy",
         )];
         let mut evidence_complete = false;
         if !failure.refresh_violations.is_empty() {
@@ -2141,7 +2141,7 @@ impl Simulator {
                 let parity_failure = plan.obligations[reference.index as usize].parity.is_some();
                 rules.push(crate::contracts::RuleRef::new(
                     if parity_failure { "model.write.parity-obligation" } else { "model.write.invalidate-beat" },
-                    if parity_failure { "JESD238B.01 section 6.4.2; missing parity evidence fails its obligation, preserving array data" } else { "SPEC section 10: digital WRITE fault contract; only known target beat is invalidated; dependent facts remain failed" },
+                    if parity_failure { "JESD238B.01 section 6.4.2; missing parity evidence fails its obligation, preserving array data" } else { "docs/architecture.md: digital WRITE fault contract; only known target beat is invalidated; dependent facts remain failed" },
                 ));
                 causes.push(Cause::Command {
                     operation: plan.id.clone(),
@@ -2348,7 +2348,7 @@ impl Simulator {
             FailureKind::Input | FailureKind::UnboundInput | FailureKind::TerminalWriteInput => {
                 rules.push(crate::contracts::RuleRef::new(
                     "model.input-evidence",
-                    "SPEC sections 4.2/9/10: rejected input evidence never becomes a ledger fact; the input item is the cause",
+                    "docs/architecture.md and docs/profiles-and-adaptation.md: rejected input evidence never becomes a ledger fact; the input item is the cause",
                 ));
                 EvidenceLimit::InputEvidence
             }
@@ -2449,7 +2449,7 @@ impl Simulator {
             self.validate_command_address(&input.command, &catalog)?;
         }
         batch.commands.sort_by(|a, b| a.id.cmp(&b.id));
-        // SPEC section 6 same-time policy, identical for normalized and
+        // docs/standards-and-limits.md same-time policy, identical for normalized and
         // sampled inputs: an asynchronous reset or supply assertion precedes
         // every same-time device effect; a wrapper event follows them all.
         // Initialization controls and port events are independent inputs, so
@@ -2822,7 +2822,7 @@ impl Simulator {
         self.ids.insert(id);
         Ok(())
     }
-    /// Confirmed WSP sampling, independent of R/C command slots. SPEC section 6
+    /// Confirmed WSP sampling, independent of R/C command slots. docs/architecture.md
     /// same-time policy: WSP-sourced operations follow every same-time mission
     /// effect (inputs, decode, milestones, outputs and audits), never ties with
     /// them by queue sequence.
@@ -2986,7 +2986,7 @@ impl Simulator {
             let plan = self.contracts.get(&outcome.transfer)?;
             // A valid outcome for a READ already cancelled, delivered no later
             // than its first data UI, is ignored like other evidence for
-            // cancelled work (SPEC section 6 same-time policy).
+            // cancelled work (docs/standards-and-limits.md same-time policy).
             if !plan.is_write()
                 && plan.cancellation.is_some()
                 && at <= plan.obligations[0].at
@@ -3104,7 +3104,7 @@ impl Simulator {
         // boundary, so an unrelated new command cannot erase a valid beat.
         // Evidence for work the device already cancelled (reset or a
         // destructive wrapper access) is ignored, as the pin receivers
-        // ignore the rest of an old train (SPEC section 6 same-time
+        // ignore the rest of an old train (docs/standards-and-limits.md same-time
         // policy; section 4.3 lets inputs be undefined during reset).
         // Only well-formed evidence at the cancelled slot's own time
         // qualifies, so the rule does not depend on plan retention and
@@ -3498,7 +3498,7 @@ impl Simulator {
                     .mode
                     .clone();
                 if loopback {
-                    // Section 6.8.2 h (REF:6054): in Register, MISR and LFSR
+                    // Section 6.8.2 h: in Register, MISR and LFSR
                     // Compare modes the WRITE parity logic stays active over
                     // the received (raw) lanes; elsewhere the write data, and
                     // with it the parity result, is not defined (X).
@@ -3859,7 +3859,7 @@ impl Simulator {
         }
         if let Some(source) = prepared.reset_source {
             self.contracts.reset_state_sources(reference);
-            self.reset_mission_state("device reset; SPEC section 10 reset fault policy");
+            self.reset_mission_state("device reset; docs/architecture.md reset fault policy");
             self.observe_reset_started(&input.id, source)?;
         }
         if matches!(action, crate::lifecycle::InitAction::Complete) {
@@ -4103,7 +4103,7 @@ impl Simulator {
                     fact: FactKey::TestPortAction,
                 });
             self.reset_mission_state(
-                "HBM_RESET; JESD238B.01 section 13.5.3; SPEC section 10 reset policy",
+                "HBM_RESET; JESD238B.01 section 13.5.3; docs/architecture.md reset policy",
             );
             // HBM_RESET is a functional reset (13.5.3) and reloads the
             // shadow; a hard repair's reset must still be RESET_n (Table 133
@@ -4322,7 +4322,7 @@ impl Simulator {
                 limit,
                 crate::contracts::RuleRef::new(
                     "model.duration-bound",
-                    "SPEC section 9: the bound accrues base tREFI at the Table 44 rate in force; only the obligation fails, no data consequence",
+                    "docs/profiles-and-adaptation.md: the bound accrues base tREFI at the Table 44 rate in force; only the obligation fails, no data consequence",
                 ),
             ],
             evidence_complete: true,
@@ -4380,7 +4380,7 @@ impl Simulator {
                 crate::contracts::RuleRef::new("WRST_n asynchronous reset", "JESD238B.01 Table 106"),
                 crate::contracts::RuleRef::new(
                     "model.repair.interrupted",
-                    "SPEC section 10: the reset executes; the repair's outcome is unknown and never completes",
+                    "docs/architecture.md: the reset executes; the repair's outcome is unknown and never completes",
                 ),
             ],
             evidence_complete: true,
@@ -5081,7 +5081,7 @@ impl Simulator {
             self.memory
                 .invalidate_for_ecc_test(&operation, SimTime(self.now));
             self.observe("EccEngineTestEntered",&operation,
-                "array retention not guaranteed; SPEC digital policy invalidates array certainty; JESD238B.01 section 6.9.6".into(),None,None);
+                "array retention not guaranteed; project digital policy invalidates array certainty; JESD238B.01 section 6.9.6".into(),None,None);
         }
         if let Some(raa) = prepared.raa {
             if let Some(reference) = &prepared.source {
@@ -5179,7 +5179,7 @@ impl Simulator {
             }
             if exited.is_some() {
                 self.self_refresh_exit_ck = Some(self.ck());
-                // Section 6.2.1.1 (REF:1951): Self Refresh exit resets the
+                // Section 6.2.1.1: Self Refresh exit resets the
                 // internal READ DBIac state to LOW.
                 self.read_dbi = Default::default();
             }
@@ -5596,7 +5596,7 @@ impl Simulator {
                     // "Access command": ACT/READ/WRITE (with AP) by the text;
                     // PRE/REF/RFM included as a declared project policy. Low
                     // power entry/exit/hold, MRS, NOPs and port actions are
-                    // not accesses (design decision #9).
+                    // not accesses.
                     && !matches!(
                         i.command,
                         Command::ModeRegisterSet { .. }
@@ -5726,7 +5726,7 @@ impl Simulator {
     fn refresh_obligation_rule(&self) -> crate::contracts::RuleRef {
         let mut rule = crate::contracts::RuleRef::new(
             "refresh.controller-obligation",
-            "JESD238B.01 section 6.3.2.5; SPEC section 9: fixed-temperature, declared-epoch refresh accounting",
+            "JESD238B.01 section 6.3.2.5; docs/profiles-and-adaptation.md: fixed-temperature, declared-epoch refresh accounting",
         );
         if let Some(config) = &self.config.raw().refresh_accounting {
             rule.parameters.push(crate::contracts::ParameterBinding {

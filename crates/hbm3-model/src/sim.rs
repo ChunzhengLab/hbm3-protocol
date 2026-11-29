@@ -1,4 +1,4 @@
-//! The event kernel (SPEC section 6, "事件顺序"). One typed key orders every
+//! The event kernel (docs/architecture.md, "事件顺序"). One typed key orders every
 //! scheduled effect: physical time, delta (zero-time propagation round),
 //! region, then a sequence that only makes the order deterministic. The core,
 //! its clocked sub-monitors and the label scheduler of `hbm3 schedule` all use
@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// timestamp; `Audit` holds deadline audits after outputs; `Wrapper` holds
 /// IEEE1500-sourced operations, after all same-time mission work; `Release`
 /// holds RESET_n release, after every same-time effect, so the merged reset
-/// (RESET_n LOW or HBM_RESET) never shows a zero-width release (SPEC
-/// section 6 same-time table).
+/// (RESET_n LOW or HBM_RESET) never shows a zero-width release (docs/standards-and-limits.md,
+/// same-time arbitration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Region {
     AsyncReset,

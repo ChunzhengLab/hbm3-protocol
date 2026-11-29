@@ -47,7 +47,7 @@ impl RefreshRounds {
     pub fn assess_barrier(&self, bank: BankKey, at: u64) -> Option<RoundViolation> {
         // R.1-12: select Table 35 notes 3/4's per-SID round scope.
         // Sections 6.3.2.6/7 leave the following SID unqualified; the
-        // choice and its cross-SID permission are recorded in JEDEC-REVIEW.
+        // choice and its cross-SID permission are recorded in docs/standards-and-limits.md.
         let round = self.rounds.get(&(bank.pc, bank.sid))?;
         (at < round.barrier).then_some(RoundViolation {
             bank,
@@ -166,7 +166,7 @@ impl RefreshRounds {
 /// and the 9 x tREFI gap are measured in this phase; the dense limit uses
 /// the current effective tREFI in physical time. With a constant rate this is
 /// exactly the fixed-interval rule of section 6.3.2.5; across a band change
-/// it is a model policy (the standard gives no conversion), see SPEC.
+/// it is a model policy (the standard gives no conversion), see docs/standards-and-limits.md.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Ledger {
     serviced: u64,
@@ -683,7 +683,7 @@ impl RefreshAccounting {
             self.banks.keys().copied().collect(),
         )?;
         // Same-time order: settle the old rate segment and apply the new
-        // band, then resume, service and pause (SPEC section 6).
+        // band, then resume, service and pause (docs/architecture.md).
         enum Action<'a> {
             Rate(u64),
             Resume,

@@ -1,62 +1,75 @@
+English | [简体中文](README.zh-CN.md)
+
 # HBM3 Protocol Model
 
-依据 JEDEC JESD238B.01 实现的 HBM3 数字行为模型，用 Rust 编写。它接收带时间的命令或引脚激励，维护器件的协议状态与存储内容，推进时间，并输出数据、事件记录，以及带标准出处的违例与诊断。主要用于开发、调试和验证 HBM3 控制器的协议行为。
+A deterministic digital behavioral simulator for **JEDEC JESD238B.01 (HBM3)**, implemented in Rust. The model consumes timestamped command batches or four-state digital pin waveforms, maintains protocol state and sparse array storage, advances femtosecond discrete-event time, and produces data beats, causal event traces, VCD waveforms, and standards-referenced diagnostics. Its primary purpose is developing, debugging, and verifying HBM3 memory controller protocol logic.
 
-模型的核心思路是**由操作推导后果，而不是逐条查表**：每个命令声明自己的前提、效果、资源占用和未来义务，模型由这些事实的组合推出命令是否合法、何时合法、执行后会发生什么。这样既能发现未逐条列举的组合错误（例如 WRITE 之后过早的 READ with AP 会让自动预充电早于写恢复），又不会为了拒绝错误序列而误拒标准允许的并行操作。
+The simulator is built around **compositional consequence derivation rather than static rule-table lookup**. Each operation compiles into an explicit plan declaring its state preconditions, bound mode-register snapshot, bus and interval claims, produced milestones, and future controller or device obligations. A shared ledger evaluates candidates against active plans and state provenance—catching unenumerated cross-operation hazards (for instance, a `WRITE` followed by an early same-bank `READ with Auto-Precharge` that satisfies `tWTR` yet schedules row close before write recovery completes) without serializing legal parallelism across pseudo-channels, bank groups, or the semi-independent row/column command buses.
 
-## 特点
+## Key Properties
 
-- **仿真，而非静态检查**：维护 bank 状态与存储内容；没有新命令时，时间推进也会产生数据输出、自动预充电、恢复完成、义务超期等后果。
-- **组合约束**：所有命令共用一套判定，给出 `Allowed / BlockedUntil / Indeterminate / NeedsAction / Unsupported` 五种结论，并附带规则出处、阻断原因和条件最早开始时间。
-- **参数带来源**：每个时序参数都写明来源（JEDEC、厂商、系统或 synthetic）；缺失的参数不会被默认值补上，而是让相关判定返回 Indeterminate。
-- **未知保持未知**：四态逻辑（0/1/X/Z）；未写入的存储是未知而非 0；标准未定义的情形明确报告为不确定或不支持，不替器件猜答案。
-- **两种入口，一个核心**：命令级入口直接输入逻辑命令；引脚级入口输入 CA、DQ、WDQS 等引脚电平，经 setup/hold 采样与命令组装后进入同一个核心。两条路径有差分测试保证一致。
-- **可复现**：同一配置、输入和构建产生逐字节相同的 trace；支持单步执行、快照与跨进程恢复、按参考 trace 逐字节回放校验。
+- **Simulation, not passive checking**: Advancing time without new host inputs still drives scheduled READ outputs, auto-precharge execution, precharge/refresh completions, hold-window confirmations, and autonomous deadline failures for missing controller inputs or refresh overruns.
+- **Five-valued compositional decisions**: Read-only queries (`Simulator::evaluate`) and live command commits share a single evaluator returning `Allowed`, `BlockedUntil`, `Indeterminate`, `NeedsAction`, or `Unsupported`, accompanied by `RuleRef` standard citations, causal blockers, and conditional earliest-start lower bounds.
+- **Mandatory parameter provenance**: Every profile parameter carries explicit source metadata (`Jedec`, `Vendor`, `System`, or `Synthetic` with document and locator strings). Missing parameters never fall back to silent defaults; unconfigured capabilities or uncertified speed-bin regimes evaluate to `Indeterminate` or `Unsupported`.
+- **Four-state logic and separated trust**: Pins and storage distinguish `0`, `1`, `X`, and `Z`. Unwritten memory bits remain unknown (`known_mask = 0`) rather than zero-filled, while `DataEvidence` tracks protocol and physical faults independently of bit certainty.
+- **Dual entry paths, one core**: Command-level scenarios submit logical commands and ideal beats directly to `Simulator`; pin-level scenarios drive differential `CK`, `R[9:0]`, `C[7:0]`, `WDQS`, `DQ/DBI/DPAR/ECC/SEV/RD`, and IEEE 1500 `WSP` bumps through setup/hold/pulse-width receivers into the same `Simulator`. Differential test suites verify projection equivalence across both paths.
+- **Device consequences decoupled from host policy**: Report-only conditions mandated to execute by JESD238B.01 (such as CA parity errors driving `AERR`) preserve command execution while allowing the host to continue or pause for inspection (`ReportPolicy::Pause`).
+- **Byte-exact replay and build-bound snapshots**: Identical configuration, input bytes, and build identity produce byte-identical JSONL traces. Single-channel and multi-channel sessions serialize in-flight obligations, partial pin samples, and output queues into SHA-256-framed snapshots verified against compiler and source digests.
 
-## 功能范围
+## Protocol Coverage
 
-| 领域 | 内容 |
+| Domain | Modeled Behavior |
 |---|---|
-| 命令与时序 | ACT/READ/WRITE/PRE/PREab、自动预充电、Table 32/33/93 的命令间隔与恢复组合、同刻命令的兼容性 |
-| 模式寄存器与初始化 | MR0–9/11/14/15；§4.1 冷启动全流程与 Table 7 时间界；RESET_n 与 HBM_RESET 功能复位 |
-| 刷新 | REFab/REFpb、每 SID 刷新轮次、刷新债务记账、RFM/ARFM、温度补偿刷新档位与 CATTRIP |
-| 低功耗与时钟 | power-down、自刷新、停钟与重启、自刷新中变频 |
-| 数据通路 | WRITE/READ DBI、数据 parity 与 DERR、CA parity 与 AERR、用户 metadata |
-| ECC | on-die ECC 的可见读行为（SEV 编码、阈值过滤）、ECC 引擎测试模式、Auto ECS 的回写/计数/日志/扫描评估（厂商引擎结果作为输入） |
-| 训练 | WDQS-to-CK 对齐、DCM/DCA |
-| IEEE1500 | BYPASS、DEVICE_ID、温度读出、MBIST 外壳、HBM_RESET、CHANNEL_ID、MODE_REGISTER_DUMP_SET、ECS 日志、lane repair、行修复与自修复、loopback MISR/LFSR、EXTEST、CHANNEL_DISABLE、WOSC；物理 WSP 端口 |
-| 引脚层 | R/C 命令总线解码、CK 双沿、WDQS/RDQS、DQ/DBI/DPAR/ECC/SEV/RD、setup/hold、四态总线解析、VCD 输出 |
-| 多通道 | 共享复位、IEEE1500 端口与器件级事实的多通道容器（Rust API；命令行 `run-stack` 与 `run-pin-stack`） |
+| **Topology & Array** | 16 Table 4 density profiles (2 Gb–32 Gb/channel, 1–4 SIDs, 16 banks/PC/SID), dual pseudo-channels (`PC0`/`PC1`), BL8 sparse storage (256-bit DQ + 16-bit user metadata) |
+| **Command Bus & Timing** | Semi-independent `R[9:0]` / `C[7:0]` decoding, 3-edge `ACT` (`first_rise` vs `actual_activation`), dual-edge `PREpb`/`PREab` & Table 32 adjacency, `RD`/`WR`/`RDA`/`WRA`, Table 33 & Table 93 interval and recovery composition |
+| **Lifecycle & Mode Registers** | Full §4.1 cold-boot sequence (`PowerStable` → `RESET_n`/`WRST_n` → static `CK` → `PDE`/`CNOP` → `PDX` → `MRS` → `Ready`), Table 7 bounds, Figure 7 floating-`CK` disable path, `RESET_n` OR `HBM_RESET` functional reset, `MR0–9`, `11`, `13–15`, per-period speed-bin latency validation |
+| **Refresh, RFM & Thermal** | `REFab`/`REFpb`, per-`(PC, SID)` 16-bank round tracking & Table 34 mixed refresh counter, `tRAS(max)`/`tPD(max)`, bank-level refresh debt accounting, 4-level `RFM`/`ARFM` RAA counters & cross-channel agreement check, Table 44 `TEMP[1:0]` rate scaling & sticky `CATTRIP` |
+| **Low Power & Clock Epochs** | Active/precharged power-down (`PDE`/`PDX`), self-refresh (`SRE`/`SRX`), `tCKPDE`/`tCKSRE` valid-edge counting, clock stop, arbitrary-phase restart (5 stable cycles), self-refresh frequency changes, cycle-counted vs elapsed-time cross-epoch intervals |
+| **Data Path & Parity** | Write DBI & Read DBIac encoding/reset rules, data parity (`DPAR`, `PL = 0..4`, `n nCK + fs` `tPARDQ`, `DERR` window merging), CA parity (20-bit dual-edge, `AERR`, `tPARAC`, Figure 57 transitions, unconditional `APAR`/`ARFU` level monitoring), user metadata (`MR9 OP0`) |
+| **On-Die ECC & Auto ECS** | Read severity encoding (`SEV[1:0]`, Table 59) & `ERRTH` filtering (Table 60) from external engine outcomes, §6.9.6 ECC Engine Test Mode (`CW0`/`CW1`), Auto ECS writeback, `ERRCNT` windows, Table 57 error log priority, `18h` WDR readout, logical scan coverage & `tECSint` supply checks |
+| **Training & Clock Quality** | WDQS-to-CK phase alignment training (`/2` divider detector on `DERR`, `PDX`/`SRX` divider reset), Duty Cycle Monitor & Adjuster (`DCM`/`DCA`, `MR8 OP1`, `MR11` 7-step curves) |
+| **IEEE 1500 (WSP), Test & Repair** | Physical WSP AC (`tCKTP`, `tWRSTL`, `tWINIT1`, setup/hold, `tOVWSO`), Table 108 channel selection & Table 133 destructive classes; `BYPASS`, `DEVICE_ID`, temperature WDRs, `MBIST` shell, `HBM_RESET`, `CHANNEL_ID` (incl. `RD[3:0]`), `MODE_REGISTER_DUMP_SET`, soft/hard lane & row repair (`HS_REP_CAP`, `SELF_REP`, `FuseOutcome`, `SelfRepairOutcome`), `DWORD`/`AWORD` Galois MISR/LFSR loopback, 122-bit `EXTEST_RX`/`TX`, `CHANNEL_DISABLE`, `WOSC`, `DA` lockout & selection shell |
+| **Physical Pins & Multi-Channel** | Table 92 CA (`tIS`/`tIH`/`tCIPW`), WRITE (`tWDQS2DQ_I` latch, `tDIVW`/`tDIPW`, Table 39 groups), and READ (`tDQSS`, `tWDQS2DQ_O`, `tQH`/`tQW`, Table 38 groups) digital windows, occupancy-derived `READ → WRITE` turnaround, VCD export, `Stack` & `PinStack` device containers |
 
-各项的确切边界与未覆盖部分见 [能力与支持范围](docs/guide/02-capabilities.md)。
+## Scope Boundaries and Non-Goals
 
-## 快速开始
+- **Synthetic parameters only out of the box**: All profiles in `profiles/` use `kind: Synthetic` for mechanism verification and do not represent silicon sign-off for any commercial HBM3 device. `kind: Device` profiles are intentionally gated in `Config::validate` until populated and audited against a vendor datasheet (see [Profiles and Device Adaptation](docs/profiles-and-adaptation.md)).
+- **Digital behavioral boundary**: The model verifies discrete-event protocol timing, digital sampling apertures, four-state bus contention, and skew-group bounds. It does not model analog voltage ramps, signal integrity, eye diagrams, jitter, PVT drift, or `IDD` current draw, and it is not synthesizable RTL.
+- **Vendor-private internals remain explicit inputs**: Proprietary ECC H-matrices, codeword layouts, MBIST algorithms, `DA[39:1]` protocols, `MR10`/`MR12` fields, and `TCSR` internal oscillator curves are never fabricated. Where observable protocol state depends on vendor execution, outcomes are supplied as typed runtime evidence (`ecc_reads`, `ecs_cycles`, `FuseOutcome`, `SelfRepairOutcome`) or remain `X` / `Indeterminate`.
 
-需要 Rust 1.100.0（见 `rust-toolchain.toml`）。
+## Quickstart
+
+Requires **Rust 1.100.0** (pinned in [`rust-toolchain.toml`](rust-toolchain.toml); pass `+stable` if multiple toolchains are installed, and `--offline` when using a pre-populated Cargo cache).
 
 ```sh
-# 构建与测试
+# Build, lint, check formatting, and run a targeted integration test
 cargo build --workspace
-cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+cargo test -p hbm3-model --test write_contracts
 
-# 校验一个 profile
+# Validate a configuration profile
 cargo run -p hbm3-cli -- validate-profile profiles/synthetic.json
 
-# 命令级：ACT → WRITE → READ
-cargo run -p hbm3-cli -- run scenarios/basic-rw.jsonl --profile profiles/synthetic.json --until-fs 60000000 > basic.trace.jsonl
+# Run a command-level ACT -> WRITE -> READ scenario
+cargo run -p hbm3-cli -- run scenarios/basic-rw.jsonl \
+  --profile profiles/synthetic.json --until-fs 60000000 > /tmp/basic.trace.jsonl
 
-# 引脚级：双 PC 读写，并输出 VCD 波形
-cargo run -p hbm3-cli -- run-pins scenarios/pin-rw.jsonl --profile profiles/synthetic.json --vcd pin-rw.vcd > pin-rw.trace.jsonl
+# Run a dual-PC pin-level scenario and export a 1 fs VCD waveform
+cargo run -p hbm3-cli -- run-pins scenarios/pin-rw.jsonl \
+  --profile profiles/synthetic.json --vcd /tmp/pin-rw.vcd > /tmp/pin-rw.trace.jsonl
 
-# 回放并逐字节核对
-cargo run -p hbm3-cli -- replay scenarios/basic-rw.jsonl --profile profiles/synthetic.json --until-fs 60000000 --expect basic.trace.jsonl
+# Run a multi-channel command-level stack scenario
+cargo run -p hbm3-cli -- run-stack scenarios/stack-rw.jsonl > /tmp/stack.trace.jsonl
+
+# Replay from input bytes and verify byte-for-byte equivalence against a reference trace
+cargo run -p hbm3-cli -- replay scenarios/basic-rw.jsonl \
+  --profile profiles/synthetic.json --until-fs 60000000 --expect /tmp/basic.trace.jsonl
 ```
 
-全量测试较慢（部分引脚级测试文件单独就要几分钟）；开发时可以只跑相关的测试文件，例如 `cargo test -p hbm3-model --test mode_register_port`。离线环境加 `--offline`。
+> **Note on full test runs**: Running `cargo test --workspace` executes over 100 integration test binaries, including multi-millisecond cold-boot and differential pin suites, taking several minutes on a multi-core machine. Run individual `--test <name>` targets during iterative work.
 
-命令级输入是每行一个批次的 JSONL：
+A command-level scenario is newline-delimited JSON (`InputBatch` per timestamp, integer femtoseconds):
 
 ```json
 {"at": 0, "commands": [{"id": "act", "command": {"Activate": {"bank": {"pc": 0, "sid": 0, "bank": 0}, "row": 7}}}], "writes": []}
@@ -64,43 +77,34 @@ cargo run -p hbm3-cli -- replay scenarios/basic-rw.jsonl --profile profiles/synt
 {"at": 16000000, "commands": [], "writes": [{"transfer": "write", "index": 0, "beat": {"value": 100, "known_mask": 4294967295}}]}
 ```
 
-时间单位是飞秒。输出 trace 第一行是记录来源与检查范围的头部，之后每行一个事件（命令接受与提交、数据 beat、自动预充电、诊断等），最后一行是结束记录。全部子命令、输入输出格式与 Rust API 见 [使用方法与开发流程](docs/guide/05-workflows.md)。
+## Repository Layout
 
-## 仓库结构
-
-| 路径 | 内容 |
+| Path | Contents |
 |---|---|
-| `crates/hbm3-model` | 模拟核心库：事件内核、器件模型、共同约束账本、各功能部件、引脚会话、多通道容器 |
-| `crates/hbm3-cli` | 命令行工具 `hbm3`：运行、单步、回放、checkpoint/恢复、profile 校验 |
-| `profiles/` | 器件配置示例（全部为 synthetic 参数） |
-| `scenarios/` | 命令级、引脚级与 WSP 的输入场景 |
-| `spec-data/` | 嵌入的标准数据：ACT 编码与 Table 4 地址几何 |
-| `docs/` | 规格（`SPEC.md`）、标准歧义登记（`JEDEC-REVIEW.md`）与开发者指南（`guide/`） |
-| `scripts/` | 构建身份审计与变异检查脚本 |
+| [`crates/hbm3-model/`](crates/hbm3-model) | Core simulation library: discrete-event kernel, `Simulator`, shared `Ledger`, protocol subsystems, `ActPinSession`, `WspPinSession`, `Stack`, `PinStack`, and integration tests |
+| [`crates/hbm3-cli/`](crates/hbm3-cli) | `hbm3` CLI binary: batch runners, interactive steppers, checkpoint/resume, deterministic replay, profile validation, and provenance hashing |
+| [`spec-data/jesd238b01/`](spec-data/jesd238b01) | Embedded Table 4 address geometry (16 density codes) and Figure 17 / Table 30 `ACT` pin-slot catalog |
+| [`profiles/`](profiles) | Synthetic configuration profiles exercising core, low-power, parity, ECC/ECS, training, and WSP features |
+| [`scenarios/`](scenarios) | Command-level, pin-level, WSP, and multi-channel JSONL scenarios plus deterministic waveform generator |
+| [`scripts/`](scripts) | Build-identity audit and semantic mutation-testing harnesses |
+| [`docs/`](docs) | English release documentation (`docs/*.md`), Chinese translations (`docs/zh-CN/*.md`), and regression fixtures (`docs/review-cases/`) |
 
-## 文档
+## Documentation
 
-从 [开发者入门指南](docs/guide/README.md) 开始：
+| Document | Audience & Scope | 中文版 |
+|---|---|---|
+| [**Architecture and Internals**](docs/architecture.md) | Event kernel, `Simulator` transaction lifecycle, `OperationPlan` & `Ledger` composition, four-state trust, pin pipeline, multi-channel containers, snapshots, and module map | [架构设计与内部机制](docs/zh-CN/architecture.md) |
+| [**Protocol Model Reference**](docs/protocol-reference.md) | Normative domain-by-domain behavior modeled from JESD238B.01: topology, timing, lifecycle, strobes, refresh/RFM/thermal, clock epochs, DBI/parity/ECC/ECS, training, and IEEE 1500 | [HBM3 协议建模参考手册](docs/zh-CN/protocol-reference.md) |
+| [**CLI, Schemas, and Rust API**](docs/usage-and-api.md) | Build workflow, all 13 `hbm3` subcommands, JSONL input/trace/diagnostic schemas, Rust library usage, and the `profiles/` ↔ `scenarios/` catalog | [CLI、数据格式与 Rust API 指南](docs/zh-CN/usage-and-api.md) |
+| [**Profiles and Device Adaptation**](docs/profiles-and-adaptation.md) | Parameter provenance rules, clock/geometry representability, complete `hbm3-profile-0.1` field reference, feature dependencies, and datasheet adaptation runbook | [Profile 配置参考与真实器件适配指南](docs/zh-CN/profiles-and-adaptation.md) |
+| [**Standards Rulings and Known Limits**](docs/standards-and-limits.md) | JESD238B.01 internal ambiguity rulings, explicit digital model policies, vendor-evidence boundaries, and current implementation limits | [标准歧义裁决、模型契约与已知限制](docs/zh-CN/standards-and-limits.md) |
 
-1. [项目意图与建模原则](docs/guide/01-intent.md)
-2. [能力与支持范围](docs/guide/02-capabilities.md)
-3. [架构](docs/guide/03-architecture.md)
-4. [代码地图](docs/guide/04-code-map.md)
-5. [使用方法与开发流程](docs/guide/05-workflows.md)
-6. [在真实 HBM3/HBM3E 器件 spec 上适配](docs/guide/06-device-adaptation.md)
-7. [未裁决项与后续开发指南](docs/guide/07-open-items.md)
+## License
 
-规范性的设计要求见 [docs/SPEC.md](docs/SPEC.md)；标准内部的歧义、冲突及本模型采用的读法见 [docs/JEDEC-REVIEW.md](docs/JEDEC-REVIEW.md)。
+Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
-## 状态与限制
+## Standards Reference Notice
 
-- **参数是 synthetic 的**。随附的 profile 只用于验证机制，不代表任何真实器件；模型输出不能作为器件合规的证明。
-- **真实器件 profile 尚未开放**：`kind: Device` 的 profile 目前会被拒绝，需要先补上 profile 自身频点的速度档/MR 校验，并按器件资料审核 strobe 偏移。适配步骤见 [06](docs/guide/06-device-adaptation.md)。
-- **引脚层是数字模型**：strobe 偏移（tDQSS、tWDQS2DQ_O）由 profile 声明，未声明时为零；采用数字 setup/hold 窗口，不模拟电平、抖动、信号完整性或功耗。
-- **厂商内部内容保持未知**：ECC 算法、MBIST 引擎、自修复结果等由厂商定义的内容不会被虚构；需要时以外部输入提供（例如每次 READ 的 ECC 引擎结果）。
-- **命令级多通道的查询与单步**只能通过 Rust API；命令行的多通道入口（`run-stack`、`run-pin-stack`）只做批量运行。
-- 尚未完成的部分与待定的设计决策见 [07](docs/guide/07-open-items.md)。
+This simulator models protocol behavior specified in **JEDEC JESD238B.01** (High Bandwidth Memory DRAM: HBM3) and **IEEE Std 1500**. Standard documents are copyrighted by their respective organizations and are not distributed with releases of this project; all documentation cites canonical section, table, and figure numbers for lookup in authorized copies of the standards.
 
-## 标准资料
-
-模型依据 JEDEC JESD238B.01。标准文本受版权保护，不随发行包分发；文档中引用的章节号、表号与图号可直接在原文中查找（标注为 REF 的行号指项目内部使用的原文转换稿）。
+The standards are available from their publishers: JESD238B.01 from the [JEDEC standards catalog](https://www.jedec.org/document_search?search_api_views_fulltext=JESD238), and IEEE Std 1500 from [IEEE SA](https://standards.ieee.org/ieee/1500/7704/).

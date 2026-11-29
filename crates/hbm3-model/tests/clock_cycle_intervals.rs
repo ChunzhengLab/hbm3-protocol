@@ -1,5 +1,5 @@
 //! Intervals that require valid CK cycles across clock epochs (design
-//! decision #3; SPEC section 6 "时间经过与有效边沿"). Table 93 gives tPPD and
+//! decision #3; docs/architecture.md "时间经过与有效边沿"). Table 93 gives tPPD and
 //! tCCD in nCK; JESD238B.01 sections 6.3.4.1/6.3.4.2/6.5 let CK stop, restart
 //! at any phase and (in self refresh) change period. Expected times come from
 //! explicitly enumerated CK edges below, never from the model's own answers;
@@ -420,7 +420,7 @@ fn pin_stop_and_same_grid_restart_match_command_level_runs() {
     assert_eq!(c.inspect().clock_runs, expected);
 }
 
-/// Table 93 notes 7/19 with design decision #6: a legal CK stop after PDE
+/// Table 93 notes 7/19 with a legal CK stop after PDE
 /// (tCKPDE) can cut short the MR4 RAS count of an auto precharge that has
 /// not started (RDA at 13 ns, RAS 63 from activation at 3 ns: start 66 ns;
 /// CK stops at 34 ns). Whether the device counts on without CK is not

@@ -45,7 +45,7 @@ pub enum FactKey {
     SelfRefreshReady,
     AutoPrechargeStart,
     AutoPrechargeDone,
-    /// A fact recorded by the stack container (SPEC 4.7), not by a channel.
+    /// A fact recorded by the stack container (docs/architecture.md), not by a channel.
     StackFact,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +166,7 @@ pub enum Scope {
     Bank(BankKey),
     SameGroup(BankKey),
     OtherGroupInPc(BankKey),
-    /// Shared by every channel of the stack (SPEC 4.7): reset, power, the
+    /// Shared by every channel of the stack (docs/architecture.md): reset, power, the
     /// IEEE1500 port, CATTRIP and the ARFM level agreement.
     Device,
 }
@@ -559,7 +559,7 @@ pub struct RetentionView {
     pub physical_reads: usize,
     /// Background (refresh, RFM, self refresh, ECC test) facts and ECS scans
     /// and effects. Not yet compacted: they grow with a steady REF/ECS
-    /// workload (open item F in guide 07).
+    /// workload (a known limit in docs/standards-and-limits.md).
     pub background_facts: usize,
     pub ecs_scans: usize,
     pub ecs_effects: usize,
@@ -1446,7 +1446,7 @@ impl Ledger {
                         required: bound.at,
                         // A failed bound gives no time: waiting cannot meet
                         // it. A bound waiting on controller input is still a
-                        // conditional lower bound (guide 03 section 4.4).
+                        // conditional lower bound (docs/architecture.md, conditional earliest start).
                         earliest_start: if status != EvaluationStatus::NeedsAction
                             && request.at < bound.at
                         {
@@ -1780,7 +1780,7 @@ impl Ledger {
                 .map_err(Failure::internal)?
                 .mode;
             // DWORD loopback keeps the ECC buffers on and samples them as
-            // raw data (section 6.8.2 f, REF:6036).
+            // raw data (section 6.8.2 f).
             let md_enabled =
                 mode.mr9.is_some_and(|m| m & 1 != 0) || crate::loopback::enabled(mode.mr7);
             if md_enabled {

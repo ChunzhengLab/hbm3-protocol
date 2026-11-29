@@ -234,7 +234,7 @@ pub struct ClockEpochConfig {
     pub evidence: Evidence,
     /// Speed-bin data (vendor): the RL/WL codes valid at each declared
     /// period. After a frequency change the current MR configuration is
-    /// applicable only where declared (section 6.5); see SPEC section 6.
+    /// applicable only where declared (section 6.5); see docs/architecture.md.
     #[serde(default)]
     pub latency_ranges: Vec<LatencyRange>,
 }
@@ -262,7 +262,7 @@ impl MrSupportConfig {
     }
 }
 /// Inclusive MR2 RL and MR1 WL ranges a device supports at one CK period,
-/// and optionally its MR1 PL range there (section 6.4.3, REF:6054: the
+/// and optionally its MR1 PL range there (section 6.4.3: the
 /// supported PL "may be interface speed specific"). Without it the
 /// `data_parity` range is certified only at the profile's own period.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,7 +285,7 @@ impl ClockEpochConfig {
         self.latency_ranges.iter().find(|r| r.period_fs == period)
     }
 }
-/// Table 92 command/address input timings (REF:10169–10201) as digital
+/// Table 92 command/address input timings as digital
 /// times: tIS before and tIH after each sampling CK edge, and tCIPW, the
 /// narrowest level a CA input may hold. The VIH/VIL and VREFCA references
 /// of notes 5 and 27 are analog and not modeled. The values are speed-bin
@@ -386,7 +386,7 @@ impl CaInputConfig {
     }
 }
 /// WRITE data input timing of the unmatched WDQS-DQ path (section 6.3.3.3,
-/// REF:3848–3862; Table 92 REF:10300–10445; Figure 86). `wdqs2dq_i` is the
+/// Table 92 Figure 86). `wdqs2dq_i` is the
 /// device's internal WDQS-to-latch delay (tWDQS2DQ_I, 150–900 ps);
 /// `lane_offsets` are fixed per-lane latch offsets (signed fs, by DWORD-local
 /// pin name, applied to both PCs), limited by Table 92 tDQ2DQtra_I within a
@@ -402,7 +402,7 @@ pub struct WriteInputConfig {
     pub lane_offsets: std::collections::BTreeMap<String, i64>,
     pub offsets_evidence: Evidence,
 }
-/// Table 39 write de-skew groups of one DWORD (DWORD-local names; REF:4028–4064).
+/// Table 39 write de-skew groups of one DWORD (DWORD-local names).
 pub const WRITE_DESKEW_GROUPS: [&[&str]; 6] = [
     &["DQ0", "DQ1", "DQ2", "DQ8", "DQ9", "DQ10", "ECC0", "ECC1"],
     &["DQ3", "DQ4", "DQ11", "DQ12", "RD0", "DPAR"],
@@ -515,8 +515,8 @@ pub struct PinTimingConfig {
     #[serde(default)]
     pub read_offsets_evidence: Option<Evidence>,
 }
-/// Table 38 read de-skew groups of one DWORD (DWORD-local names; REF:3776–3820);
-/// RDQS is a regular output of T4 (REF:3780).
+/// Table 38 read de-skew groups of one DWORD (DWORD-local names);
+/// RDQS is a regular output of T4.
 pub const READ_DESKEW_GROUPS: [&[&str]; 6] = [
     &["DQ0", "DQ1", "DQ2", "DQ8", "DQ9", "DQ10", "ECC0", "ECC1"],
     &["DQ3", "DQ4", "DQ11", "DQ12", "RD0", "DPAR"],
@@ -965,7 +965,7 @@ pub struct Config {
     pub ck_origin_fs: u64,
     /// The profile's own tCK once a clock epoch moved to another period;
     /// its initial AP cycle fields are checked there, and their fit at the
-    /// current tCK is judged per command (SPEC section 6). Kept in
+    /// current tCK is judged per command (docs/architecture.md). Kept in
     /// snapshots (bincode needs every field); a profile file leaves it out.
     #[serde(default)]
     pub profile_ck_fs: Option<u64>,
@@ -1521,7 +1521,7 @@ impl Config {
             }
         }
         // Table 93 note 17: "a range of tCCDS + 1 to 2nCK is supported", read
-        // as tCCDS + 1..=tCCDS + 2 (JEDEC-REVIEW).
+        // as tCCDS + 1..=tCCDS + 2 (docs/standards-and-limits.md).
         if let Some(ccdr) = self.timings.get(&Timing::CcdReadSid)
             && !ccdr_supported(self.timings[&Timing::CcdShort].value, ccdr.value)
         {
@@ -1834,7 +1834,7 @@ impl Config {
                     return Err("refresh recovery parameters require fs".into());
                 }
             }
-            // Table 93 tRREFD = MAX(3 x tCK, 8 ns) (REF:11663): the time term
+            // Table 93 tRREFD = MAX(3 x tCK, 8 ns): the time term
             // is a floor; the 3 nCK term is its own cycle-counted rule.
             if refresh.rrefd.value < 8_000_000 {
                 return Err("refresh.rrefd below the Table 93 tRREFD time term 8 ns".into());

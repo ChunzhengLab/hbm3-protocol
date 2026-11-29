@@ -2,13 +2,13 @@
 //! Sources: JESD238B.01 Tables 30/31 (CA), §6.2/Table 29 (DBI),
 //! §6.4.2/Table 43/Figures 61–65 (DPAR/DERR), §6.9.2/Table 21
 //! (metadata and externally supplied ECC results), Tables 59/60 (SEV).
-//! SPEC §2 feature contracts, §4.6, §8, §10, §13.1: agreement alone is
+//! docs/standards-and-limits.md feature contracts, §4.6, §8, §10, §13.1: agreement alone is
 //! insufficient, so input commands/data and physical outputs have independent
 //! expectations. No Catalog encoder, DBI/parity helper, plan compiler or
 //! evaluate/checker is used as an oracle. Synthetic nominal CK/setup/hold and
 //! tPARDQ only; no vendor ECC algorithm or complete PHY compliance is claimed.
 //! Table 43 note 1's MR0 OP3 conflicts with its heading, §6.4.2 and Table 21;
-//! follow MR9 OP0 as explicitly resolved in SPEC §2, without changing ref/.
+//! follow MR9 OP0 as explicitly resolved in docs/standards-and-limits.md, without changing ref/.
 use hbm3_model::{
     act_pin_session::ActPinSession,
     config::Config,
@@ -791,7 +791,7 @@ fn project(
             }
             // Explicitly retained below, never silently ignored. This suite
             // supplies known writes: ECC READ uncertainty is in data_evidence,
-            // not a WRITE DataCommitted diagnostic (SPEC §2/§10).
+            // not a WRITE DataCommitted diagnostic (docs/standards-and-limits.md and docs/architecture.md).
             DeviceConsequence::DataCommitted { .. }
             | DeviceConsequence::MetadataCommitted { .. } => {
                 assert_eq!(d.kind, DiagnosticKind::DataUncertainty);
@@ -1319,7 +1319,7 @@ fn check_physical(
                 par_low += usize::from(!p);
                 bit(p)
             } else {
-                // SPEC §2 ECC contract: no vendor returned data means unknown,
+                // docs/standards-and-limits.md ECC contract: no vendor returned data means unknown,
                 // including the resulting DBI decision and parity.
                 assert_eq!(beat.known_mask, 0);
                 for lane in 0..32 {
@@ -1765,7 +1765,7 @@ fn data_parity_pl4_inclusion_and_report_without_lost_writes_agree() {
     data_parity_agree_at(4);
 }
 
-/// §6.9.2, Tables 21/59/60 and SPEC §2: explicit external outcomes,
+/// §6.9.2, Tables 21/59/60 and docs/standards-and-limits.md: explicit external outcomes,
 /// no inferred vendor algorithm/threshold; missing result/data stays unknown.
 #[test]
 fn ecc_outcomes_metadata_dbi_and_parity_agree_without_array_writeback() {

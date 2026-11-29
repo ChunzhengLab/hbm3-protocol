@@ -21,7 +21,7 @@ pub(crate) struct Episode {
     pub exit: Option<SimTime>,
     parity_suspended: bool,
     outputs_disabled: bool,
-    /// DWORD loopback was enabled before entry (section 6.8.2 c, REF:5998):
+    /// DWORD loopback was enabled before entry (section 6.8.2 c):
     /// the AWORD and DWORD buffers stay on and parity stays active.
     #[serde(default)]
     pub loopback: bool,

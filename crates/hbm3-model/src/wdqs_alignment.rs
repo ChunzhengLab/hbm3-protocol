@@ -105,7 +105,7 @@ impl Alignment {
             frontier: None,
         }
     }
-    /// Section 6.1 (REF:1798): after power-down or self-refresh exit the
+    /// Section 6.1: after power-down or self-refresh exit the
     /// WDQS divider is in its predefined state. WDQS is static through the
     /// low-power state, so the reset applies at the registered exit or, if
     /// the detector's frontier has passed it, at once.

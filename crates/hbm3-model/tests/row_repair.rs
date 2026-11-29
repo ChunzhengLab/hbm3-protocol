@@ -74,7 +74,7 @@ fn address(row: u32) -> BurstAddress {
         column: 3,
     }
 }
-// Tables 114/115 L14107–14146/L14189–14220: [0] START,
+// Tables 114/115: [0] START,
 // [16:1] ROW, [20:17] BANK, [22:21] SID, [23] PC, [24] UNDO,
 // [25] LOCK (hard [25:24] reserved). This is a literal host encoding.
 fn row_word(b: BankKey, row: u32, undo: bool, lock: bool) -> u32 {
@@ -85,7 +85,7 @@ fn row_word(b: BankKey, row: u32, undo: bool, lock: bool) -> u32 {
         | (u32::from(undo) << 24)
         | (u32::from(lock) << 25)
 }
-// Table 131 L16036–16066: override[8], rate[7:6], SID[5:4], type[3:2].
+// Table 131: override[8], rate[7:6], SID[5:4], type[3:2].
 // SR_PROGRESS[1:0] is read-only; deliberately set to 11 in host input.
 fn self_word(kind: u32, sid: u32, rate: u32, over: bool) -> u32 {
     3 | (kind << 2) | (sid << 4) | (rate << 6) | (u32::from(over) << 8)
@@ -176,8 +176,8 @@ impl Core {
             .collect()
     }
     fn query_capacity(&mut self, channel: u16) {
-        // §13.5.20 L15939/L15947 requires reading before programming.
-        // SPEC §2 chooses Capture since chip reset as project evidence policy;
+        // §13.5.20 requires reading before programming.
+        // docs/standards-and-limits.md chooses Capture since chip reset as project evidence policy;
         // JEDEC does not prescribe that epoch or equate Capture with reading.
         self.load((channel << 8) | 0x19);
         self.capture(2, Logic::Zero);
@@ -326,7 +326,7 @@ fn stack_step(
 
 #[test]
 fn tables_114_115_fields_lsb_first_capture_noop_and_start_gate() {
-    // L14091/L14171 Capture has no effect; Table 108 note 3 L13180 LSB first.
+    // Capture has no effect; Table 108 note 3 LSB first.
     for opcode in [7, 8] {
         let mut c = Core::fresh();
         let target = BankKey {
@@ -363,7 +363,7 @@ fn tables_114_115_fields_lsb_first_capture_noop_and_start_gate() {
 }
 #[test]
 fn table_130_capacity_gray_unknown_and_read_only_shift() {
-    // L15937–15951, Table 130 L15963–15992; no vendor count => X.
+    // Table 130; no vendor count => X.
     for count in [None, Some(0), Some(1), Some(2), Some(3)] {
         let mut config = cfg();
         config.row_repair.as_mut().unwrap().resources_per_bank = count.map(|count| {
@@ -394,7 +394,7 @@ fn table_130_capacity_gray_unknown_and_read_only_shift() {
 }
 #[test]
 fn table_132_not_run_and_unsupported_sids_are_zero_independent_of_wsi() {
-    // Table 132 L16082–16106: SID0 first, unsupported SID fields=00.
+    // Table 132: SID0 first, unsupported SID fields=00.
     for input in [Logic::Zero, Logic::One, Logic::X] {
         let mut c = Core::fresh();
         c.load(0x1c1b);
@@ -406,7 +406,7 @@ fn table_132_not_run_and_unsupported_sids_are_zero_independent_of_wsi() {
 }
 #[test]
 fn channel_selection_reserved_encodings_and_missing_configuration_are_atomic() {
-    // Table 108 L12979–12995/L13140–13180; note 2 ignores unselected WDR.
+    // Table 108; note 2 ignores unselected WDR.
     for op in [7u16, 8, 0x19, 0x1a, 0x1b] {
         let bad: &[u16] = if op < 0x1a {
             &[0x10, 0x1c, 0x1d, 0x1f]
@@ -461,7 +461,7 @@ fn channel_selection_reserved_encodings_and_missing_configuration_are_atomic() {
 }
 #[test]
 fn soft_group_write_read_undo_and_capacity_retention() {
-    // L14067/14069/14071/14075 + SPEC: a spare has no supplied data;
+    // project contract: a spare has no supplied data;
     // after Undo the unrefreshed mapped-out original is conservatively X.
     let mut c = Core::fresh();
     for r in [0x120, 0x121, 0x124, 0x125, 0x122] {
@@ -485,7 +485,7 @@ fn soft_group_write_read_undo_and_capacity_retention() {
 }
 #[test]
 fn soft_no_resource_is_ignored_without_corrupting_data() {
-    // L14067 expressly says ignore programming when no resources remain.
+    // expressly says ignore programming when no resources remain.
     let mut config = cfg();
     config
         .row_repair
@@ -506,10 +506,10 @@ fn soft_no_resource_is_ignored_without_corrupting_data() {
 
 #[test]
 fn soft_occupied_last_resource_ignores_a_different_row_without_data_loss() {
-    // §13.5.5 L14067: soft use does not decrement HS_REP_CAP, but consumes
+    // §13.5.5: soft use does not decrement HS_REP_CAP, but consumes
     // an available spare; programming with none left is ignored. A=0x120
     // and B=0x140 differ in RA5, outside the synthetic ignored bits RA0/RA2
-    // (L14069). This tests exhaustion by occupancy, not an initial count=0.
+    // This tests exhaustion by occupancy, not an initial count=0.
     let mut config = cfg();
     config
         .row_repair
@@ -554,9 +554,9 @@ fn soft_occupied_last_resource_ignores_a_different_row_without_data_loss() {
 
 #[test]
 fn soft_lock_undo_wrstr_and_two_reset_interpretations() {
-    // L14073/L14077, WRST_n L12810. Design decision #20: HBM_RESET functionally
+    // WRST_n. HBM_RESET functionally
     // equals RESET_n (§13.5.3), but the lock paragraph specifically names
-    // RESET_n LOW. SPEC retains locked repairs under HBM_RESET; a complete
+    // RESET_n LOW. project retains locked repairs under HBM_RESET; a complete
     // equivalence interpretation would clear and unlock them instead.
     let mut c = Core::fresh();
     let u = c.program(7, row_word(bank(), 0x120, false, false), 26);
@@ -588,7 +588,7 @@ fn soft_lock_undo_wrstr_and_two_reset_interpretations() {
 }
 #[test]
 fn soft_invalid_controls_and_vendor_dependent_repeat_reject_atomically() {
-    // L14073 vendor-specific repeated repair; L14077 mutually exclusive.
+    // vendor-specific repeated repair; mutually exclusive.
     let mut base = Core::fresh();
     let u = base.program(7, row_word(bank(), 0x120, false, false), 26);
     base.wait(u + S);
@@ -616,7 +616,7 @@ fn soft_invalid_controls_and_vendor_dependent_repeat_reject_atomically() {
 }
 #[test]
 fn repair_invalidation_timing_minus_one_exact_plus_one_fs() {
-    // Table 134 notes 9/10 L16483: UpdateWR falling edge -> invalidation.
+    // Table 134 notes 9/10: UpdateWR falling edge -> invalidation.
     for (op, delay) in [(7, S), (8, H)] {
         for reset in [false, true] {
             for delta in [-1i64, 0, 1] {
@@ -632,7 +632,7 @@ fn repair_invalidation_timing_minus_one_exact_plus_one_fs() {
                     update(true)
                 };
                 if delta < 0 && reset {
-                    // WRST_n is asynchronous (Table 106 L12684): it resets
+                    // WRST_n is asynchronous (Table 106): it resets
                     // the port, and the repair's outcome is unknown.
                     c.s.enqueue_batch(batch(at, Command::TestPort { event }))
                         .unwrap();
@@ -666,7 +666,7 @@ fn repair_invalidation_timing_minus_one_exact_plus_one_fs() {
 }
 #[test]
 fn hard_time_alone_stack_matches_core_and_poweroff_retains_fuses() {
-    // L14159/L14175–14177; HS_REP_CAP only changes on completion L15939.
+    // HS_REP_CAP only changes on completion.
     let mut c = Core::fresh();
     let u = c.program(8, row_word(bank(), 0x125, false, false), 26);
     let mut stack = replay(&c);
@@ -701,7 +701,7 @@ fn hard_time_alone_stack_matches_core_and_poweroff_retains_fuses() {
 }
 #[test]
 fn early_hard_reset_or_poweroff_is_unsupported_and_wholly_withdrawn() {
-    // tHREP completion L14177 + SPEC: fuse outcome before completion is
+    // tHREP completion + project contract: fuse outcome before completion is
     // unknown; reject interruption without pretending a partial fuse state.
     for poweroff in [false, true] {
         let mut c = Core::fresh();
@@ -734,7 +734,7 @@ fn early_hard_reset_or_poweroff_is_unsupported_and_wholly_withdrawn() {
 
 #[test]
 fn bank_busy_blocks_instruction_loading_for_each_required_scope() {
-    // L14079 soft selected; L14161 hard all channels; L7226 self group.
+    // soft selected; hard all channels; self group.
     for code in [7, 8, 0x0108, 0x1c1a] {
         let mut c = Core::fresh();
         c.send(
@@ -788,9 +788,9 @@ fn refresh_cfg() -> Config {
 }
 #[test]
 fn soft_loaded_keeps_banks_idle_and_unloading_restores_commands() {
-    // Table 133 note 5 L16142 + §6.3.2.5 L2869/L2915: REF banks
+    // Table 133 note 5 + §6.3.2.5: REF banks
     // return to idle only on completion, so REF is not an idle-preserving
-    // exception. RFM and SRE likewise leave idle (SPEC §2).
+    // exception. RFM and SRE likewise leave idle (docs/standards-and-limits.md).
     for command in [
         Command::Activate {
             bank: bank(),
@@ -817,7 +817,7 @@ fn soft_loaded_keeps_banks_idle_and_unloading_restores_commands() {
     }
 }
 fn check_hard_load_busy_other_channel(broadcast: bool) {
-    // L14161 says ALL channels, irrespective of host API/broadcast shape.
+    // says ALL channels, irrespective of host API/broadcast shape.
     {
         let mut stack = Stack::new(BTreeMap::from([(0, cfg()), (1, cfg())])).unwrap();
         stack_step(
@@ -924,7 +924,7 @@ fn stack_load(stack: &mut Stack, t: &mut u64, code: u16) {
 }
 #[test]
 fn note4_next_step_lock_is_device_wide_but_destruction_is_selected_only() {
-    // Table 133 L16137–16142: undefined data/interface only on selected
+    // Table 133: undefined data/interface only on selected
     // channels; normal operation on ANY channel requires external RESET_n.
     for code in [8, 0x1c1a] {
         let (mut stack, mut t) = populated_stack();
@@ -1043,7 +1043,7 @@ fn note4_next_step_lock_is_device_wide_but_destruction_is_selected_only() {
     }
 }
 fn check_same_step_mission_withdrawal(command: Command) {
-    // Table 133 note 4 L16142 + SPEC §2: normal operation cannot
+    // Table 133 note 4 + docs/standards-and-limits.md: normal operation cannot
     // coincide with creating the device restriction, even via a local input.
     for code in [8, 0x1c1a] {
         {
@@ -1119,7 +1119,7 @@ fn note4_same_step_mrs_and_act_are_wholly_withdrawn() {
     }
 }
 fn check_nop_allowance(channel: u8) {
-    // §6.3.2.1 L2508 / §6.3.3.1 L3508: NOP prevents unwanted commands
+    // §6.3.2.1 / §6.3.3.1: NOP prevents unwanted commands
     // during idle/wait and does not affect ongoing operations. Thus Table
     // 133 note 4's normal-operation restriction does not prohibit NOP.
     for code in [8, 0x1c1a] {
@@ -1175,7 +1175,7 @@ fn note4_same_step_and_next_step_rnop_cnop_remain_allowed() {
 }
 #[test]
 fn selected_channel_rnop_cnop_require_functional_reset() {
-    // Table 133 third group L16135–16142: the selected channel's interface
+    // Table 133 third group: the selected channel's interface
     // is undefined until Reset, as for MBIST/CHANNEL_ID. This is distinct
     // from note 4's device restriction, which allows NOP on other channels.
     // Issue NOP after WIR loading has completed, before any functional reset.
@@ -1209,7 +1209,7 @@ fn selected_channel_rnop_cnop_require_functional_reset() {
 
 #[test]
 fn note4_next_step_mrs_and_act_are_rejected_on_the_other_channel() {
-    // Table 133 note 4 L16142: both operations change normal core state;
+    // Table 133 note 4: both operations change normal core state;
     // unlike RNOP/CNOP, neither may proceed under the device reset duty.
     for code in [8, 0x1c1a] {
         for command in [
@@ -1246,7 +1246,7 @@ fn note4_next_step_mrs_and_act_are_rejected_on_the_other_channel() {
 
 #[test]
 fn complete_on_repairing_channel_requires_external_reset() {
-    // Table 133 note 4 L16142 also forbids transitioning to Ready.
+    // Table 133 note 4 also forbids transitioning to Ready.
     for code in [8, 0x1c1a] {
         let mut c = Core::fresh();
         c.load(code);
@@ -1262,8 +1262,8 @@ fn complete_on_repairing_channel_requires_external_reset() {
 }
 #[test]
 fn self_rep_table_131_progress_and_table_132_results_at_maximum() {
-    // Tables 66/67 L7192–7286; progress L16060–16066, no invented phase.
-    // 12H density 0010 supports SID0/1/2 (Table 4 L450–565); SID3 is absent.
+    // Tables 66/67; progress, no invented phase.
+    // 12H density 0010 supports SID0/1/2 (Table 4); SID3 is absent.
     for (kind, delay) in [(1, TEST), (2, REPAIR), (3, HEAL)] {
         let mut config = cfg();
         config.density_code = "0010".into();
@@ -1298,13 +1298,13 @@ fn self_rep_table_131_progress_and_table_132_results_at_maximum() {
                     [Logic::X; 2]
                 }
             );
-            assert_eq!(&out[6..], &[Logic::Zero; 2]); // Unsupported SID3, L16106.
+            assert_eq!(&out[6..], &[Logic::Zero; 2]); // Unsupported SID3.
         }
     }
 }
 #[test]
 fn self_test_cancel_enforces_cancel_time_and_does_not_revive_old_run() {
-    // L7246, Table 131 note 1 L16066: only self-test can cancel;
+    // Table 131 note 1: only self-test can cancel;
     // progress becomes 00 and the next self repair waits tSELF_CANCEL.
     let mut base = Core::fresh();
     let old = base.program(0x1c1a, self_word(1, 0, 0, false), 9);
@@ -1345,7 +1345,7 @@ fn self_test_cancel_enforces_cancel_time_and_does_not_revive_old_run() {
 }
 #[test]
 fn self_running_rejects_unload_ambiguous_cancel_and_reserved_rate() {
-    // L7228 keep WIR; L7246/16066 cancel only self-test phase; rate L16045.
+    // keep WIR; cancel only self-test phase; rate.
     for (kind, status) in [
         (3, DecisionStatus::Indeterminate),
         (2, DecisionStatus::Unsupported),
@@ -1372,7 +1372,7 @@ fn self_running_rejects_unload_ambiguous_cancel_and_reserved_rate() {
             DecisionStatus::NeedsAction,
             "SELF_REP kept in WIR",
         );
-        // WRST_n is asynchronous (Table 106 L12684): it executes, the run
+        // WRST_n is asynchronous (Table 106): it executes, the run
         // is interrupted with unknown progress and result, and stops.
         let mut c = base.fork();
         c.s.enqueue_batch(batch(
@@ -1405,8 +1405,8 @@ fn self_running_rejects_unload_ambiguous_cancel_and_reserved_rate() {
 }
 #[test]
 fn self_rep_shared_capacity_changes_only_where_resources_can_be_consumed() {
-    // L7292/L7298 + Table 68 L7318–7378: count/outcome is vendor-specific;
-    // without a prior self-test, repair-only reports 00 (L7240).
+    // Table 68: count/outcome is vendor-specific;
+    // without a prior self-test, repair-only reports 00.
     for shared in [Some(false), Some(true), None] {
         for kind in [1, 2, 3] {
             let mut config = cfg();
@@ -1449,8 +1449,8 @@ fn self_rep_shared_capacity_changes_only_where_resources_can_be_consumed() {
 }
 #[test]
 fn normalized_snapshot_preserves_partial_wdr_pending_fuses_and_self_run() {
-    // L14175–14177 time-completion must survive snapshot; cancellation and
-    // partial shift registers are also protocol state (SPEC §6/§13.1).
+    // time-completion must survive snapshot; cancellation and
+    // partial shift registers are also protocol state (docs/architecture.md).
     let mut a = Core::fresh();
     a.query_capacity(0);
     a.load(8);
@@ -1484,7 +1484,7 @@ fn normalized_snapshot_preserves_partial_wdr_pending_fuses_and_self_run() {
     assert_eq!(a.s.inspect(), b.s.inspect());
 }
 
-// Physical WSP: Figures 100/106; Table 134 L16483. Every 20 ns cycle has
+// Physical WSP: Figures 100/106; Table 134. Every 20 ns cycle has
 // 1 ns required setup/0.5 ns hold in the synthetic profile (2 ns stimulus setup).
 type Pins = BTreeMap<u64, Vec<PinDrive>>;
 fn drive(e: &mut Pins, at: u64, pin: &str, value: Logic) {
@@ -1584,7 +1584,7 @@ fn run_pins(s: &mut WspPinSession, e: &Pins, from: u64, until: u64) {
 }
 #[test]
 fn physical_soft_repair_matches_normalized_and_restored_partial_shift() {
-    // Actual rising ShiftWR and falling UpdateWR; Table 114 L14107–14146.
+    // Actual rising ShiftWR and falling UpdateWR; Table 114.
     let mut w = Wire::new();
     w.load(0x19);
     w.cycle(false, None, true, false);
@@ -1664,9 +1664,9 @@ fn physical_soft_repair_matches_normalized_and_restored_partial_shift() {
 }
 
 fn check_pin_stack_repair_mrs_timing(early_fs: u64, separate_confirmation: bool) {
-    // Table 133 note 4 L16142 applies to the command's physical sample time,
+    // Table 133 note 4 applies to the command's physical sample time,
     // not the later host time that confirms its hold window. Table 31
-    // L2398–2423 MRS:
+    // MRS:
     // first C[7:0]=10000000, second=00101000 means MR1 <- 5 (LSB C0).
     // CA setup/hold = 10 ps; WSP hold = 0.5 ns, all synthetic. WIR UpdateWR
     // occurs at U, MRS's final CK falling edge at U-early_fs. BYPASS is a
@@ -1890,7 +1890,7 @@ fn pin_stack_positive_hold_detects_same_protocol_time_repair_mrs_conflict() {
 }
 #[test]
 fn pin_stack_mrs_one_fs_before_repair_is_legal_when_confirmed_together() {
-    // Table 133 note 4 L16142 applies from the repair's protocol time U.
+    // Table 133 note 4 applies from the repair's protocol time U.
     // A completed MRS at U-1 fs is not normal operation at/after U, even
     // when positive mission hold and pending WSP merge their confirmation.
     check_pin_stack_repair_mrs_timing(1, false);
@@ -1898,7 +1898,7 @@ fn pin_stack_mrs_one_fs_before_repair_is_legal_when_confirmed_together() {
 
 #[test]
 fn pin_stack_same_time_mrs_confirmed_before_hard_load_still_conflicts() {
-    // Table 133 note 4 L16142 / SPEC §2: normal operation at L is forbidden
+    // Table 133 note 4 / docs/standards-and-limits.md: normal operation at L is forbidden
     // regardless of confirmation batching. A hold=20 ps, B hold=10 ps,
     // WSP hold=0. B commits MRS(U) first; A loading at U must still roll back.
     check_pin_stack_repair_mrs_timing(0, true);
@@ -1906,10 +1906,10 @@ fn pin_stack_same_time_mrs_confirmed_before_hard_load_still_conflicts() {
 
 #[test]
 fn pin_stack_prior_mrs_confirmed_after_lock_is_not_retroactively_blocked() {
-    // Table 133 note 4 L16142 / SPEC §2: the device restriction begins at
+    // Table 133 note 4 / docs/standards-and-limits.md: the device restriction begins at
     // protocol time U. It cannot reject an earlier command just because its
     // evidence is confirmed later. Synthetic mission hold: A=10 ps, B=20 ps;
-    // WSP hold=0. Table 31 L2398–2423, literal MR1 <- 5 below.
+    // WSP hold=0. Table 31, literal MR1 <- 5 below.
     let mrs_start = 480 * NS; // Leave WRCK restart margin for every U offset.
     let mrs_end = mrs_start + NS / 2;
     for u in [mrs_end + 5_000, mrs_start, mrs_start - 5_000] {
@@ -2080,11 +2080,11 @@ fn pin_stack_prior_mrs_confirmed_after_lock_is_not_retroactively_blocked() {
 
 #[test]
 fn pin_stack_automatic_ready_uses_protocol_time_not_later_confirmation() {
-    // Table 133 note 4 L16142: normal operation is barred starting at U.
-    // §4.1 steps 6–7 L780–782 and §6.3.3.4 L4086: last MRS + tMOD.
+    // Table 133 note 4: normal operation is barred starting at U.
+    // §4.1 steps 6–7 and §6.3.3.4: last MRS + tMOD.
     // This physical fixture's last MRS is EXIT+248 ns; synthetic tMOD=10 ns
     // gives Ready=EXIT+258 ns. Delay the post-reset mission waveform 1000 ns
-    // to fit WIR shifting after tINIT3 (§4.4 L951). Only the final physical
+    // to fit WIR shifting after tINIT3 (§4.4). Only the final physical
     // UpdateWR differs between branches; no Complete or state editing.
     #[derive(serde::Deserialize)]
     struct InitPins {
@@ -2315,7 +2315,7 @@ fn pin_stack_automatic_ready_uses_protocol_time_not_later_confirmation() {
 
 #[test]
 fn pin_stack_pre_completed_before_load_is_idle_despite_different_holds() {
-    // §6.3.2.4 L2594–2596: idle at PRE edge + tRP. §13.5.6 L14161:
+    // §6.3.2.4: idle at PRE edge + tRP. §13.5.6:
     // all channels must be idle while HARD_REPAIR is loaded. Evaluate this
     // at the loading channel's protocol time U, not B's older confirmation
     // frontier. Synthetic tRP=10 ns; B completes PRE at U-5 ps.
@@ -2343,7 +2343,7 @@ fn pin_stack_pre_completed_before_load_is_idle_despite_different_holds() {
     }
     for half in 0..=160 {
         let at = first_ck + half * NS / 2;
-        // Table 30 L2038–2090 hand transcription, bank=PC=SID=0:
+        // Table 30 hand transcription, bank=PC=SID=0:
         // ACT row 0x120: R[9:0] = 006, 007, 083; PREpb = 001.
         let row = match half {
             0 => 0x006,
@@ -2449,7 +2449,7 @@ fn pin_stack_pre_completed_before_load_is_idle_despite_different_holds() {
 
 #[test]
 fn pin_stack_refresh_idle_after_load_cannot_retroactively_satisfy_bank_idle() {
-    // §6.3.2.5 L2869: idle only after REF completes; §13.5.6 L14161:
+    // §6.3.2.5: idle only after REF completes; §13.5.6:
     // all channels idle while 08h is loaded, including B without row_repair.
     // REF at 421 ns + synthetic tRFCab=40 ns finishes at U+5 ps.
     // B confirms that completion at U+15 ps; A confirms loading at U+20 ps.
@@ -2477,7 +2477,7 @@ fn pin_stack_refresh_idle_after_load_cannot_retroactively_satisfy_bank_idle() {
     }
     for half in 0..=164 {
         let at = refresh - NS + half * NS / 2;
-        // Table 30 L2132–2148 REFab: R0/R1 high, R2/PC/R8 low;
+        // Table 30 REFab: R0/R1 high, R2/PC/R8 low;
         // other inputs valid. No ACT or other normal command near U.
         let row = if half == 2 { 0x003 } else { 0x3ff };
         for i in 0..10 {
@@ -2621,8 +2621,8 @@ fn pin_stack_refresh_idle_after_load_cannot_retroactively_satisfy_bank_idle() {
 
 #[test]
 fn failed_auto_precharge_does_not_make_bank_idle_for_soft_repair_loading() {
-    // Table 133 note 5 L16142 requires actual bank idle. §6.3.2.4
-    // L2634: AP must complete its recovery and tRP. SPEC §10: failed
+    // Table 133 note 5 requires actual bank idle. §6.3.2.4
+    // AP must complete its recovery and tRP. docs/architecture.md: failed
     // write evidence cannot discharge a dependent close. No plan is queried.
     // Hand timeline: WRITE=100 ns, WRA=104 ns, WL=4 CK; their E values
     // are 106/110 ns. WR=20 CK -> WRA AP=130 ns, tRP=10 ns -> idle=140 ns,
@@ -2733,8 +2733,8 @@ fn failed_auto_precharge_does_not_make_bank_idle_for_soft_repair_loading() {
 
 #[test]
 fn row_sid_pc_bank_bit_positions_and_capacity_order_are_independent() {
-    // Tables 114/115 row/SID/PC L14119–14140/L14193–14214 and Table 130
-    // L15963–15992. Table 4 density 0011 = 16H: SID[1:0] both supported.
+    // Tables 114/115 row/SID/PC and Table 130
+    // Table 4 density 0011 = 16H: SID[1:0] both supported.
     let mut config = cfg();
     config.density_code = "0011".into();
     config.timings.insert(Timing::CcdReadSid, {
@@ -2776,8 +2776,8 @@ fn row_sid_pc_bank_bit_positions_and_capacity_order_are_independent() {
 }
 #[test]
 fn hard_reserved_controls_missing_granularity_and_resource_evidence_reject() {
-    // Table 115 [25:24] reserved L14189; vendor granularity L14069 and
-    // resource counts L14067/L15937; no invented replacement row/count.
+    // Table 115 [25:24] reserved; vendor granularity and
+    // resource counts; no invented replacement row/count.
     for control in [1 << 24, 1 << 25] {
         let mut c = Core::fresh();
         c.query_capacity(0);
@@ -2830,7 +2830,7 @@ fn hard_reserved_controls_missing_granularity_and_resource_evidence_reject() {
 }
 #[test]
 fn hard_external_reset_at_completion_preserves_fuses_and_clears_obligation() {
-    // L14159 reset required after completion, L14177 tHREP completion.
+    // reset required after completion, tHREP completion.
     for delta in [0, 1] {
         let mut c = Core::fresh();
         let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
@@ -2884,7 +2884,7 @@ fn awaiting_ready() -> (Core, u64) {
     (c, mrs + 34 * NS)
 }
 fn check_other_channel_complete() {
-    // Table 133 note 4 L16142: no channel may return to normal operation
+    // Table 133 note 4: no channel may return to normal operation
     // until RESET_n. Explicit Complete must honor the same device
     // restriction as mission commands. The control branch proves all other
     // initialization requirements are satisfied at the requested time.
@@ -2947,7 +2947,7 @@ fn note4_blocks_other_channel_explicit_complete() {
 
 #[test]
 fn note4_local_wir_update_and_other_channel_complete_withdraw_whole_batch() {
-    // Table 133 note 4 L16142: entering normal operation is forbidden too.
+    // Table 133 note 4: entering normal operation is forbidden too.
     // Channel 8 has satisfied every initialization timing requirement;
     // only channel 0 receives the WIR Update in this nonbroadcast batch.
     for code in [8, 0x1c1a] {
@@ -3027,8 +3027,8 @@ fn note4_local_wir_update_and_other_channel_complete_withdraw_whole_batch() {
 
 #[test]
 fn shared_capacity_remains_reported_until_self_repair_completion() {
-    // HS_REP_CAP updates on COMPLETION, L15939/L7292, not START. Inspect
-    // the resource state while SELF_REP must remain loaded (L7228), then
+    // HS_REP_CAP updates on COMPLETION, not START. Inspect
+    // the resource state while SELF_REP must remain loaded, then
     // read the actual WDR after its Table 67 maximum has elapsed.
     let mut config = cfg();
     config
@@ -3050,7 +3050,7 @@ fn shared_capacity_remains_reported_until_self_repair_completion() {
 
 #[test]
 fn external_reset_and_reinitialization_restore_stack_mission_after_hard_or_self() {
-    // L14159 / L7244 / Table 133 note 4 L16142: RESET_n followed by
+    // / / Table 133 note 4: RESET_n followed by
     // initialization restores operation. Merely unloading cannot do so.
     for code in [8, 0x1c1a] {
         let (mut stack, mut t) = populated_stack();
@@ -3165,7 +3165,7 @@ fn reset_preserving_wir(c: &mut Core) {
 }
 #[test]
 fn hs_rep_cap_capture_is_required_per_channel_not_just_instruction_loading() {
-    // §13.5.20 L15939/L15947 requires a prior read. SPEC §2 project
+    // §13.5.20 requires a prior read. docs/standards-and-limits.md project
     // evidence policy chooses one Capture on this channel since chip reset;
     // that evidence lifetime is not uniquely specified by JEDEC.
     for code in [7, 8] {
@@ -3205,7 +3205,7 @@ fn hs_rep_cap_capture_is_required_per_channel_not_just_instruction_loading() {
 }
 #[test]
 fn chip_reset_and_poweroff_invalidate_the_capacity_query() {
-    // L15939 + SPEC §2 query epoch: external chip reset / power-up.
+    // docs/standards-and-limits.md query epoch: external chip reset / power-up.
     let mut c = Core::fresh();
     c.query_capacity(0);
     c.load(8);
@@ -3234,8 +3234,8 @@ fn chip_reset_and_poweroff_invalidate_the_capacity_query() {
 }
 #[test]
 fn undo_and_lock_do_not_require_a_new_resource_query() {
-    // L14071/L14073 modify an existing resource. SPEC excludes these
-    // controls from L15939's allocation prerequisite. Do not query here;
+    // modify an existing resource. project excludes these
+    // controls from's allocation prerequisite. Do not query here;
     // absent-resource ambiguity must reach Unsupported, not HS_REP_CAP.
     for (undo, lock) in [(true, false), (false, true)] {
         let mut c = Core::fresh();
@@ -3261,7 +3261,7 @@ fn undo_and_lock_do_not_require_a_new_resource_query() {
 }
 #[test]
 fn repair_load_waits_for_refresh_completion_at_minus_one_exact_plus_one() {
-    // L2869/L2915: banks return to idle only when REF/REFpb finishes.
+    // banks return to idle only when REF/REFpb finishes.
     for (command, duration) in [
         (Command::RefreshAll { pc: 0 }, 40 * NS),
         (Command::RefreshBank { bank: bank() }, 10 * NS),
@@ -3296,9 +3296,9 @@ fn repair_load_waits_for_refresh_completion_at_minus_one_exact_plus_one() {
 }
 #[test]
 fn write_only_repair_shift_returns_old_bits_and_wrstr_preserves_them() {
-    // §13.3.2 L12796 explicitly says shift out the old content; §13.3.4
-    // L12810 exempts repair registers from WRST_n clearing. No START update
-    // is needed to test shift storage, and Capture is inert L14091/L14171.
+    // §13.3.2 explicitly says shift out the old content; §13.3.4
+    // exempts repair registers from WRST_n clearing. No START update
+    // is needed to test shift storage, and Capture is inert.
     for code in [7, 8] {
         let mut c = Core::fresh();
         c.load(code);
@@ -3317,7 +3317,7 @@ fn write_only_repair_shift_returns_old_bits_and_wrstr_preserves_them() {
 }
 #[test]
 fn hard_update_cannot_use_a_preprogram_reset_or_skip_the_new_capacity_query() {
-    // §13.5.6 L14159 "subsequent chip reset". Under SPEC's L15939
+    // §13.5.6 "subsequent chip reset". Under the project's
     // query-epoch rule a RESET_n -> unchanged 08h -> START Update cannot
     // yet program: RESET_n invalidated the required 19h Capture. Preserve
     // that missing prerequisite instead of bypassing it in the fixture.
@@ -3338,8 +3338,8 @@ fn hard_update_cannot_use_a_preprogram_reset_or_skip_the_new_capacity_query() {
         DecisionStatus::NeedsAction,
         "HS_REP_CAP before repair",
     );
-    // Table 133 note 4 L16142: reselecting 08h establishes the restriction
-    // before START Update. §13.5.6 L14159 requires a subsequent reset;
+    // Table 133 note 4: reselecting 08h establishes the restriction
+    // before START Update. §13.5.6 requires a subsequent reset;
     // a later Update must not move an already established lock forward.
     let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
     c.wait(u + H);
@@ -3359,7 +3359,7 @@ fn hard_update_cannot_use_a_preprogram_reset_or_skip_the_new_capacity_query() {
 }
 #[test]
 fn self_start_without_reloading_wir_reestablishes_postprogram_reset_requirement() {
-    // L7244 + Table 133 note 4 L16142. SELF_REP does not have the 19h
+    // Table 133 note 4. SELF_REP does not have the 19h
     // prerequisite, so RESET_n -> unchanged WIR -> Update is a legal path.
     let mut c = Core::fresh();
     c.load(0x1c1a);
@@ -3402,8 +3402,8 @@ fn self_start_without_reloading_wir_reestablishes_postprogram_reset_requirement(
 }
 #[test]
 fn hard_rejects_soft_resource_in_same_bank_including_locked_resources() {
-    // L14067/L14073 shared bank resources with vendor-specific ownership;
-    // SPEC does not invent which occupied spare can be permanently fused.
+    // shared bank resources with vendor-specific ownership;
+    // project does not invent which occupied spare can be permanently fused.
     for lock in [false, true] {
         let mut base = Core::fresh();
         let u = base.program(7, row_word(bank(), 0x120, false, false), 26);
@@ -3443,7 +3443,7 @@ fn hard_rejects_soft_resource_in_same_bank_including_locked_resources() {
 }
 #[test]
 fn shared_override_preserves_zero_and_the_last_reserved_resource() {
-    // §6.12 L7298 + Table 68 L7318–7378: absent resources stay absent;
+    // §6.12 + Table 68: absent resources stay absent;
     // override=0 leaves the last resource to host. Other outcomes lack a
     // vendor failure count and remain X. Changes happen at completion.
     for count in [0, 1, 2] {
@@ -3484,8 +3484,8 @@ fn shared_override_preserves_zero_and_the_last_reserved_resource() {
 }
 #[test]
 fn unshared_override_is_dont_care_and_shared_soft_conflict_is_sid_scoped() {
-    // Table 131 note 2 L16066: SHARED_OVERRIDE is don't-care when not
-    // shared. L7298: soft repairs left in the shared SID are not guaranteed.
+    // Table 131 note 2: SHARED_OVERRIDE is don't-care when not
+    // shared.: soft repairs left in the shared SID are not guaranteed.
     let mut c = Core::fresh();
     c.load(0x1c1a);
     let mut data = bits(self_word(3, 0, 0, false), 9);
@@ -3553,7 +3553,7 @@ fn local_load(stack: &mut Stack, t: &mut u64, ch: u8, code: u16) {
 }
 #[test]
 fn self_group_idle_check_reaches_channels_with_different_local_wirs_and_configs() {
-    // L7226 + Table 108 note 4 L13180: the group named by the selected
+    // Table 108 note 4: the group named by the selected
     // channel's declaration must be idle even if another channel received
     // no WIR or has a different declaration. Post-check is device-wide.
     for other in [1u8, 8] {
@@ -3639,7 +3639,7 @@ fn self_group_idle_check_reaches_channels_with_different_local_wirs_and_configs(
 }
 #[test]
 fn nonbroadcast_self_starts_cannot_run_both_groups_in_parallel() {
-    // §6.12 L7188 forbids parallel 1Ch and 1Dh; same-group channels may
+    // §6.12 forbids parallel 1Ch and 1Dh; same-group channels may
     // operate together. Use local inputs so shared WIR cannot mask this.
     for (other, code, allowed) in [(1, 0x1c1a, true), (8, 0x1d1a, false)] {
         let mut stack = Stack::new(BTreeMap::from([(0, cfg()), (other, cfg())])).unwrap();
@@ -3693,8 +3693,8 @@ fn nonbroadcast_self_starts_cannot_run_both_groups_in_parallel() {
 }
 #[test]
 fn row_repair_and_self_timing_hold_th_until_completion() {
-    // §4.4 L963: ALL applicable IEEE1500 timing requirements before Th;
-    // Table 134 notes 9/10 L16483 and Table 67 maxima L7250–7286.
+    // §4.4: ALL applicable IEEE1500 timing requirements before Th;
+    // Table 134 notes 9/10 and Table 67 maxima.
     for (code, word, width, delay) in [
         (7, row_word(bank(), 0x120, false, false), 26, S),
         (8, row_word(bank(), 0x120, false, false), 26, H),
@@ -3807,7 +3807,7 @@ fn interruption(
 }
 #[test]
 fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
-    // Table 106 L12684: WRST_n is asynchronous. Table 134 note 10 L16483:
+    // Table 106: WRST_n is asynchronous. Table 134 note 10:
     // tHREP runs from UpdateWR until the instruction is invalidated. The
     // fuse outcome of an early WRST_n is the model's unknown: neither stored
     // nor declared absent, and never completed later.
@@ -3895,7 +3895,7 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
         assert!(rows.reset_required.is_none());
         assert_eq!(rows.hard_unknown.len(), 1);
         assert!(rows.capacity_unknown.contains(&bank()));
-        // A power cycle keeps it too (section 13.5.6 L14159).
+        // A power cycle keeps it too (section 13.5.6).
         let mut stack = Stack::new(BTreeMap::from([(0, continuing(cfg()))])).unwrap();
         for b in &inputs {
             stack
@@ -3923,7 +3923,7 @@ fn wrst_cuts_hard_repair_executes_and_leaves_fuses_unknown_for_good() {
 }
 #[test]
 fn wrst_cuts_soft_repair_mapping_and_data_unknown_until_reset_n() {
-    // Table 134 note 9 L16483 (tSREP); section 13.5.5: RESET_n reverts soft
+    // Table 134 note 9 (tSREP); section 13.5.5: RESET_n reverts soft
     // repairs. The interrupted mapping is unknown, so is the group's data.
     use hbm3_model::response::{HostAction, InterruptedRepair};
     let mut c = Core::new(continuing(cfg()));
@@ -3976,7 +3976,7 @@ fn wrst_cuts_soft_repair_mapping_and_data_unknown_until_reset_n() {
 }
 #[test]
 fn wrst_cuts_self_repair_progress_and_result_unknown_never_complete() {
-    // Section 6.12 L7228: SELF_REP stays in the WIR while it runs; Table 67
+    // Section 6.12: SELF_REP stays in the WIR while it runs; Table 67
     // maximum time. Interrupted: SR_PROGRESS and the SID's result unknown,
     // shared resources unknown at once, and no later completion.
     use hbm3_model::response::InterruptedRepair;
@@ -4022,7 +4022,7 @@ fn wrst_cuts_self_repair_progress_and_result_unknown_never_complete() {
     assert_eq!(rows.self_repair.run, SelfRepairRun::NotRunning);
     assert!(rows.capacity_unknown.contains(&bank()));
     // Repair-only without a prior self-test starts with a known 00b result
-    // (section 6.12 L7240); interrupting it leaves the result unknown too.
+    // (section 6.12); interrupting it leaves the result unknown too.
     let mut c = Core::new(continuing(cfg()));
     let u = c.program(0x1c1a, self_word(2, 0, 0, false), 9);
     assert_eq!(c.s.row_repair().self_repair.results[0], Some(0));
@@ -4036,7 +4036,7 @@ fn wrst_cuts_self_repair_progress_and_result_unknown_never_complete() {
 }
 #[test]
 fn physical_wrst_low_during_tsrep_resets_without_wrck_and_is_not_rolled_back() {
-    // Table 106 L12684: WRST_n LOW resets the wrapper asynchronously, with
+    // Table 106: WRST_n LOW resets the wrapper asynchronously, with
     // no WRCK edge. StrictStop stops after the reset, which stays committed.
     let mut w = Wire::new();
     w.load(0x19);
@@ -4077,7 +4077,7 @@ fn physical_wrst_low_during_tsrep_resets_without_wrck_and_is_not_rolled_back() {
 }
 #[test]
 fn shared_wrst_cutting_hard_repair_is_not_withdrawn_by_the_stack() {
-    // Table 106 L12684: the shared WRST_n resets every wrapper; a stop
+    // Table 106: the shared WRST_n resets every wrapper; a stop
     // under StrictStop cannot withdraw the step and restore the old WIR.
     let mut c = Core::fresh();
     let u = c.program(8, row_word(bank(), 0x120, false, false), 26);
@@ -4099,7 +4099,7 @@ fn shared_wrst_cutting_hard_repair_is_not_withdrawn_by_the_stack() {
 }
 #[test]
 fn table66_self_rep_covers_each_stack_height_with_two_instructions_per_sid() {
-    // Table 66 (REF:7192–7219), by hand: 4H SID {0} in 2 instructions, 8H
+    // Table 66, by hand: 4H SID {0} in 2 instructions, 8H
     // {0,1} in 4, 12H {0,1,2} in 6, 16H {0,1,2,3} in 8 — one SELF_REP per
     // SID and channel group (1Ch, 1Dh). Heights by Table 4 density code.
     // The fixture's vendor groups are 1Ch = channels 0–7, 1Dh = 8–15.
@@ -4209,9 +4209,9 @@ fn code(v: u8) -> [Logic; 2] {
 }
 #[test]
 fn table68_six_rows_from_declared_vendor_outcomes() {
-    // Table 68 (REF:7300-7378): resources before, fails, SHARED_OVERRIDE,
+    // Table 68: resources before, fails, SHARED_OVERRIDE,
     // repairs this run (vendor count, note 1), resources after, Table 132
-    // result (REF:16103: 00 none, 01 fails remain, 10 unrepairable).
+    // result (: 00 none, 01 fails remain, 10 unrepairable).
     let bank0 = hbm3_model::row_repair::bank_index(bank());
     for (r, f, over, k, after, result) in [
         (1, 2, false, 0, 1, 0b10),
@@ -4224,7 +4224,7 @@ fn table68_six_rows_from_declared_vendor_outcomes() {
         (3, 2, true, 1, 2, 0b01),
         (3, 2, true, 2, 1, 0b00),
         // Beyond the table: one repair of three fails leaves two for one
-        // resource, which REF:7242 calls unrepairable.
+        // resource, which calls unrepairable.
         (2, 3, true, 1, 1, 0b10),
     ] {
         let mut c = shared_core(r);
@@ -4294,7 +4294,7 @@ fn self_repair_outcomes_outside_table68_or_unbound_are_refused() {
 }
 #[test]
 fn auto_repair_consumes_the_latched_fails_and_partial_evidence_stays_unknown() {
-    // REF:7236: after fails remain, auto-repair only (10b) repairs further
+    // after fails remain, auto-repair only (10b) repairs further
     // fails of the previous self-test until 00b.
     let bank0 = hbm3_model::row_repair::bank_index(bank());
     let mut c = shared_core(3);
@@ -4398,7 +4398,7 @@ fn shared_count_cfg(count: u8) -> Config {
 }
 #[test]
 fn stack_and_pin_stack_forward_self_repair_and_fuse_evidence_per_channel() {
-    // SELF_REP runs on a group of channels (section 6.12, REF:7188): each
+    // SELF_REP runs on a group of channels (section 6.12): each
     // channel's vendor outcome reaches its own core through the stack.
     let mut stack = Stack::new(BTreeMap::from([
         (0, shared_count_cfg(2)),

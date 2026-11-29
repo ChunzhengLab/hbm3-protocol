@@ -362,8 +362,8 @@ impl Physical {
 
 #[test]
 fn disable_bit_is_write_only_zero_never_reenables() {
-    // §13.5.16 L15580–15622 / Table125: bit0 W; Capture is inert,
-    // writing zero cannot enable. Update time is SPEC's tCHDIS realization.
+    // §13.5.16 / Table125: bit0 W; Capture is inert,
+    // writing zero cannot enable. Update time is the project's tCHDIS realization.
     let mut c = Core::fresh();
     c.load(0x14);
     c.shift(&[Logic::Zero]);
@@ -380,8 +380,8 @@ fn disable_bit_is_write_only_zero_never_reenables() {
 
 #[test]
 fn disable_tinit3_and_clock_window() {
-    // §13.5.16 L15580 and Figure7: after tINIT3, before first CK.
-    // SPEC maps the undocumented pre-tINIT3 subset to BYPASS only.
+    // §13.5.16 and Figure7: after tINIT3, before first CK.
+    // project maps the undocumented pre-tINIT3 subset to BYPASS only.
     // tINIT3 belongs to the physical initialization evidence contract;
     // normalized TestPort intentionally does not claim pin-window checking.
     let mut early = Physical {
@@ -448,7 +448,7 @@ fn disable_tinit3_and_clock_window() {
 
 #[test]
 fn broadcast_disable_requires_capability_and_clean_history() {
-    // §13.5.16 L15582: ONLY BYPASS/DEVICE_ID before the all-channel form.
+    // §13.5.16: ONLY BYPASS/DEVICE_ID before the all-channel form.
     for prior in [0, 0x0e] {
         let mut c = Core::fresh();
         c.load(prior);
@@ -468,7 +468,7 @@ fn broadcast_disable_requires_capability_and_clean_history() {
         "all-channel CHANNEL_DISABLE",
     );
     // A single-channel CHANNEL_DISABLE is also "another instruction"
-    // (L15582); only the all-channel form itself does not count, so loading
+    // only the all-channel form itself does not count, so loading
     // it again stays eligible (project reading).
     let mut c = Core::fresh();
     c.load(0x1f14);
@@ -505,7 +505,7 @@ fn broadcast_disable_requires_capability_and_clean_history() {
 
 #[test]
 fn disabled_channel_ignores_extest_channel_id_and_rejects_commands() {
-    // L15580: EXTEST_RX/TX and CHANNEL_ID must not react; Table133 still
+    // EXTEST_RX/TX and CHANNEL_ID must not react; Table133 still
     // requires reset after loading CHANNEL_DISABLE (even before bit1).
     let mut base = Core::fresh();
     base.program(0x14, 1);
@@ -523,7 +523,7 @@ fn disabled_channel_ignores_extest_channel_id_and_rejects_commands() {
 }
 #[test]
 fn disabled_channel_rejects_commands_and_initialization() {
-    // §13.5.16 L15580: no mission commands; Table133 destructive state.
+    // §13.5.16: no mission commands; Table133 destructive state.
     let mut base = Core::fresh();
     base.program(0x14, 1);
     let mut c = base.fork();
@@ -547,8 +547,8 @@ fn disabled_channel_rejects_commands_and_initialization() {
 
 #[test]
 fn disable_reset_sources_require_reset_n_and_wrst_together() {
-    // §13.5.16 L15584 / Figure7: both reset inputs LOW. HBM_RESET is
-    // explicitly not a substitute in SPEC; a standalone WRST preserves it.
+    // §13.5.16 / Figure7: both reset inputs LOW. HBM_RESET is
+    // explicitly not a substitute in the project contract; a standalone WRST preserves it.
     let mut base = Core::fresh();
     base.program(0x14, 1);
     let mut wrst = base.fork();
@@ -571,7 +571,7 @@ fn disable_reset_sources_require_reset_n_and_wrst_together() {
 
 #[test]
 fn physical_disable_floats_inputs_drives_hiz_and_wso_low() {
-    // §13.5.16 L15580 and Figure7 note1 L995: CK/WDQS may float;
+    // §13.5.16 and Figure7 note1: CK/WDQS may float;
     // all DWORD/RDQS/DERR device buffers off, WSO remains LOW.
     let mut p = Physical::new(0);
     p.load(0x14);
@@ -742,7 +742,7 @@ fn pin_stack_disabled_channel_does_not_block_other_channels_mrs() {
 
 #[test]
 fn wosc_count_layout_and_hand_calculated_elapsed_cycles() {
-    // §6.10.1 L6887–6901, Tables127/128 L15753–15796.
+    // §6.10.1, Tables127/128.
     // 13.5 synthetic periods -> 13 whole propagations; WDR=(13<<1)|1=27.
     let mut c = Core::new(config(true), 0);
     c.program(0x16, 1);
@@ -761,7 +761,7 @@ fn wosc_count_layout_and_hand_calculated_elapsed_cycles() {
 
 #[test]
 fn wosc_overflow_boundary_is_two_to_the_twenty_four() {
-    // §6.10.1 L6893–6901 / Table128: maximum valid count 2^24-1.
+    // §6.10.1 / Table128: maximum valid count 2^24-1.
     for count in [(1u64 << 24) - 1, 1 << 24, (1 << 24) + 1] {
         let mut c = Core::new(config(true), 0);
         c.program(0x16, 1);
@@ -779,7 +779,7 @@ fn wosc_overflow_boundary_is_two_to_the_twenty_four() {
 
 #[test]
 fn wosc_undeclared_period_remains_unknown() {
-    // §6.10.1 vendor-specific WDQS delay: SPEC cannot invent a period.
+    // §6.10.1 vendor-specific WDQS delay: project cannot invent a period.
     let mut cfg = config(true);
     cfg.wosc.as_mut().unwrap().period = None;
     let mut c = Core::new(cfg, 0);
@@ -791,7 +791,7 @@ fn wosc_undeclared_period_remains_unknown() {
 
 #[test]
 fn wosc_wrst_preserves_counting_but_reset_n_invalidates() {
-    // §6.10.1 L6899–6903 distinguishes the two reset sources.
+    // §6.10.1 distinguishes the two reset sources.
     let mut base = Core::new(config(true), 0);
     base.program(0x16, 1);
     let u = base.t;
@@ -815,7 +815,7 @@ fn wosc_wrst_preserves_counting_but_reset_n_invalidates() {
 
 #[test]
 fn wosc_repeated_start_keeps_the_run_and_hbm_reset_leaves_it_unknown() {
-    // §6.10.1 L6889–6899 / §13.5.18: 1 starts, 0 stops. A further 1 while
+    // §6.10.1 / §13.5.18: 1 starts, 0 stops. A further 1 while
     // running is no new start (project reading): the count runs from the
     // first start. HBM_RESET (§13.5.3) is not named for the oscillator:
     // the disturbed run's result is unknown, not continued. The WSP keeps
@@ -854,7 +854,7 @@ fn wosc_repeated_start_keeps_the_run_and_hbm_reset_leaves_it_unknown() {
 
 #[test]
 fn wosc_operates_in_power_down_and_self_refresh_without_clocks() {
-    // §6.10.1 L6887 expressly names both low-power states and no clocks.
+    // §6.10.1 expressly names both low-power states and no clocks.
     for sr in [false, true] {
         let mut cfg = config(true);
         let power: Config =
@@ -884,7 +884,7 @@ fn wosc_operates_in_power_down_and_self_refresh_without_clocks() {
 
 #[test]
 fn da_lockout_mr8_only_channels_a_and_e() {
-    // §13.1.1 L12594, Table20 note3 L1549: OP0 RFU on other channels.
+    // §13.1.1, Table20 note3: OP0 RFU on other channels.
     for channel in [0, 4, 1, 3, 5, 15] {
         let mut c = Core::new(config(true), channel);
         if matches!(channel, 0 | 4) {
@@ -906,7 +906,7 @@ fn da_lockout_mr8_only_channels_a_and_e() {
 
 #[test]
 fn da_lockout_survives_mrs_zero_reset_n_and_hbm_reset() {
-    // §13.1.1 L12594: only removal of power clears the lock.
+    // §13.1.1: only removal of power clears the lock.
     let mut c = Core::new(config(true), 0);
     c.mrs(1);
     c.mrs(0);
@@ -934,7 +934,7 @@ fn da_lockout_survives_mrs_zero_reset_n_and_hbm_reset() {
 
 #[test]
 fn pin_stack_da_selection_until_lockout() {
-    // §13.1 L12552 / §13.2.1 L12606: DA0 HIGH selects the vendor-defined
+    // §13.1 / §13.2.1: DA0 HIGH selects the vendor-defined
     // port (the selection shell is modeled; DA functions are not); X is not
     // a selection. MRS uses handwritten Table31.
     let mut stack = da_stack();
@@ -1009,7 +1009,7 @@ fn snapshots_preserve_pending_wosc_disable_and_da_lock() {
 
 #[test]
 fn da_only_profile_accepts_lockout_without_unrelated_mr8_features() {
-    // L12594 / Table20 note3: DA lockout has no prerequisite DCM, ECS,
+    // / Table20 note3: DA lockout has no prerequisite DCM, ECS,
     // ARFM or WDQS-alignment capability. Keep the successful assertion.
     let mut cfg = config(true);
     cfg.duty_cycle = None;
@@ -1020,7 +1020,7 @@ fn da_only_profile_accepts_lockout_without_unrelated_mr8_features() {
 
 #[test]
 fn disabled_channel_reenables_in_either_reset_falling_order() {
-    // §13.5.16 L15584 requires both LOW, not simultaneous falling edges.
+    // §13.5.16 requires both LOW, not simultaneous falling edges.
     // Keep CK static: the all-Hi-Z Figure7 initialization is outside scope.
     for first in ["RESET_n", "WRST_n"] {
         let mut p = Physical::new(0);
@@ -1060,8 +1060,8 @@ fn disabled_channel_reenables_in_either_reset_falling_order() {
 
 #[test]
 fn disable_hiz_record_uses_update_edge_and_wrst_keeps_wso_low() {
-    // §13.5.16 L15580/L15596; Table134 note19 gives a maximum tCHDIS,
-    // without a value. SPEC chooses immediate UpdateWR protocol time U.
+    // §13.5.16; Table134 note19 gives a maximum tCHDIS,
+    // without a value. project chooses immediate UpdateWR protocol time U.
     // Check the actual output record, not the later hold-confirmation time.
     let mut p = Physical::new(0);
     p.load(0x14);
@@ -1098,7 +1098,7 @@ fn disable_hiz_record_uses_update_edge_and_wrst_keeps_wso_low() {
 
 #[test]
 fn disabled_decode_and_wdr_ignore_unconfigured_extest_and_channel_id() {
-    // §13.5.16 L15580: no response even to these instructions. A disabled
+    // §13.5.16: no response even to these instructions. A disabled
     // channel therefore cannot require their optional timing capabilities.
     let mut cfg = config(false);
     cfg.extest = None;
@@ -1131,7 +1131,7 @@ fn disabled_decode_and_wdr_ignore_unconfigured_extest_and_channel_id() {
 
 #[test]
 fn da_lock_bit_readback_is_sticky_and_wrapper_cannot_modify_it() {
-    // §13.1.1 L12594 and Table20 note3 L1549: OP0 cannot be cleared
+    // §13.1.1 and Table20 note3: OP0 cannot be cleared
     // without power removal; MODE_REGISTER_DUMP_SET cannot set or clear it.
     // Table122: MR8 OP0 is WDR bit64. Literal host image follows Tables
     // 11–27, with synthetic WL4/RL6/WR10/RAS20/RTP4 and MR6=12h.
@@ -1191,7 +1191,7 @@ fn da_lock_bit_readback_is_sticky_and_wrapper_cannot_modify_it() {
 
 #[test]
 fn reset_n_keeps_da_lockout_bit_readback_one() {
-    // §13.1.1 L12594 / Table20 note3 L1549: only power removal clears
+    // §13.1.1 / Table20 note3: only power removal clears
     // OP0. Minimal trace: channel a MRS MR8=1, then external RESET_n.
     // Other MR8 bits can become unknown; assert only the public OP0 view.
     for wrst_low in [true, false] {
@@ -1211,9 +1211,9 @@ fn reset_n_keeps_da_lockout_bit_readback_one() {
 
 #[test]
 fn wosc_powerup_defaults_and_device_configuration_agreement() {
-    // §6.10.1 L6887/L6897 and Table128: VALID defaults0, no initial
+    // §6.10.1 and Table128: VALID defaults0, no initial
     // count is specified. The oscillator is device-global, not per channel.
-    // SPEC rejects inconsistent declarations in both stack constructors.
+    // project rejects inconsistent declarations in both stack constructors.
     for period_known in [false, true] {
         let mut cfg = config(false);
         if !period_known {
@@ -1256,8 +1256,8 @@ fn wosc_powerup_defaults_and_device_configuration_agreement() {
 
 #[test]
 fn da0_settles_earlier_pending_lock_mrs_before_selection() {
-    // §13.1.1 L12594 + Table31: the earlier sampled MRS locks DA.
-    // SPEC's physical hold delays confirmation, not command chronology.
+    // §13.1.1 + Table31: the earlier sampled MRS locks DA.
+    // the project's physical hold delays confirmation, not command chronology.
     // Compare a single late DA0 submission with explicit empty advancement.
     let hold = 100_000;
     let s = ActPinSession::with_columns(
@@ -1371,7 +1371,7 @@ fn da0_settles_earlier_pending_lock_mrs_before_selection() {
 }
 
 // 补充用例（代表性变异 wso-not-low）：
-// §13.5.16 L15580 要求禁用通道的 WSO 静态 LOW；这里检查物理 WSO 输出
+// §13.5.16 要求禁用通道的 WSO 静态 LOW；这里检查物理 WSO 输出
 // 事件流本身，而不只是会话的 wso() 查询值。
 #[test]
 fn disabled_channel_wso_output_stream_is_low() {
@@ -1413,7 +1413,7 @@ fn floating_physical() -> Physical {
 }
 #[test]
 fn figure7_floating_ck_initialization_completes_channel_disable() {
-    // Figure 7 note 1 (REF:995-997): CK may be High-Z throughout the
+    // Figure 7 note 1: CK may be High-Z throughout the
     // initialization sequence with channel disable; the disable itself
     // comes after RESET_n release and tINIT3 (section 13.5.16).
     let mut p = floating_physical();
@@ -1528,7 +1528,7 @@ fn device_level(log: &[(u8, ReadPinSnapshot)], pc: u8, pin: &str, at: u64) -> Lo
 }
 #[test]
 fn tchdis_keeps_buffers_on_until_the_declared_maximum() {
-    // §13.5.16 REF:15596 and Table 134 notes 19/20: the buffers are off at
+    // §13.5.16 and Table 134 notes 19/20: the buffers are off at
     // the latest tCHDIS after the UpdateWR; the realization uses the
     // declared maximum, and that deadline needs no further host input.
     let chdis = 50 * NS;
@@ -1616,7 +1616,7 @@ fn tchdis_snapshot_inside_the_window_turns_the_buffers_off_on_time() {
 }
 #[test]
 fn reenable_before_tchdis_cancels_the_pending_buffer_off() {
-    // Both resets LOW re-enable the channel (REF:15584); a buffer-off
+    // Both resets LOW re-enable the channel; a buffer-off
     // deadline still pending from the disable must not fire afterwards.
     let chdis = 2_000 * NS;
     let mut c = config(false);
@@ -1655,7 +1655,7 @@ fn reenable_before_tchdis_cancels_the_pending_buffer_off() {
 }
 #[test]
 fn reenabled_receivers_see_the_level_held_during_disable() {
-    // REF:15584: re-enabled by both resets LOW, then the stable-power
+    // re-enabled by both resets LOW, then the stable-power
     // initialization. The host made CK static while the buffers were off
     // (Figure 7 lets it float before); the re-enabled receivers take that
     // held level, so the reset release is a tINIT2 static-CK release and
@@ -1724,7 +1724,7 @@ fn shared_at(stack: &mut PinStack, at: u64, shared: Vec<PinDrive>) -> Result<(),
 }
 #[test]
 fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
-    // §13.1 REF:12552-12556: DA0 HIGH enables DA[39:1] and disables the
+    // §13.1: DA0 HIGH enables DA[39:1] and disables the
     // IEEE1500 port; CATTRIP/TEMP stay driven but are not valid; DA0 LOW
     // (or floating: pull-down) disables it, and normal operation resumes
     // only after the stable-power initialization (RESET_n LOW after exit).
@@ -1799,7 +1799,7 @@ fn da_session_ignores_the_wrapper_and_locks_normal_operation_until_reset() {
 }
 #[test]
 fn da_enable_needs_stable_power_and_tinit1() {
-    // §13.1 REF:12554: after tINIT0 and at least tINIT1; RESET_n level is
+    // §13.1: after tINIT0 and at least tINIT1; RESET_n level is
     // irrelevant (held LOW here).
     let tinit1 = 200_000 * NS;
     for (at, ok) in [(tinit1 - 1, false), (tinit1, true)] {
@@ -1830,7 +1830,7 @@ fn da_enable_needs_stable_power_and_tinit1() {
 }
 #[test]
 fn pin_stack_power_off_clears_lockout_da_session_and_pending_work() {
-    // §13.1.1 REF:12594: the MR8 OP0 lockout survives every reset, only
+    // §13.1.1: the MR8 OP0 lockout survives every reset, only
     // power removal clears it. A DA session and its lock, and every event
     // pending in the old sessions, end with the supplies. The host's held
     // levels (RESET_n HIGH here) stay driven into the unpowered channel.

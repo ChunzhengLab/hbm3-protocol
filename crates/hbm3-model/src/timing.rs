@@ -184,7 +184,7 @@ impl Rule {
 }
 /// As `evaluate`, with the device's valid CK runs: a cycle-counted interval
 /// ends at its reference's `n`-th same-phase tick that CK actually carries
-/// (SPEC section 6; design decision #3); a time interval keeps physical
+/// (docs/architecture.md); a time interval keeps physical
 /// elapsed time. Without `clock`, CK is taken as one continuous epoch.
 pub fn evaluate_with_clock(
     rules: &[Rule],

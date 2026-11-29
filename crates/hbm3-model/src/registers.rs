@@ -208,7 +208,7 @@ impl ModeRegisters {
                         // Known reset defaults of unprogrammed fields. MR8:
                         // Table 20 OP[3:0] default 0. MR9: Table 21 marks
                         // OP2/OP4/OP5/OP7 default 0; Table 55 ("Default All
-                        // Disabled") also gives OP6 ECSCEM = 0 (JEDEC-REVIEW
+                        // Disabled") also gives OP6 ECSCEM = 0 (docs/standards-and-limits.md
                         // R.1#26). Initialization must still program MR9
                         // explicitly (section 6.9.4).
                         None if (match address {

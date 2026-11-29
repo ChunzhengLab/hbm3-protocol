@@ -1,4 +1,4 @@
-//! 温度与刷新档位的回归测试。Oracle 来自校对原文与 SPEC §4.7/§9，不复用核心判定。
+//! 温度与刷新档位的回归测试。Oracle 来自校对原文与 docs/architecture.md and docs/profiles-and-adaptation.md，不复用核心判定。
 //! JESD238B.01 §6.3.2.5/6、§6.6.1/Table 44、§6.6.2/Table 18 NOTE 1、
 //! §4.1/Table 7、§4.3、§6.9.6、§13.5.4/Table 133。
 //! 所有时间参数均为 synthetic；测试通过不代表真实器件合规。
@@ -220,7 +220,7 @@ fn regression_1_ecc_exit_inter_edge_switch_and_later_switch_audit_on_time() {
 
 #[test]
 fn regression_2_downshift_retains_services_outside_old_short_window() {
-    // §6.3.2.5 + SPEC §9：(t-current_tREFI,t] 最多九次。
+    // §6.3.2.5 + docs/profiles-and-adaptation.md：(t-current_tREFI,t] 最多九次。
     // 第八次仍在4×，使短窗外历史有机会被裁剪；再降档扩窗。
     let key = BankKey {
         pc: 0,
@@ -443,7 +443,7 @@ fn regression_4b_pin_mrs_and_new_band_keep_distinct_effect_times() {
     assert_mrs_band_times(None, t);
 }
 
-// SPEC §4.7：MR7 输出在 MRS 事实时刻 T，不能因宿主空推进移至确认时刻。
+// docs/architecture.md：MR7 输出在 MRS 事实时刻 T，不能因宿主空推进移至确认时刻。
 // 实测插入20.505ns空推进后，CATTRIP错误记在20.510ns而非20.500ns。
 #[test]
 fn regression_4b_pin_mrs_and_new_band_keep_distinct_effect_times_under_polling() {
@@ -469,7 +469,7 @@ fn assert_mrs_band_times(poll: Option<u64>, t: u64) {
 
 #[test]
 fn regression_5_same_time_force_handoff_is_atomic_and_channel_symmetric() {
-    // Table18 NOTE1：OR 所有通道；SPEC §4.7：同刻效果统一汇入。
+    // Table18 NOTE1：OR 所有通道；docs/architecture.md：同刻效果统一汇入。
     let expected = vec![out(20 * NS + NS / 2, ThermalPin::Cattrip, One)];
     for (from, to) in [(0, 2), (2, 0)] {
         let mut s = stack(config());

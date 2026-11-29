@@ -56,7 +56,7 @@ def generate(name, dqss, until):
         for prefix, bits in (("R", row), ("C", column)):
             for lane, bit in enumerate(bits):
                 drive(at - 20_000, f"{prefix}{lane}", bit)
-        # Tables 30/31 note 2: APAR (and ARFU, REF:1991) stay valid even with
+        # Tables 30/31 note 2: APAR (and ARFU) stay valid even with
         # CA parity disabled.
         drive(at - 20_000, "ARFU", False)
         drive(at - 20_000, "APAR", False)

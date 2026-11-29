@@ -702,7 +702,7 @@ fn functional_reset_holds_high_or_low_until_tinit3_and_default_op7_is_known() {
         s.drain_thermal_outputs();
         // A real trip in the hold drives HIGH at once and stays (6.6.2); the
         // Figure 5 hold only keeps the old level from being cleared
-        // (design decision #13).
+        //
         s.run_until(SimTime(reset + NS)).unwrap();
         let during = if trip_during { One } else { held };
         assert_eq!(s.cattrip(), during);
@@ -1030,7 +1030,7 @@ fn pin_cold_start_outputs_at_tinit6_and_tinit3_without_clock_or_work() {
 
 #[test]
 fn pin_functional_reset_shows_a_new_trip_at_once_and_keeps_it() {
-    // Design decision #13: a real trip during the reset
+    // a real trip during the reset
     // hold drives HIGH immediately and stays; the hold only keeps an older
     // level from being cleared. The test first pinned the delayed reading.
     let mut s = pin_stack(mrs_config());

@@ -1,4 +1,4 @@
-//! Stack container and cross-channel couplings (SPEC 4.7). Sources:
+//! Stack container and cross-channel couplings (docs/architecture.md). Sources:
 //! CATTRIP Table 18 note 1, section 6.6.2, sections 4.1/4.3 and Figure 5
 //! footnote 1; IEEE1500 selection section 13.2.3 and Table 108; ARFM section
 //! 6.3.2.8; RESET_n/HBM_RESET sections 4.3 and 13.5.3. Synthetic parameters.
@@ -456,7 +456,7 @@ fn reset_n_cancels_pending_work_in_every_channel_without_ghosts() {
     assert!(s.diagnostics().is_empty() && !s.stopped());
 }
 
-/// Section 6.3.2.8 requires the same RFM level on all channels; SPEC 4.7
+/// Section 6.3.2.8 requires the same RFM level on all channels; docs/architecture.md
 /// reports (does not reject) a level-dependent command executed while known
 /// levels disagree, judged on the pre-step snapshot.
 #[test]
@@ -765,7 +765,7 @@ fn ecs_error_log_cannot_select_all_channels() {
 }
 
 /// A port event and a channel's mission command at the same timestamp are
-/// independent inputs (SPEC section 6 same-time table): the mission work of
+/// independent inputs (docs/standards-and-limits.md same-time table): the mission work of
 /// that time runs first, the wrapper operation after it.
 #[test]
 fn port_event_and_mission_command_share_a_timestamp() {
@@ -944,7 +944,7 @@ fn hbm_reset_set_at_the_reset_n_release_keeps_the_merged_reset() {
     }
 }
 
-/// SPEC 4.7: in a step without common inputs each channel commits by its own
+/// docs/architecture.md: in a step without common inputs each channel commits by its own
 /// failure semantics; work a channel committed before the stack stopped is
 /// part of the device view (here a CATTRIP force bit).
 #[test]

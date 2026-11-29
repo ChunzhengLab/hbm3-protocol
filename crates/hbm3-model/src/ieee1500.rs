@@ -1469,7 +1469,7 @@ impl PortState {
                         _ => {
                             return Err(PortViolation::unsupported(
                                 "IEEE1500 instruction coverage",
-                                "JESD238B.01 Table 108; SPEC modeled instruction scope",
+                                "JESD238B.01 Table 108; project modeled instruction scope",
                                 format!(
                                     "IEEE1500 opcode {opcode:02x} is not implemented; JESD238B.01 Table 108"
                                 ),

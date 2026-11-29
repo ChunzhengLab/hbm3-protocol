@@ -1245,7 +1245,7 @@ fn mrs_during_owed_write_strobes_is_rejected_from_common_facts() {
     );
 }
 
-/// A4 (SPEC §13.1): every required WDQS edge of a WRITE train (Figures 31/40:
+/// A4 (project acceptance property): every required WDQS edge of a WRITE train (Figures 31/40:
 /// preamble 0-3, data 4-11, postamble 12-15) is an obligation of its own.
 /// Deleting any one fails at that edge's deadline with no later controller
 /// input (CK continues); before the deadline the edge is pending; no beat
@@ -1316,7 +1316,7 @@ fn deleting_any_write_wdqs_edge_fails_at_its_own_deadline() {
             assert!(state.physical_edges.iter().any(|e| e.pc == pc
                 && e.at == SimTime(due)
                 && matches!(e.status, Status::Failed { .. })));
-            // SPEC §10: beats confirmed before the missing edge keep their
+            // docs/architecture.md: beats confirmed before the missing edge keep their
             // values; no beat from the missing edge onward is written.
             let confirmed = edge.saturating_sub(4).min(8) as usize;
             for (i, beat) in s.read_memory(address(pc)).iter().enumerate() {
@@ -1425,7 +1425,7 @@ fn reset_before_a_deleted_wdqs_edge_leaves_no_ghost_fault() {
 
 mod write_input {
     //! Table 92 WRITE input timing on the unmatched path (section 6.3.3.3,
-    //! REF:3848–3862; Table 92 REF:10300–10344): each beat is latched
+    //! Table 92): each beat is latched
     //! tWDQS2DQ_I after its WDQS edge, tDIVW (0.30 UI) centred on the latch,
     //! tDIPW (0.55 UI) the narrowest data level. UI = tCK/4 = 250 ps.
     use super::*;
@@ -2007,7 +2007,7 @@ mod read_window {
                 .collect();
             let end = *strobes.keys().last().unwrap() + 4 * CK;
             step(&mut s, &strobes, Some(reset), end);
-            // Reset leaves the DWORD outputs undefined (X, SPEC section 6);
+            // Reset leaves the DWORD outputs undefined (X, docs/architecture.md);
             // no known beat value is driven again.
             let mut checked = 0;
             for (pc, snapshot) in s.drain_read_pins() {

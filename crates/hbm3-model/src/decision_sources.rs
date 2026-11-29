@@ -30,7 +30,7 @@ impl Simulator {
             input: ControlInputSource::QueryRequest,
             evidence: RuleRef::new(
                 "candidate request",
-                "SPEC sections 4.2/9; request does not certify execution",
+                "docs/architecture.md and docs/profiles-and-adaptation.md; request does not certify execution",
             ),
             constraints: vec![],
             dependencies: vec![],
@@ -172,7 +172,7 @@ impl Simulator {
             input: source,
             evidence: RuleRef::new(
                 "input receipt",
-                "SPEC sections 4.2/9; observed request, not an accepted command",
+                "docs/architecture.md and docs/profiles-and-adaptation.md; observed request, not an accepted command",
             ),
             constraints: vec![],
             dependencies: vec![self.lifecycle.configuration_origin()],
@@ -248,7 +248,7 @@ impl Simulator {
             input: ControlInputSource::MissionCommand,
             evidence: RuleRef::new(
                 "committed command",
-                "SPEC command transaction; JESD238B.01 sections 6.3/6.9",
+                "project command transaction; JESD238B.01 sections 6.3/6.9",
             )
             .with_parameters(parameters),
             constraints: decision

@@ -318,7 +318,7 @@ impl Scan {
             config: config.clone(),
             supported_sids,
             status: crate::contracts::Status::Planned,
-            evidence: crate::contracts::RuleRef::new("ECS average REFab supply", "JESD238B.01 section 6.9.4; Table 55 notes 1/2; Table 56; SPEC fixed tECS checkpoint contract; SRF excluded from external REFab opportunity time").with_parameters(config.parameter_bindings()),
+            evidence: crate::contracts::RuleRef::new("ECS average REFab supply", "JESD238B.01 section 6.9.4; Table 55 notes 1/2; Table 56; project fixed tECS checkpoint contract; SRF excluded from external REFab opportunity time").with_parameters(config.parameter_bindings()),
         })
     }
     pub fn assessments(

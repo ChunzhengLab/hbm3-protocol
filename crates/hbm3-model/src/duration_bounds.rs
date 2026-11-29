@@ -1,5 +1,5 @@
-//! Table 93 upper bounds tRAS(max) and tPD(max), both 9 x tREFI (REF:11159,
-//! REF:11309). A row stays open from ACT's activation edge until the bank
+//! Table 93 upper bounds tRAS(max) and tPD(max), both 9 x tREFI.
+//! A row stays open from ACT's activation edge until the bank
 //! starts precharging (explicit PRE/PREab or the auto precharge start); the
 //! device stays in power-down from PDE until PDX. Each is a controller
 //! obligation that expires by time alone: elapsed time never fulfils it, and

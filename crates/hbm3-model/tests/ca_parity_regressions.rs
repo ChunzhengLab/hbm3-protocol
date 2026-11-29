@@ -1,6 +1,6 @@
 //! CA parity regressions, using synthetic parameters only.
 //! Oracles: JESD238B.01 §6.4.1, Table 42, Figures 56/58–60, Table 133,
-//! and SPEC §§6/9/10. Public execution/inspection APIs are observations, not
+//! and docs/architecture.md and docs/profiles-and-adaptation.md. Public execution/inspection APIs are observations, not
 //! expected-value generators; no core evaluator, plan compiler or checker oracle.
 use hbm3_model::{
     act_pin_session::ActPinSession,
@@ -198,7 +198,7 @@ fn pin_stack() -> PinStack {
     .unwrap()
 }
 
-/// R1: §6.4.1 executes commands despite parity; SPEC §10 Pause is a host
+/// R1: §6.4.1 executes commands despite parity; docs/architecture.md Pause is a host
 /// boundary between global steps, never a device failure or input replay.
 #[test]
 fn r1_pin_stack_pause_between_global_steps_is_resumable() {
@@ -298,7 +298,7 @@ fn r1_pin_stack_pause_between_global_steps_is_resumable() {
     }
 }
 
-/// R2: SPEC §§6/10 preserve confirmed evidence before a later failed CK
+/// R2: docs/architecture.md preserve confirmed evidence before a later failed CK
 /// obligation. §6.4.1 reports once per erroneous cycle (both bad edges here).
 #[test]
 fn r2_later_missing_ck_in_same_advance_keeps_confirmed_parity_diagnostic() {
@@ -435,13 +435,13 @@ fn sr_with_capar_disable_image(sre: u64) -> Simulator {
 }
 
 /// R3: Figure 56 note 6 treats PDE after SRE as RNOP, and SRE is not an
-/// access either (SPEC §9, design decision #9). The rejected-and-atomic case now
+/// access either (docs/profiles-and-adaptation.md). The rejected-and-atomic case now
 /// lives in design_decision_regressions (a recent PRE still blocks the disable).
 #[test]
 fn r3_sr_hold_and_sre_do_not_restart_tparac() {
     // Neither the PDE hold (Figure 56 note 6) nor SRE is an access command:
-    // low-power entry/exit are excluded (design decision #9;
-    // this test first pinned the older, wider access set).
+    // low-power entry/exit are excluded
+    // (this test first pinned the older, wider access set).
     for (sre, accepted) in [(CK, true), (20 * CK, true)] {
         let mut s = sr_with_capar_disable_image(sre);
         issue_and_run(&mut s, 60 * CK, Command::SelfRefreshHold).unwrap();
@@ -528,7 +528,7 @@ fn mbist_wave(update: u64) -> Events {
     e
 }
 
-/// R4: SPEC §6 makes mission output precede same-time WSP cancellation;
+/// R4: docs/architecture.md makes mission output precede same-time WSP cancellation;
 /// §6.4.1/Figures 58–60 require a complete 1 CK pulse. This is destructive
 /// MBIST (Table 133), deliberately distinct from functional reset semantics.
 #[test]
@@ -587,7 +587,7 @@ fn r4_destructive_wsp_update_preserves_started_aerr_and_cancels_future_pulses() 
     }
 }
 
-/// R5: SPEC snapshot/A6 restore contract, same-version only. Exercise a
+/// R5: project snapshot/A6 restore contract, same-version only. Exercise a
 /// paused multi-channel report and partial CA sampling/pending/active AERR;
 /// byte round trips plus continued execution expose missing queued state.
 #[test]

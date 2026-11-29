@@ -447,9 +447,14 @@ impl Simulator {
         if !automatic
             && !matches!(issued.command, Command::RowNop | Command::ColumnNop)
             && let Some(update) = &self.wrapper_mode_update
-            && let Some(port) = &self.config.raw().mode_register_port
         {
-            let parameter = &port.update_delay;
+            let parameter = &self
+                .config
+                .raw()
+                .mode_register_port
+                .as_ref()
+                .ok_or("internal: wrapper mode update without a mode_register_port profile")?
+                .update_delay;
             let ready = Self::add(update.start.0, parameter.value)?;
             if issued.start >= update.start.0 && issued.start < ready {
                 gate(

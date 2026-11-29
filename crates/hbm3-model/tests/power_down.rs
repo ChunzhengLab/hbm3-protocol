@@ -39,7 +39,8 @@ fn bank() -> BankKey {
         bank: 0,
     }
 }
-fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
+/// Enqueues `command` at `at` CK cycles (not fs, unlike `issue` elsewhere).
+fn issue_at_ck(s: &mut Simulator, t: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
         ecc_reads: vec![],
         ecs_cycles: vec![],
@@ -56,7 +57,7 @@ fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
 #[test]
 fn pde_allows_active_bank_and_pdx_preserves_row() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "a",
@@ -65,10 +66,10 @@ fn pde_allows_active_bank_and_pdx_preserves_row() {
             row: 7,
         },
     );
-    issue(&mut s, 2, "pde", Command::PowerDownEnter);
-    issue(&mut s, 3, "hold", Command::PowerDownEnter);
-    issue(&mut s, 18, "pdx", Command::PowerDownExit);
-    issue(
+    issue_at_ck(&mut s, 2, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 3, "hold", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 18, "pdx", Command::PowerDownExit);
+    issue_at_ck(
         &mut s,
         28,
         "r",
@@ -90,15 +91,15 @@ fn pde_allows_active_bank_and_pdx_preserves_row() {
 #[test]
 fn pde_does_not_cancel_refresh_recovery() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
-    issue(&mut s, 1, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, 1, "pde", Command::PowerDownEnter);
     s.run_until(SimTime(40 * CK)).unwrap();
     assert_eq!(s.bank(bank()), BankState::Idle);
 }
 #[test]
 fn pde_does_not_pause_refresh_debt() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 800, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 800, "pde", Command::PowerDownEnter);
     assert!(
         s.run_until(SimTime(900 * CK))
             .unwrap_err()
@@ -108,13 +109,13 @@ fn pde_does_not_pause_refresh_debt() {
 #[test]
 fn pdx_minimum_and_txp_first_edge() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 0, "pde", Command::PowerDownEnter);
-    issue(&mut s, 15, "pdx", Command::PowerDownExit);
+    issue_at_ck(&mut s, 0, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 15, "pdx", Command::PowerDownExit);
     assert!(s.run_until(SimTime(16 * CK)).unwrap_err().contains("tPD"));
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 0, "pde", Command::PowerDownEnter);
-    issue(&mut s, 16, "pdx", Command::PowerDownExit);
-    issue(
+    issue_at_ck(&mut s, 0, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 16, "pdx", Command::PowerDownExit);
+    issue_at_ck(
         &mut s,
         25,
         "a",
@@ -128,7 +129,7 @@ fn pdx_minimum_and_txp_first_edge() {
 #[test]
 fn read_tail_on_other_pc_delays_powerdown() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "a",
@@ -137,7 +138,7 @@ fn read_tail_on_other_pc_delays_powerdown() {
             row: 0,
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         12,
         "r",
@@ -146,7 +147,7 @@ fn read_tail_on_other_pc_delays_powerdown() {
             column: 0,
         },
     );
-    issue(&mut s, 20, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 20, "pde", Command::PowerDownEnter);
     assert!(
         s.run_until(SimTime(23 * CK))
             .unwrap_err()
@@ -169,7 +170,7 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
                 });
             }
             let mut s = Simulator::new(c.validate().unwrap());
-            issue(
+            issue_at_ck(
                 &mut s,
                 0,
                 "a",
@@ -189,7 +190,7 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
                     column: 0,
                 }
             };
-            issue(&mut s, 12, "w", write);
+            issue_at_ck(&mut s, 12, "w", write);
             for index in 0..8 {
                 s.enqueue_batch(InputBatch {
                     ecc_reads: vec![],
@@ -210,7 +211,7 @@ fn write_recovery_and_ap_mr_recovery_gate_pde_at_exact_boundary() {
                 })
                 .unwrap();
             }
-            issue(&mut s, time, "pde", Command::PowerDownEnter);
+            issue_at_ck(&mut s, time, "pde", Command::PowerDownEnter);
             // Decoded on the falling edge of the R/F command (Table 30).
             let result = s.run_until(SimTime(time * CK + CK / 2));
             if time < deadline {
@@ -243,15 +244,15 @@ fn low_power_configuration_enforces_known_standard_minima() {
     pd.exit_delay.value = 7_500_000;
     let c = c.validate().unwrap();
     let mut s = Simulator::new(c.clone());
-    issue(&mut s, 0, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 0, "pde", Command::PowerDownEnter);
     // tPD = MAX(10 tCK, 7.5 ns) + 6 tCK = 16 tCK, not 7.5 ns.
-    issue(&mut s, 15, "pdx", Command::PowerDownExit);
+    issue_at_ck(&mut s, 15, "pdx", Command::PowerDownExit);
     assert!(s.run_until(SimTime(16 * CK)).unwrap_err().contains("tPD"));
     let mut s = Simulator::new(c);
-    issue(&mut s, 0, "pde", Command::PowerDownEnter);
-    issue(&mut s, 16, "pdx", Command::PowerDownExit);
+    issue_at_ck(&mut s, 0, "pde", Command::PowerDownEnter);
+    issue_at_ck(&mut s, 16, "pdx", Command::PowerDownExit);
     // tXP = MAX(10 tCK, 7.5 ns) = 10 tCK.
-    issue(
+    issue_at_ck(
         &mut s,
         25,
         "a",

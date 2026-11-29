@@ -41,7 +41,8 @@ fn data(value: u32) -> [Beat; 8] {
         }),
     })
 }
-fn batch(at: u64) -> InputBatch {
+/// A batch at `at` CK cycles (not fs, unlike `batch` elsewhere).
+fn batch_at_ck(at: u64) -> InputBatch {
     InputBatch {
         at: SimTime(at * CK),
         commands: vec![],
@@ -52,7 +53,7 @@ fn batch(at: u64) -> InputBatch {
     }
 }
 fn command(s: &mut Simulator, at: u64, id: &str, command: Command) {
-    let mut b = batch(at);
+    let mut b = batch_at_ck(at);
     b.commands.push(CommandInput {
         id: id.into(),
         command,
@@ -65,7 +66,7 @@ fn seeded() -> Simulator {
 }
 fn seeded_config(c: Config) -> Simulator {
     let mut s = Simulator::new(c.validate().unwrap());
-    let mut b = batch(0);
+    let mut b = batch_at_ck(0);
     b.commands.push(CommandInput {
         id: "mode".into(),
         command: Command::ModeRegisterSet {
@@ -75,7 +76,7 @@ fn seeded_config(c: Config) -> Simulator {
     });
     s.enqueue_batch(b).unwrap();
     for pc in 0..2 {
-        let mut b = batch(12 + u64::from(pc) * 2);
+        let mut b = batch_at_ck(12 + u64::from(pc) * 2);
         b.commands.push(CommandInput {
             id: format!("act{pc}"),
             command: Command::Activate {
@@ -84,7 +85,7 @@ fn seeded_config(c: Config) -> Simulator {
             },
         });
         s.enqueue_batch(b).unwrap();
-        let mut b = batch(24 + u64::from(pc) * 2);
+        let mut b = batch_at_ck(24 + u64::from(pc) * 2);
         b.commands.push(CommandInput {
             id: format!("w{pc}"),
             command: Command::WriteAuto {
@@ -94,7 +95,7 @@ fn seeded_config(c: Config) -> Simulator {
         });
         s.enqueue_batch(b).unwrap();
         for i in 0..8 {
-            let mut b = batch(0);
+            let mut b = batch_at_ck(0);
             b.at = SimTime((28 + u64::from(pc) * 2) * CK + u64::from(i) * CK / 4);
             b.writes.push(WriteInput {
                 transfer: format!("w{pc}"),
@@ -118,7 +119,7 @@ fn result(
     pc: u8,
 ) {
     command(s, ref_at, &format!("ref{id}"), Command::RefreshAll { pc });
-    let mut b = batch(ref_at + 5);
+    let mut b = batch_at_ck(ref_at + 5);
     b.ecs_cycles.push(Cycle {
         id: id.into(),
         trigger: format!("ref{id}"),
@@ -155,7 +156,7 @@ fn load(s: &mut Simulator, at: u64, opcode: u16) -> u64 {
                 Logic::One
             },
         };
-        let mut b = batch(0);
+        let mut b = batch_at_ck(0);
         b.at = SimTime(time);
         b.commands.push(CommandInput {
             id: format!("wir{time}"),
@@ -165,7 +166,7 @@ fn load(s: &mut Simulator, at: u64, opcode: u16) -> u64 {
         s.run_until(SimTime(time)).unwrap();
         time += 1;
     }
-    let mut b = batch(0);
+    let mut b = batch_at_ck(0);
     b.at = SimTime(time);
     b.commands.push(CommandInput {
         id: format!("update{time}"),
@@ -192,7 +193,7 @@ fn load(s: &mut Simulator, at: u64, opcode: u16) -> u64 {
     time + 1
 }
 fn port(s: &mut Simulator, time: u64, event: PortEvent) {
-    let mut b = batch(0);
+    let mut b = batch_at_ck(0);
     b.at = SimTime(time);
     b.commands.push(CommandInput {
         id: format!("port{time}"),
@@ -402,7 +403,7 @@ fn self_refresh_cycles_scrub_while_active_and_ordinary_read_uses_modeled_thresho
     let mut s = seeded();
     command(&mut s, 100, "sr", Command::SelfRefreshEnter);
     for (t, id) in [(105, "a"), (205, "b")] {
-        let mut b = batch(t);
+        let mut b = batch_at_ck(t);
         b.ecs_cycles.push(Cycle {
             id: id.into(),
             trigger: "sr".into(),
@@ -435,7 +436,7 @@ fn self_refresh_cycles_scrub_while_active_and_ordinary_read_uses_modeled_thresho
             column: 3,
         },
     );
-    let mut b = batch(327);
+    let mut b = batch_at_ck(327);
     b.ecc_reads.push(ReadOutcome {
         transfer: "read".into(),
         severity: Severity::Ces,
@@ -474,7 +475,7 @@ fn invalid_or_duplicate_cycles_are_atomic_and_do_not_scrub_or_log() {
             corrected: Some(data(999)),
             source: "synthetic".into(),
         };
-        let mut b = batch(105);
+        let mut b = batch_at_ck(105);
         match kind {
             0 => cycle.address.pc = 1,
             1 => cycle.started = SimTime(90 * CK),
@@ -558,7 +559,7 @@ fn vendor_cycles_from_one_refab_can_cover_distinct_accesses() {
         },
     );
     for index in 0..8 {
-        let mut b = batch(0);
+        let mut b = batch_at_ck(0);
         b.at = SimTime(100 * CK + u64::from(index) * CK / 4);
         b.writes.push(WriteInput {
             transfer: "write-extra".into(),
@@ -570,7 +571,7 @@ fn vendor_cycles_from_one_refab_can_cover_distinct_accesses() {
     }
     s.run_until(SimTime(140 * CK)).unwrap();
     command(&mut s, 160, "ref", Command::RefreshAll { pc: 0 });
-    let mut b = batch(165);
+    let mut b = batch_at_ck(165);
     for column in [3, 4] {
         let mut address = address(0);
         address.column = column;
@@ -718,7 +719,7 @@ fn observed_cycle(trigger: &str, id: &str, start: u64, pc: u8, value: u32) -> Cy
     }
 }
 fn queue_command(s: &mut Simulator, at: u64, id: &str, cmd: Command) {
-    let mut input = batch(at);
+    let mut input = batch_at_ck(at);
     input.commands.push(CommandInput {
         id: id.into(),
         command: cmd,
@@ -730,7 +731,7 @@ fn shared_refab_fact_supplies_debt_and_ecs_while_other_pc_reads_in_parallel() {
     use hbm3_model::contracts::{BackgroundKind, Scope, Status};
     let mut s = seeded_config(accounting_config());
     queue_command(&mut s, 100, "ref0", Command::RefreshAll { pc: 0 });
-    let mut input = batch(105);
+    let mut input = batch_at_ck(105);
     input
         .ecs_cycles
         .push(observed_cycle("ref0", "scrub", 100, 0, 300));
@@ -753,7 +754,7 @@ fn shared_refab_fact_supplies_debt_and_ecs_while_other_pc_reads_in_parallel() {
             column: 3,
         },
     );
-    let mut input = batch(127);
+    let mut input = batch_at_ck(127);
     input.ecc_reads.push(ReadOutcome {
         transfer: "parallel-read".into(),
         severity: Severity::Ne,
@@ -821,7 +822,7 @@ fn ecs_results_require_live_scoped_facts_and_do_not_partially_commit_invalid_gro
         let mut s = seeded();
         command(&mut s, 100, "ref0", Command::RefreshAll { pc: 0 });
         let at = if case == 1 { 141 } else { 105 };
-        let mut input = batch(at);
+        let mut input = batch_at_ck(at);
         if case == 2 {
             input
                 .ecs_cycles
@@ -899,7 +900,7 @@ fn accepted_ecs_opportunity_keeps_its_modes_after_legal_wrapper_update() {
         },
     );
     assert_eq!(s.mode_register(9).unwrap(), Some(0x33));
-    let mut input = batch(105);
+    let mut input = batch_at_ck(105);
     let mut cycle = observed_cycle("ref-bound", "old-cem", 100, 0, 500);
     cycle.severity = Severity::Cem;
     input.ecs_cycles.push(cycle);
@@ -938,12 +939,12 @@ fn sre_fact_suspends_existing_debt_and_snapshot_restores_ecs_and_resumed_deadlin
         paused.ecs.scan.unwrap().suspension_dependency.as_deref(),
         Some("sre-fact")
     );
-    let mut input = batch(805);
+    let mut input = batch_at_ck(805);
     input
         .ecs_cycles
         .push(observed_cycle("sre-fact", "srf-a", 800, 0, 600));
     s.enqueue_batch(input).unwrap();
-    let mut input = batch(1005);
+    let mut input = batch_at_ck(1005);
     input
         .ecs_cycles
         .push(observed_cycle("sre-fact", "srf-b", 1000, 1, 700));
@@ -996,7 +997,7 @@ fn destructive_cancel_preserves_confirmed_ecs_and_cannot_revive_window_or_scan_e
     use hbm3_model::contracts::Status;
     let mut s = seeded();
     command(&mut s, 100, "cancelled-ref", Command::RefreshAll { pc: 0 });
-    let mut input = batch(105);
+    let mut input = batch_at_ck(105);
     input.ecs_cycles.push(observed_cycle(
         "cancelled-ref",
         "confirmed-before-cancel",
@@ -1047,7 +1048,7 @@ fn ended_or_cancelled_sre_cannot_supply_a_later_ecs_result() {
         } else {
             command(&mut s, 125, "real-srx", Command::SelfRefreshExit);
         }
-        let mut input = batch(130);
+        let mut input = batch_at_ck(130);
         input
             .ecs_cycles
             .push(observed_cycle("old-sre", "too-late", 125, 0, 900));
@@ -1128,7 +1129,7 @@ fn ces_read(
     let mut s = seeded_config(c);
     command(&mut s, 100, "sr", Command::SelfRefreshEnter);
     for (t, id) in [(105, "a"), (205, "b")] {
-        let mut b = batch(t);
+        let mut b = batch_at_ck(t);
         b.ecs_cycles.push(Cycle {
             id: id.into(),
             trigger: "sr".into(),
@@ -1160,7 +1161,7 @@ fn ces_read(
             column: 3,
         },
     );
-    let mut b = batch(327);
+    let mut b = batch_at_ck(327);
     b.ecc_reads.push(outcome);
     b.parities = parities;
     s.enqueue_batch(b).unwrap();

@@ -53,7 +53,8 @@ fn config() -> Config {
     c.timings.get_mut(&Timing::Rtw).unwrap().value = 6 * CK;
     c
 }
-fn bank(b: u8) -> BankKey {
+/// Bank `b` of PC0 (a one-argument `bank` elsewhere takes the PC).
+fn pc0_bank(b: u8) -> BankKey {
     BankKey {
         pc: 0,
         sid: 0,
@@ -107,7 +108,7 @@ fn run(c: Config, mrs: &[(u8, Option<u8>)], write_pc: u8, gap: u64) -> Result<()
         30 * CK,
         "act0",
         Command::Activate {
-            bank: bank(0),
+            bank: pc0_bank(0),
             row: 1,
         },
     );
@@ -125,7 +126,7 @@ fn run(c: Config, mrs: &[(u8, Option<u8>)], write_pc: u8, gap: u64) -> Result<()
         70 * CK,
         "read",
         Command::Read {
-            bank: bank(0),
+            bank: pc0_bank(0),
             column: 0,
         },
     );

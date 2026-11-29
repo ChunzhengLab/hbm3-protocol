@@ -19,7 +19,8 @@ fn input(id: &str, command: Command) -> CommandInput {
         command,
     }
 }
-fn issue(s: &mut Simulator, ns: u64, id: &str, command: Command) {
+/// Enqueues `command` at `at` CK cycles (not fs, unlike `issue` elsewhere).
+fn issue_at_ck(s: &mut Simulator, ns: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
         ecc_reads: vec![],
         ecs_cycles: vec![],
@@ -41,13 +42,13 @@ fn count(s: &Simulator, b: BankKey) -> u64 {
 }
 fn activate_cycles(s: &mut Simulator, b: BankKey, start: u64, number: u64) -> u64 {
     for n in 0..number {
-        issue(
+        issue_at_ck(
             s,
             start + 100 * n,
             &format!("a-{}-{}-{n}", b.pc, b.bank),
             Command::Activate { bank: b, row: 7 },
         );
-        issue(
+        issue_at_ck(
             s,
             start + 100 * n + 60,
             &format!("p-{}-{}-{n}", b.pc, b.bank),
@@ -110,7 +111,7 @@ fn maximum_count_blocks_only_its_bank_and_query_matches_actual_rejection() {
             DecisionStatus::Allowed
         );
     }
-    issue(
+    issue_at_ck(
         &mut s,
         end,
         "limit",
@@ -135,7 +136,7 @@ fn repeated_rfm_decrements_without_negative_credit_or_periodic_refresh_service()
     let end = activate_cycles(&mut s, bank(0, 0), 0, 96);
     for (i, expected) in [64, 32, 0, 0].into_iter().enumerate() {
         let ns = end + 10 * i as u64;
-        issue(
+        issue_at_ck(
             &mut s,
             ns,
             &format!("rfm{i}"),
@@ -161,7 +162,7 @@ fn repeated_rfm_decrements_without_negative_credit_or_periodic_refresh_service()
                 .all(|o| o.serviced == 0)
         );
     }
-    issue(
+    issue_at_ck(
         &mut s,
         end + 40,
         "new-act",
@@ -179,7 +180,7 @@ fn refresh_and_management_use_distinct_decrements_and_target_scopes() {
     let end = activate_cycles(&mut s, bank(0, 0), 0, 40);
     let end = activate_cycles(&mut s, bank(0, 1), end, 2);
     let end = activate_cycles(&mut s, bank(1, 0), end, 3);
-    issue(
+    issue_at_ck(
         &mut s,
         end,
         "ref",
@@ -189,7 +190,7 @@ fn refresh_and_management_use_distinct_decrements_and_target_scopes() {
     assert_eq!(count(&s, bank(0, 0)), 24);
     assert_eq!(count(&s, bank(0, 1)), 2);
     assert_eq!(count(&s, bank(1, 0)), 3);
-    issue(
+    issue_at_ck(
         &mut s,
         end + 10,
         "rfm-all",
@@ -224,7 +225,7 @@ fn rfm_not_required_executes_nop_and_preserves_the_received_command() {
     c.device_identity.as_mut().unwrap().rfm = Some(false);
     c.device_identity.as_mut().unwrap().rfm_levels[0] = None;
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "act",
@@ -233,7 +234,7 @@ fn rfm_not_required_executes_nop_and_preserves_the_received_command() {
             row: 7,
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         2,
         "ignored",
@@ -259,7 +260,7 @@ fn rfm_not_required_executes_nop_and_preserves_the_received_command() {
 fn rfm_obeys_last_refpb_round_barrier_and_other_pc_remains_available() {
     let mut s = Simulator::new(config().validate().unwrap());
     for b in 0..16 {
-        issue(
+        issue_at_ck(
             &mut s,
             20 * u64::from(b),
             &format!("ref{b}"),
@@ -284,13 +285,13 @@ fn rfm_obeys_last_refpb_round_barrier_and_other_pc_remains_available() {
         .status,
         DecisionStatus::Allowed
     );
-    issue(
+    issue_at_ck(
         &mut s,
         310,
         "rfm",
         Command::RefreshManagementBank { bank: bank(0, 0) },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         320,
         "next-round",
@@ -316,7 +317,7 @@ fn completed_refpb_round_barrier_is_per_sid_for_refpb_and_rfm() {
         for (sid, at, allowed) in [(0, 304, false), (0, 310, true), (1, 308, true)] {
             let mut s = Simulator::new(c.clone().validate().unwrap());
             for n in 0..16 {
-                issue(
+                issue_at_ck(
                     &mut s,
                     n * 20,
                     &format!("ref{n}"),
@@ -339,7 +340,7 @@ fn completed_refpb_round_barrier_is_per_sid_for_refpb_and_rfm() {
             if !allowed {
                 assert!(q.decision.blockers.iter().any(|b| matches!(&b.evidence, Evidence::RefreshRound(v) if v.waiting_for_completion && v.barrier == 310 * CK)));
             }
-            issue(&mut s, at, "next", command);
+            issue_at_ck(&mut s, at, "next", command);
             let result = s.run_until(SimTime((at + 1) * CK));
             assert_eq!(
                 result.is_ok(),
@@ -373,13 +374,13 @@ fn self_refresh_reset_requires_the_declared_duration_and_snapshot_is_stable() {
         });
         let mut s = Simulator::new(c.validate().unwrap());
         activate_cycles(&mut s, bank(0, 0), 0, 5);
-        issue(&mut s, 500, "sre", Command::SelfRefreshEnter);
+        issue_at_ck(&mut s, 500, "sre", Command::SelfRefreshEnter);
         s.run_until(SimTime(600 * CK)).unwrap();
         assert_eq!(count(&s, bank(0, 0)), 5);
         let bytes = s.snapshot_bytes("rfm").unwrap();
         let mut restored = Simulator::from_snapshot_bytes(&bytes, "rfm").unwrap();
         for core in [&mut s, &mut restored] {
-            issue(core, 500 + stay, "srx", Command::SelfRefreshExit);
+            issue_at_ck(core, 500 + stay, "srx", Command::SelfRefreshExit);
             core.run_until(SimTime((550 + stay) * CK)).unwrap();
             assert_eq!(count(core, bank(0, 0)), expected);
         }
@@ -410,7 +411,7 @@ fn missing_capability_or_vendor_parameters_cannot_enable_rfm() {
 #[test]
 fn rfm_periods_use_activation_reference_and_preserve_cross_bank_permission() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "rfm",
@@ -470,7 +471,7 @@ fn rfm_periods_use_activation_reference_and_preserve_cross_bank_permission() {
         .status,
         DecisionStatus::Allowed
     );
-    issue(
+    issue_at_ck(
         &mut s,
         9,
         "boundary-act",
@@ -487,7 +488,7 @@ fn rfm_cannot_erase_refresh_debt_or_prevent_its_autonomous_failure() {
     let mut c = config();
     c.refresh_accounting.as_mut().unwrap().interval.value = 100 * CK;
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(&mut s, 0, "rfm", Command::RefreshManagementAll { pc: 0 });
+    issue_at_ck(&mut s, 0, "rfm", Command::RefreshManagementAll { pc: 0 });
     s.run_until(SimTime(900 * CK - 1)).unwrap();
     assert!(
         s.inspect()
@@ -568,7 +569,7 @@ fn arfm_selected_level_controls_native_thresholds_decrements_and_maximum() {
         (3, 32, 3, 32),
     ] {
         let mut s = Simulator::new(adaptive_config().validate().unwrap());
-        issue(
+        issue_at_ck(
             &mut s,
             0,
             "level",
@@ -603,7 +604,7 @@ fn arfm_selected_level_controls_native_thresholds_decrements_and_maximum() {
             )
             .unwrap();
         assert!(q.decision.blockers.iter().any(|b| matches!(&b.evidence, Evidence::RefreshManagement(v) if v.maximum_threshold == imt*multiplier && v.refresh_decrement==decrement)));
-        issue(
+        issue_at_ck(
             &mut s,
             end,
             "refresh",
@@ -611,7 +612,7 @@ fn arfm_selected_level_controls_native_thresholds_decrements_and_maximum() {
         );
         s.run_until(SimTime((end + 10) * CK)).unwrap();
         assert_eq!(count(&s, bank(0, 0)), imt * multiplier - decrement);
-        issue(
+        issue_at_ck(
             &mut s,
             end + 20,
             "management",
@@ -662,7 +663,7 @@ fn arfm_change_requires_all_banks_zero_and_rejection_is_atomic() {
             .all(|v| v.count == 1 && v.previous_level == 0 && v.requested_level == 3)
     );
     assert_eq!(bytes, s.snapshot_bytes("arfm").unwrap());
-    issue(&mut s, 200, "change", change.command);
+    issue_at_ck(&mut s, 200, "change", change.command);
     s.run_until(SimTime(220 * CK)).unwrap();
     assert_eq!(s.mode_register(8).unwrap(), Some(0));
     assert_eq!(s.inspect().raa.unwrap().counts.len(), 2);
@@ -678,7 +679,7 @@ fn arfm_change_requires_all_banks_zero_and_rejection_is_atomic() {
         2
     );
     // Reprogramming the same level does not change the level or erase counts.
-    issue(
+    issue_at_ck(
         &mut s,
         230,
         "same",
@@ -687,7 +688,7 @@ fn arfm_change_requires_all_banks_zero_and_rejection_is_atomic() {
             value: 0,
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         250,
         "clear0",
@@ -714,13 +715,13 @@ fn arfm_change_requires_all_banks_zero_and_rejection_is_atomic() {
             .count(),
         1
     );
-    issue(
+    issue_at_ck(
         &mut s,
         290,
         "clear1",
         Command::RefreshManagementBank { bank: bank(1, 1) },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         310,
         "allowed",
@@ -740,13 +741,13 @@ fn nondefault_arfm_overrides_rfm_not_required_and_default_restores_nop() {
     c.device_identity.as_mut().unwrap().rfm = Some(false);
     c.device_identity.as_mut().unwrap().rfm_levels[0] = None;
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "ignored",
         Command::RefreshManagementBank { bank: bank(0, 0) },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         10,
         "enable",
@@ -756,7 +757,7 @@ fn nondefault_arfm_overrides_rfm_not_required_and_default_restores_nop() {
         },
     );
     let end = activate_cycles(&mut s, bank(0, 0), 30, 1);
-    issue(
+    issue_at_ck(
         &mut s,
         end,
         "rfm",
@@ -771,7 +772,7 @@ fn nondefault_arfm_overrides_rfm_not_required_and_default_restores_nop() {
     );
     assert!(s.inspect().raa.unwrap().required);
     assert_eq!(count(&s, bank(0, 0)), 0);
-    issue(
+    issue_at_ck(
         &mut s,
         end + 20,
         "disable",
@@ -780,7 +781,7 @@ fn nondefault_arfm_overrides_rfm_not_required_and_default_restores_nop() {
             value: 0,
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         end + 40,
         "ignored-again",
@@ -845,12 +846,12 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
             .unwrap()
             .value = 32 * CK;
         let mut s = Simulator::new(c.validate().unwrap());
-        issue(&mut s, 100, "a1", act(0, 0));
-        issue(&mut s, 104, "a2", act(0, 4));
+        issue_at_ck(&mut s, 100, "a1", act(0, 0));
+        issue_at_ck(&mut s, 104, "a2", act(0, 4));
         if let Some(command) = third {
-            issue(&mut s, 108, "third", command);
+            issue_at_ck(&mut s, 108, "third", command);
         }
-        issue(&mut s, 115, "a3", act(0, 12));
+        issue_at_ck(&mut s, 115, "a3", act(0, 12));
         s.run_until(SimTime(116 * CK)).unwrap();
         // With RFMpb/REFpb, four events from 101 (a1's activation edge): the
         // next ACT may activate only once 101 leaves the 32 ns window.
@@ -866,12 +867,12 @@ fn rfmpb_counts_in_tfaw_and_rfmab_needs_only_its_own_pc_idle() {
     }
     // RFMab: any active bank of the target PC blocks; the other PC does not.
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 100, "a", act(1, 3));
+    issue_at_ck(&mut s, 100, "a", act(1, 3));
     s.run_until(SimTime(101 * CK)).unwrap();
     let all = |pc| Command::RefreshManagementAll { pc };
     assert_eq!(status(&s, 140, all(0)), DecisionStatus::Allowed);
     assert_ne!(status(&s, 140, all(1)), DecisionStatus::Allowed);
-    issue(&mut s, 140, "p", Command::Precharge { bank: bank(1, 3) });
+    issue_at_ck(&mut s, 140, "p", Command::Precharge { bank: bank(1, 3) });
     s.run_until(SimTime(141 * CK)).unwrap();
     assert_ne!(status(&s, 149, all(1)), DecisionStatus::Allowed);
     assert_eq!(status(&s, 150, all(1)), DecisionStatus::Allowed);
@@ -1001,10 +1002,10 @@ fn table32_matrix_separates_encoding_permission_from_timing() {
         // Low-power exits follow their entry after the minimum stay.
         let at = if setup.is_empty() { 100 } else { 200 };
         for (offset, command) in setup {
-            issue(&mut s, 100 + offset, &format!("setup-{name}"), command);
+            issue_at_ck(&mut s, 100 + offset, &format!("setup-{name}"), command);
         }
         if let Some(command) = prior {
-            issue(&mut s, at, name, command);
+            issue_at_ck(&mut s, at, name, command);
         }
         s.run_until(SimTime((at + reference) * CK)).unwrap();
         for (candidate, same_pc, all, same_bank) in candidates.iter().cloned() {
@@ -1059,7 +1060,7 @@ fn refpb_needs_its_bank_idle_and_trp_satisfied() {
         .status
     };
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         100,
         "a",
@@ -1070,11 +1071,11 @@ fn refpb_needs_its_bank_idle_and_trp_satisfied() {
     );
     s.run_until(SimTime(101 * CK)).unwrap();
     assert_ne!(status(&s, 130), DecisionStatus::Allowed);
-    issue(&mut s, 130, "p", Command::Precharge { bank: bank(0, 3) });
+    issue_at_ck(&mut s, 130, "p", Command::Precharge { bank: bank(0, 3) });
     s.run_until(SimTime(131 * CK)).unwrap();
     assert_ne!(status(&s, 139), DecisionStatus::Allowed);
     assert_eq!(status(&s, 140), DecisionStatus::Allowed);
-    issue(
+    issue_at_ck(
         &mut s,
         140,
         "ref",
@@ -1088,13 +1089,13 @@ fn rfm_neither_advances_the_refresh_counter_nor_counts_banks() {
     // REF:3363: RFM does not replace periodic refresh nor advance the
     // internal refresh counter; REFpb/REFab do (Table 34).
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         100,
         "rfmab",
         Command::RefreshManagementAll { pc: 0 },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         200,
         "rfmpb",
@@ -1102,7 +1103,7 @@ fn rfm_neither_advances_the_refresh_counter_nor_counts_banks() {
     );
     s.run_until(SimTime(201 * CK)).unwrap();
     assert!(s.inspect().refresh_rounds.is_empty());
-    issue(
+    issue_at_ck(
         &mut s,
         300,
         "refpb",

@@ -437,7 +437,7 @@ impl Simulator {
     ) -> Result<()> {
         match issued.command {
             Command::Activate { bank, .. } => {
-                if let Some(parameters) = self.rfm_parameters() {
+                if let Some(parameters) = self.rfm_parameters()? {
                     out.coverage
                         .evaluated_domains
                         .push(Domain::RefreshManagement);
@@ -584,7 +584,7 @@ impl Simulator {
                     proposed.background = Some(fact);
                 }
 
-                if let Some(parameters) = self.rfm_parameters() {
+                if let Some(parameters) = self.rfm_parameters()? {
                     out.coverage
                         .evaluated_domains
                         .push(Domain::RefreshManagement);
@@ -610,9 +610,12 @@ impl Simulator {
                     proposed.raa = Some(raa);
                 }
                 if !management
-                    && let Some(background) = &proposed.background
                     && let Some(ledger) = self.project_refresh_accounting(issued.start)?
                 {
+                    let background = proposed
+                        .background
+                        .as_ref()
+                        .ok_or("internal: refresh service without its background fact")?;
                     let (accounting, violations) = ledger.prepare_service_fact(background)?;
                     proposed.refresh_accounting = Some(accounting);
                     for v in violations {

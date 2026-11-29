@@ -39,7 +39,8 @@ fn address(bank: u8) -> Address {
         row: 123,
     }
 }
-fn bank(n: u8) -> BankKey {
+/// Bank `n` of PC1 (a one-argument `bank` elsewhere takes the PC).
+fn pc1_bank(n: u8) -> BankKey {
     BankKey {
         pc: 1,
         sid: 0,
@@ -61,7 +62,7 @@ fn act(s: &mut ActPinSession, start: u64, bank_id: u8) -> Result<(), String> {
         s.advance(SimTime(at - 20_000), &drives)?;
         s.advance(SimTime(at), &ck(phase != 1))?;
         if phase == 2 {
-            assert_eq!(s.bank(bank(bank_id)), BankState::Idle);
+            assert_eq!(s.bank(pc1_bank(bank_id)), BankState::Idle);
         }
         s.advance(SimTime(at + HOLD), &[])?;
     }
@@ -83,7 +84,7 @@ fn pin_and_command_paths_share_state_and_actual_activation_time() {
             commands: vec![CommandInput {
                 id: "pin-act-0".into(),
                 command: Command::Activate {
-                    bank: bank(9),
+                    bank: pc1_bank(9),
                     row: 123,
                 },
             }],
@@ -91,7 +92,7 @@ fn pin_and_command_paths_share_state_and_actual_activation_time() {
         })
         .unwrap();
     commands.run_until(SimTime(2 * CK)).unwrap();
-    assert_eq!(pins.bank(bank(9)), commands.bank(bank(9)));
+    assert_eq!(pins.bank(pc1_bank(9)), commands.bank(pc1_bank(9)));
     assert_eq!(pins.drain_observations(), commands.drain_observations());
 }
 #[test]
@@ -106,8 +107,8 @@ fn shared_trrd_check_rejects_second_act_without_hold_added_to_reference() {
     pins.advance(SimTime(5 * CK / 2 + HOLD), &[]).unwrap();
     let error = act(&mut pins, 3 * CK, 1).unwrap_err();
     assert!(error.contains("Rrd"), "{error}");
-    assert_eq!(pins.bank(bank(0)), BankState::Active { row: 123 });
-    assert_eq!(pins.bank(bank(1)), BankState::Idle);
+    assert_eq!(pins.bank(pc1_bank(0)), BankState::Active { row: 123 });
+    assert_eq!(pins.bank(pc1_bank(1)), BankState::Idle);
     assert!(pins.stopped());
 }
 #[test]
@@ -142,7 +143,7 @@ fn bad_last_slot_hold_never_commits_bank_and_invalid_clock_stops_session() {
             pins.advance(SimTime(at + HOLD), &[]).unwrap();
         }
     }
-    assert_eq!(pins.bank(bank(9)), BankState::Idle);
+    assert_eq!(pins.bank(pc1_bank(9)), BankState::Idle);
     let mut pins = session();
     pins.advance(SimTime(0), &ck(false)).unwrap();
     assert!(pins.advance(SimTime(1), &[drive("CK_t", true)]).is_err());
@@ -171,7 +172,7 @@ fn missing_second_edge_times_out_without_later_input_and_leaves_bank_idle() {
     let error = pins.advance(SimTime(3 * CK / 2), &[]).unwrap_err();
     assert!(error.contains("missing CK edge"));
     assert!(pins.stopped());
-    assert_eq!(pins.bank(bank(9)), BankState::Idle);
+    assert_eq!(pins.bank(pc1_bank(9)), BankState::Idle);
     let trace = pins.drain_observations();
     // The pin violation is accompanied by the common typed CK failure; no
     // half-received ACT ever reached the core as a command.
@@ -229,15 +230,18 @@ fn continuous_clock_rnop_wait_and_falling_precharge_complete_at_original_referen
         half(&mut pins, at, half_cycle == 45).unwrap();
         if half_cycle == 45 {
             assert_eq!(
-                pins.bank(bank(9)),
+                pins.bank(pc1_bank(9)),
                 BankState::Precharging { until: 32_500_000 }
             );
         }
         if half_cycle == 64 {
-            assert!(matches!(pins.bank(bank(9)), BankState::Precharging { .. }));
+            assert!(matches!(
+                pins.bank(pc1_bank(9)),
+                BankState::Precharging { .. }
+            ));
         }
     }
-    assert_eq!(pins.bank(bank(9)), BankState::Idle);
+    assert_eq!(pins.bank(pc1_bank(9)), BankState::Idle);
     assert_eq!(pins.confirmed_until(), Some(SimTime(32_500_000)));
 }
 #[test]
@@ -250,7 +254,7 @@ fn same_bank_pre_on_act_padding_is_rejected_by_shared_table32_check() {
             .unwrap_err()
             .contains("Table 32")
     );
-    assert_eq!(pins.bank(bank(9)), BankState::Active { row: 123 });
+    assert_eq!(pins.bank(pc1_bank(9)), BankState::Active { row: 123 });
 }
 
 #[test]

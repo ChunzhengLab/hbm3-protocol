@@ -201,13 +201,16 @@ impl Ledger {
         reason: &str,
     ) -> Option<crate::ecs::ScanView> {
         let id = self.active_ecs_scan.take()?;
-        let scan = self.ecs_scans.get_mut(&id)?;
+        // `start_ecs_scan` records every scan it makes active.
+        let scan = self
+            .ecs_scans
+            .get_mut(&id)
+            .expect("the active ECS scan is recorded");
         scan.status = Status::Cancelled {
             at,
             reason: reason.into(),
         };
-        let scan = self.ecs_scans.get(&id)?;
-        let view = self.ecs_scan_view(scan, at).0;
+        let view = self.ecs_scan_view(&self.ecs_scans[&id], at).0;
         self.last_cancelled_ecs_scan = Some(id);
         Some(view)
     }

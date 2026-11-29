@@ -19,7 +19,7 @@ impl Default for DbiEncoder {
     }
 }
 impl DbiEncoder {
-    pub fn encode(&mut self, beat: Beat, enabled: bool) -> (Beat, [Logic; 4]) {
+    pub fn encode(&mut self, beat: Beat, enabled: bool) -> Result<(Beat, [Logic; 4]), String> {
         let mut encoded = beat;
         if enabled {
             for byte in 0..4 {
@@ -45,13 +45,13 @@ impl DbiEncoder {
                         choice = Some(invert);
                     }
                 }
-                // Some count/prior pair always matches, so `choice` is set;
-                // without one the byte stays unknown, as when ambiguous.
-                if ambiguous || choice.is_none() {
+                if ambiguous {
                     encoded.known_mask &= !mask;
                     encoded.value &= !mask;
                     self.last_dbi[byte] = Logic::X;
-                } else if let Some(invert) = choice {
+                } else {
+                    // Some count/prior pair always matches.
+                    let invert = choice.ok_or("internal: no DBI choice for a READ byte")?;
                     self.last_dbi[byte] = if invert { Logic::One } else { Logic::Zero };
                     if invert {
                         encoded.value ^= mask & encoded.known_mask;
@@ -62,6 +62,6 @@ impl DbiEncoder {
             self.last_dbi = [Logic::Zero; 4];
         }
         self.last = encoded;
-        (encoded, self.last_dbi)
+        Ok((encoded, self.last_dbi))
     }
 }

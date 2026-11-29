@@ -46,7 +46,8 @@ fn batch(at: u64, id: &str, command: Command) -> InputBatch {
 fn queue(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(batch(at, id, command)).unwrap();
 }
-fn issue(s: &mut Simulator, at: u64, command: Command) {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) {
     queue(s, at, &format!("input-{at}"), command);
     s.run_until(SimTime(at)).unwrap();
 }
@@ -265,7 +266,7 @@ fn capar_config() -> Config {
     c
 }
 fn port(s: &mut Simulator, at: &mut u64, event: PortEvent) {
-    issue(s, *at, Command::TestPort { event });
+    issue_and_run(s, *at, Command::TestPort { event });
     *at += 1;
 }
 fn prepare_disable_image(s: &mut Simulator) {

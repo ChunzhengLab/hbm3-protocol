@@ -37,7 +37,8 @@ fn config() -> Config {
     });
     c
 }
-fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
+/// Enqueues `command` at `at` CK cycles (not fs, unlike `issue` elsewhere).
+fn issue_at_ck(s: &mut Simulator, t: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
         ecc_reads: vec![],
         ecs_cycles: vec![],
@@ -68,8 +69,8 @@ fn debt_is_frozen_not_cleared_and_new_deadline_shifted() {
 #[test]
 fn self_refresh_across_old_deadline_then_overdue_after_exit() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 800, "sre", Command::SelfRefreshEnter);
-    issue(&mut s, 2000, "srx", Command::SelfRefreshExit);
+    issue_at_ck(&mut s, 800, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 2000, "srx", Command::SelfRefreshExit);
     s.run_until(SimTime(2099 * CK)).unwrap();
     assert!(
         s.run_until(SimTime(2100 * CK))
@@ -80,9 +81,9 @@ fn self_refresh_across_old_deadline_then_overdue_after_exit() {
 #[test]
 fn exit_delay_applies_to_act_first_edge() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 0, "sre", Command::SelfRefreshEnter);
-    issue(&mut s, 20, "srx", Command::SelfRefreshExit);
-    issue(
+    issue_at_ck(&mut s, 0, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 20, "srx", Command::SelfRefreshExit);
+    issue_at_ck(
         &mut s,
         29,
         "act",
@@ -100,17 +101,17 @@ fn exit_delay_applies_to_act_first_edge() {
 #[test]
 fn legal_exit_then_refresh_pays_prior_debt() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 800, "sre", Command::SelfRefreshEnter);
-    issue(&mut s, 2000, "srx", Command::SelfRefreshExit);
-    issue(&mut s, 2050, "r0", Command::RefreshAll { pc: 0 });
-    issue(&mut s, 2051, "r1", Command::RefreshAll { pc: 1 });
+    issue_at_ck(&mut s, 800, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 2000, "srx", Command::SelfRefreshExit);
+    issue_at_ck(&mut s, 2050, "r0", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, 2051, "r1", Command::RefreshAll { pc: 1 });
     s.run_until(SimTime(2199 * CK)).unwrap();
     assert!(s.run_until(SimTime(2200 * CK)).is_err());
 }
 #[test]
 fn entry_requires_both_pcs_precharged_and_exit_min_stay() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "a",
@@ -119,15 +120,15 @@ fn entry_requires_both_pcs_precharged_and_exit_min_stay() {
             row: 0,
         },
     );
-    issue(&mut s, 30, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 30, "sre", Command::SelfRefreshEnter);
     assert!(
         s.run_until(SimTime(31 * CK))
             .unwrap_err()
             .contains("both PCs")
     );
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 0, "sre", Command::SelfRefreshEnter);
-    issue(&mut s, 9, "srx", Command::SelfRefreshExit);
+    issue_at_ck(&mut s, 0, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 9, "srx", Command::SelfRefreshExit);
     assert!(
         s.run_until(SimTime(10 * CK))
             .unwrap_err()
@@ -146,7 +147,7 @@ fn sre_requires_tmod_even_when_idle_and_read_conditions_are_already_satisfied() 
     c.mrs = mrs.mrs;
     for (at, allowed) in [(9, false), (10, true)] {
         let mut s = Simulator::new(c.clone().validate().unwrap());
-        issue(
+        issue_at_ck(
             &mut s,
             0,
             "mrs",
@@ -155,7 +156,7 @@ fn sre_requires_tmod_even_when_idle_and_read_conditions_are_already_satisfied() 
                 value: 0x12,
             },
         );
-        issue(&mut s, at, "sre", Command::SelfRefreshEnter);
+        issue_at_ck(&mut s, at, "sre", Command::SelfRefreshEnter);
         // Decoded on the falling edge of the R/F command (Table 30).
         let result = s.run_until(SimTime(at * CK + CK / 2));
         assert_eq!(result.is_ok(), allowed, "{result:?}");

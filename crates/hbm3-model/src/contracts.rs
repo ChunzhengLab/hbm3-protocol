@@ -557,6 +557,12 @@ pub struct RetentionView {
     pub physical_edges: usize,
     pub physical_samples: usize,
     pub physical_reads: usize,
+    /// Background (refresh, RFM, self refresh, ECC test) facts and ECS scans
+    /// and effects. Not yet compacted: they grow with a steady REF/ECS
+    /// workload (open item F in guide 07).
+    pub background_facts: usize,
+    pub ecs_scans: usize,
+    pub ecs_effects: usize,
     pub retired_operations: u64,
     pub retired_control_facts: u64,
     pub retired_physical_edges: u64,
@@ -650,6 +656,9 @@ impl Ledger {
             physical_edges: self.physical_edges.len(),
             physical_samples: self.physical_samples.len(),
             physical_reads: self.physical_read.len(),
+            background_facts: self.background.len(),
+            ecs_scans: self.ecs_scans.len(),
+            ecs_effects: self.ecs_effects.len(),
             retired_operations: self.retired_operations,
             retired_control_facts: self.retired_control_facts,
             retired_physical_edges: self.retired_physical_edges,
@@ -2153,9 +2162,9 @@ impl Ledger {
         plan.obligations[index as usize].status = Status::Failed {
             reason: reason.into(),
         };
-        Ok(self.propagate_failures(reason))
+        self.propagate_failures(reason)
     }
-    fn propagate_failures(&mut self, reason: &str) -> Vec<FactRef> {
+    fn propagate_failures(&mut self, reason: &str) -> Result<Vec<FactRef>> {
         let mut affected = vec![];
         loop {
             let mut failed = vec![];
@@ -2186,16 +2195,13 @@ impl Ledger {
                 break;
             }
             for reference in &failed {
-                // Collected from the plans above, so the fact exists.
-                if let Ok(fact) = self.fact_mut(&reference.operation, reference.fact) {
-                    fact.status = Status::Failed {
-                        reason: reason.into(),
-                    };
-                }
+                self.fact_mut(&reference.operation, reference.fact)?.status = Status::Failed {
+                    reason: reason.into(),
+                };
             }
             affected.extend(failed);
         }
-        affected
+        Ok(affected)
     }
     /// Abort unfinished work in the explicitly bounded physical train. Confirmed
     /// facts and beats remain historical facts; confidence is recorded separately.
@@ -2266,7 +2272,7 @@ impl Ledger {
                 }
             }
         }
-        facts.extend(self.propagate_failures(&reason));
+        facts.extend(self.propagate_failures(&reason)?);
         Ok((obligations, facts))
     }
     pub fn fact_physical_failures(

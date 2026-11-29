@@ -23,7 +23,8 @@ const BOUND: u64 = 900 * NS;
 fn config() -> Config {
     serde_json::from_str(include_str!("../../../profiles/synthetic-power-down.json")).unwrap()
 }
-fn bank(b: u8) -> BankKey {
+/// Bank `b` of PC0 (a one-argument `bank` elsewhere takes the PC).
+fn pc0_bank(b: u8) -> BankKey {
     BankKey {
         pc: 0,
         sid: 0,
@@ -55,13 +56,13 @@ fn opened(c: Config) -> (Simulator, u64) {
         10 * NS,
         "act",
         Command::Activate {
-            bank: bank(0),
+            bank: pc0_bank(0),
             row: 1,
         },
     );
     s.run_until(SimTime(12 * NS)).unwrap();
     let open = s.duration_bounds()[0].clone();
-    assert_eq!(open.kind, BoundKind::RowOpen(bank(0)));
+    assert_eq!(open.kind, BoundKind::RowOpen(pc0_bank(0)));
     assert_eq!(open.origin, "act");
     // The row opens on ACT's second rising edge (section 6.3.2.2).
     assert_eq!(open.started, SimTime(11 * NS));
@@ -77,14 +78,19 @@ fn explicit_pre_and_preab_end_row_bounds_per_bank() {
         20 * NS,
         "act1",
         Command::Activate {
-            bank: bank(1),
+            bank: pc0_bank(1),
             row: 1,
         },
     );
-    issue(&mut s, 40 * NS, "pre", Command::Precharge { bank: bank(0) });
+    issue(
+        &mut s,
+        40 * NS,
+        "pre",
+        Command::Precharge { bank: pc0_bank(0) },
+    );
     s.run_until(SimTime(41 * NS)).unwrap();
     // Bank 1 keeps its own, later bound (legal parallelism).
-    assert_eq!(kinds(&s), vec![BoundKind::RowOpen(bank(1))]);
+    assert_eq!(kinds(&s), vec![BoundKind::RowOpen(pc0_bank(1))]);
     assert_eq!(s.duration_bounds()[0].started, SimTime(21 * NS));
     issue(&mut s, 60 * NS, "preab", Command::PrechargeAll { pc: 0 });
     s.run_until(SimTime(61 * NS)).unwrap();
@@ -107,13 +113,13 @@ fn auto_precharge_start_ends_the_row_bound() {
         40 * NS,
         "rda",
         Command::ReadAuto {
-            bank: bank(0),
+            bank: pc0_bank(0),
             column: 0,
         },
     );
     // The planned close alone does not end the bound; its start does.
     s.run_until(SimTime(41 * NS)).unwrap();
-    assert_eq!(kinds(&s), vec![BoundKind::RowOpen(bank(0))]);
+    assert_eq!(kinds(&s), vec![BoundKind::RowOpen(pc0_bank(0))]);
     s.run_until(SimTime(80 * NS)).unwrap();
     assert!(kinds(&s).is_empty(), "{:?}", s.diagnostics());
 }
@@ -126,7 +132,7 @@ fn power_down_bound_runs_from_pde_to_pdx_beside_open_rows() {
     // Active power-down: the row keeps its bound, the channel gains one.
     assert_eq!(
         kinds(&s),
-        vec![BoundKind::RowOpen(bank(0)), BoundKind::PowerDown]
+        vec![BoundKind::RowOpen(pc0_bank(0)), BoundKind::PowerDown]
     );
     let pd = s.duration_bounds()[1].clone();
     assert_eq!((pd.origin.as_str(), pd.started), ("pde", SimTime(30 * NS)));
@@ -134,7 +140,7 @@ fn power_down_bound_runs_from_pde_to_pdx_beside_open_rows() {
     issue(&mut s, 60 * NS, "pdx", Command::PowerDownExit);
     s.run_until(SimTime(61 * NS)).unwrap();
     // PDX ends only the power-down bound.
-    assert_eq!(kinds(&s), vec![BoundKind::RowOpen(bank(0))]);
+    assert_eq!(kinds(&s), vec![BoundKind::RowOpen(pc0_bank(0))]);
 }
 
 #[test]
@@ -154,7 +160,7 @@ fn refresh_credit_never_extends_a_row_bound_and_the_refresh_gap_fails_first() {
         300 * NS,
         "act",
         Command::Activate {
-            bank: bank(0),
+            bank: pc0_bank(0),
             row: 1,
         },
     );
@@ -215,7 +221,7 @@ fn without_a_declared_trefi_the_bound_has_no_deadline_and_never_reports() {
         10 * NS,
         "act",
         Command::Activate {
-            bank: bank(0),
+            bank: pc0_bank(0),
             row: 1,
         },
     );

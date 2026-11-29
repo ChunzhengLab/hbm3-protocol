@@ -475,7 +475,8 @@ fn delayed_old_phase_results_cannot_reappear_after_mode_exit() {
         }
     }
 }
-fn issue(s: &mut Simulator, at: u64, command: Command) {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) {
     s.enqueue_batch(InputBatch {
         at: SimTime(at),
         commands: vec![CommandInput {
@@ -502,7 +503,7 @@ fn logical_command_set_permits_refresh_and_rfm_but_rejects_mission_and_other_mrs
     c.power_down = power.power_down;
     c.features.push("power_down".into());
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(
+    issue_and_run(
         &mut s,
         0,
         Command::ModeRegisterSet {

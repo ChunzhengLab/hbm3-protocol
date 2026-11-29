@@ -228,6 +228,8 @@ pub fn evaluate_with_clock(
                         source: rule.source.clone(),
                         event_id: event.id.clone(),
                         reference_ids: vec![previous.id.clone()],
+                        // Nonnegative, as `actual_fs`: a future peer reference
+                        // or a stopped CK can put `earliest` before it.
                         actual_fs: event.at.0.saturating_sub(previous.at.0),
                         required_fs: earliest.0.saturating_sub(previous.at.0),
                         earliest,

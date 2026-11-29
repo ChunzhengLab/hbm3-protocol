@@ -39,7 +39,8 @@ fn input(id: &str, command: Command) -> CommandInput {
         command,
     }
 }
-fn issue(s: &mut Simulator, at: u64, id: &str, command: Command) {
+/// Enqueues `command` at `at` CK cycles (not fs, unlike `issue` elsewhere).
+fn issue_at_ck(s: &mut Simulator, at: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
         ecc_reads: vec![],
         ecs_cycles: vec![],
@@ -118,8 +119,8 @@ fn autonomous_audit_preserves_every_failed_bank_and_native_parameter_source() {
 #[test]
 fn boundary_service_renews_only_its_targets_and_keeps_the_remaining_debt() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 899, "pc0", Command::RefreshAll { pc: 0 });
-    issue(&mut s, 900, "pc1", Command::RefreshAll { pc: 1 });
+    issue_at_ck(&mut s, 899, "pc0", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, 900, "pc1", Command::RefreshAll { pc: 1 });
     s.run_until(SimTime(899 * CK)).unwrap();
     for o in s.inspect().refresh_obligations {
         assert_eq!(o.serviced, if o.bank.pc == 0 { 1 } else { 0 });
@@ -146,7 +147,7 @@ fn boundary_service_renews_only_its_targets_and_keeps_the_remaining_debt() {
 #[test]
 fn self_refresh_suspends_debt_and_snapshot_resume_preserves_the_new_deadline() {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(&mut s, 800, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 800, "sre", Command::SelfRefreshEnter);
     s.run_until(SimTime(2000 * CK - 1)).unwrap();
     let suspended = s.inspect().refresh_obligations;
     assert!(
@@ -159,7 +160,7 @@ fn self_refresh_suspends_debt_and_snapshot_resume_preserves_the_new_deadline() {
     let bytes = s.snapshot_bytes("refresh-obligations").unwrap();
     let mut restored = Simulator::from_snapshot_bytes(&bytes, "refresh-obligations").unwrap();
     for core in [&mut s, &mut restored] {
-        issue(core, 2000, "srx", Command::SelfRefreshExit);
+        issue_at_ck(core, 2000, "srx", Command::SelfRefreshExit);
         core.run_until(SimTime(2099 * CK)).unwrap();
         let resumed = core.inspect().refresh_obligations;
         assert!(resumed.iter().all(|o| o.paused_at.is_none()
@@ -199,7 +200,7 @@ fn late_sre_query_and_actual_rejection_keep_identical_debt_evidence() {
     // deadline at 900 is audited first, as on the pin path, which also
     // advances the core through the first edge before judging the entry.
     // The failure carries the same debt evidence as the query.
-    issue(&mut s, 900, "late-sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 900, "late-sre", Command::SelfRefreshEnter);
     assert!(s.run_until(SimTime(900 * CK + CK / 2)).is_err());
     let d = s.inspect().diagnostics.pop().unwrap();
     assert_eq!(d.kind, DiagnosticKind::RefreshObligationFailed);

@@ -30,7 +30,8 @@ fn sim() -> Simulator {
     });
     Simulator::new(c.validate().unwrap())
 }
-fn issue(s: &mut Simulator, t: u64, id: &str, command: Command) {
+/// Enqueues `command` at `at` CK cycles (not fs, unlike `issue` elsewhere).
+fn issue_at_ck(s: &mut Simulator, t: u64, id: &str, command: Command) {
     s.enqueue_batch(InputBatch {
         ecc_reads: vec![],
         ecs_cycles: vec![],
@@ -64,11 +65,30 @@ fn per_sid_round_order_barrier_and_resynchronization() {
     assert_eq!(rounds.mask(0, 0), 0);
     assert_ne!(rounds.mask(1, 0), 0);
 }
+/// The retention view reports background facts, so a retention check can see
+/// them. They are not compacted yet (guide 07, open item F): each REFab stays,
+/// long after it completed.
+#[test]
+fn retention_view_reports_background_facts() {
+    let mut s = sim();
+    for n in 0..6u64 {
+        issue_at_ck(
+            &mut s,
+            n * 50,
+            &format!("ref{n}"),
+            Command::RefreshAll { pc: 0 },
+        );
+    }
+    s.run_until(SimTime(1_000 * CK)).unwrap();
+    let view = s.retention();
+    assert_eq!(view.background_facts, 6, "{view:?}");
+    assert_eq!((view.ecs_scans, view.ecs_effects), (0, 0));
+}
 #[test]
 fn refab_blocks_target_pc_and_releases_at_exact_boundary() {
     let mut s = sim();
-    issue(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
-    issue(
+    issue_at_ck(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
+    issue_at_ck(
         &mut s,
         2,
         "other",
@@ -78,7 +98,7 @@ fn refab_blocks_target_pc_and_releases_at_exact_boundary() {
         },
     );
     // ACT starts before tRFC but actual activation reaches the exact boundary (Figure 18).
-    issue(
+    issue_at_ck(
         &mut s,
         39,
         "act",
@@ -94,7 +114,7 @@ fn refab_blocks_target_pc_and_releases_at_exact_boundary() {
 #[test]
 fn refpb_allows_other_bank_column_access() {
     let mut s = sim();
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "act",
@@ -103,7 +123,7 @@ fn refpb_allows_other_bank_column_access() {
             row: 0,
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         12,
         "refresh",
@@ -111,7 +131,7 @@ fn refpb_allows_other_bank_column_access() {
             bank: bank(0, 0, 0),
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         13,
         "read",
@@ -132,7 +152,7 @@ fn refpb_allows_other_bank_column_access() {
 #[test]
 fn refpb_repeat_rejected_after_recovery_until_full_round() {
     let mut s = sim();
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "r0",
@@ -140,7 +160,7 @@ fn refpb_repeat_rejected_after_recovery_until_full_round() {
             bank: bank(0, 0, 0),
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         12,
         "r1",
@@ -157,7 +177,7 @@ fn refpb_repeat_rejected_after_recovery_until_full_round() {
 #[test]
 fn refab_resets_partial_bank_round() {
     let mut s = sim();
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "r0",
@@ -165,8 +185,8 @@ fn refab_resets_partial_bank_round() {
             bank: bank(0, 0, 0),
         },
     );
-    issue(&mut s, 12, "all", Command::RefreshAll { pc: 0 });
-    issue(
+    issue_at_ck(&mut s, 12, "all", Command::RefreshAll { pc: 0 });
+    issue_at_ck(
         &mut s,
         52,
         "r1",
@@ -180,7 +200,7 @@ fn refab_resets_partial_bank_round() {
 #[test]
 fn refpb_to_other_bank_act_checks_rrefd() {
     let mut s = sim();
-    issue(
+    issue_at_ck(
         &mut s,
         0,
         "r",
@@ -188,7 +208,7 @@ fn refpb_to_other_bank_act_checks_rrefd() {
             bank: bank(0, 0, 0),
         },
     );
-    issue(
+    issue_at_ck(
         &mut s,
         2,
         "a",
@@ -221,7 +241,7 @@ fn refpb_cannot_issue_on_falling_edge() {
 #[test]
 fn refab_padding_forbids_precharge_in_same_pc() {
     let mut s = sim();
-    issue(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, 0, "ref", Command::RefreshAll { pc: 0 });
     s.enqueue_batch(InputBatch {
         ecc_reads: vec![],
         ecs_cycles: vec![],
@@ -328,8 +348,8 @@ fn monitored_refresh_scenario_catches_later_average_deficit() {
         temperature: None,
     });
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(&mut s, 899, "pc0", Command::RefreshAll { pc: 0 });
-    issue(&mut s, 900, "pc1", Command::RefreshAll { pc: 1 });
+    issue_at_ck(&mut s, 899, "pc0", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, 900, "pc1", Command::RefreshAll { pc: 1 });
     s.run_until(SimTime(999 * CK)).unwrap();
     assert!(
         s.run_until(SimTime(1000 * CK))
@@ -358,7 +378,7 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
     };
     let mut at = 10;
     let step = |s: &mut Simulator, at: u64, b: u8| {
-        issue(
+        issue_at_ck(
             s,
             at,
             &format!("refpb-{at}"),
@@ -392,7 +412,7 @@ fn table34_refresh_counter_steps_with_refpb_rounds_and_refab() {
     assert_eq!(round(&s), ((1 << 2) | (1 << 9) | 1, Some(2)));
     // Count 36: REFab at n + 2, bank count to 0, counter then n + 3.
     at += 10;
-    issue(&mut s, at, "refab", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, at, "refab", Command::RefreshAll { pc: 0 });
     s.run_until(SimTime(at * CK)).unwrap();
     assert_eq!(round(&s), (0, Some(3)));
     // Counts 37–38 at n + 3: 1010, 0101; a fresh set may start with any bank,
@@ -421,7 +441,7 @@ fn refab_advances_only_its_pc_and_self_refresh_makes_the_counter_unknown() {
     ))
     .unwrap();
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(&mut s, 10, "refab", Command::RefreshAll { pc: 0 });
+    issue_at_ck(&mut s, 10, "refab", Command::RefreshAll { pc: 0 });
     s.run_until(SimTime(10 * CK)).unwrap();
     let r = s.inspect().refresh_rounds;
     assert!(
@@ -430,7 +450,7 @@ fn refab_advances_only_its_pc_and_self_refresh_makes_the_counter_unknown() {
     );
     // PC1 is untouched by a REFab to PC0.
     assert!(r.iter().all(|r| r.pc != 1));
-    issue(&mut s, 100, "sre", Command::SelfRefreshEnter);
+    issue_at_ck(&mut s, 100, "sre", Command::SelfRefreshEnter);
     s.run_until(SimTime(101 * CK)).unwrap();
     let r = s.inspect().refresh_rounds;
     assert!(!r.is_empty() && r.iter().all(|r| r.generation.is_none() && r.mask == 0));
@@ -457,7 +477,7 @@ fn trrefd_takes_the_later_of_three_ck_and_eight_ns() {
     assert!(config(8 * CK - 1, CK).validate().is_err());
     let run = |act: u64| {
         let mut s = Simulator::new(config(8 * CK, 4 * CK).validate().unwrap());
-        issue(
+        issue_at_ck(
             &mut s,
             0,
             "r",
@@ -465,7 +485,7 @@ fn trrefd_takes_the_later_of_three_ck_and_eight_ns() {
                 bank: bank(0, 0, 0),
             },
         );
-        issue(
+        issue_at_ck(
             &mut s,
             act,
             "a",

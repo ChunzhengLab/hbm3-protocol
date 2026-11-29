@@ -417,7 +417,7 @@ impl ReadStrobeReceiver {
                 .or_insert(plan);
         }
     }
-    fn drain_outputs(&mut self, at: SimTime) -> Vec<ReadOutputEvent> {
+    fn drain_outputs(&mut self, at: SimTime) -> Result<Vec<ReadOutputEvent>> {
         let mut events = Vec::new();
         while let Some(entry) = self.outputs.first_entry()
             && entry.key().0 <= at
@@ -436,13 +436,16 @@ impl ReadStrobeReceiver {
                     .iter()
                     .enumerate()
                     .any(|(i, s)| i != plan.burst && s.odd <= t && t < s.release),
-                ReadOutput::ParityPrecondition => self.spans.iter().enumerate().any(|(i, s)| {
-                    i != plan.burst
-                        && s.parity.is_some_and(|(begin, end)| {
-                            // This output is a parity one: its span has parity.
-                            span.parity.is_some_and(|(own, _)| begin < own) && begin <= t && t < end
-                        })
-                }),
+                ReadOutput::ParityPrecondition => {
+                    let (own, _) = span
+                        .parity
+                        .ok_or("internal: READ parity output on a burst without parity")?;
+                    self.spans.iter().enumerate().any(|(i, s)| {
+                        i != plan.burst
+                            && s.parity
+                                .is_some_and(|(begin, end)| begin < own && begin <= t && t < end)
+                    })
+                }
                 ReadOutput::ParityRelease => self.spans.iter().enumerate().any(|(i, s)| {
                     i != plan.burst && s.parity.is_some_and(|(begin, end)| begin <= t && t < end)
                 }),
@@ -452,7 +455,7 @@ impl ReadStrobeReceiver {
                 events.push(plan.event);
             }
         }
-        events
+        Ok(events)
     }
     /// Sample WDQS without judging the train: the common ledger owns missing,
     /// phase, extra and invalid-edge decisions. Only an observed edge at an
@@ -476,7 +479,7 @@ impl ReadStrobeReceiver {
             self.expected.remove(&at);
             self.trigger(at);
         }
-        let events = self.drain_outputs(at);
+        let events = self.drain_outputs(at)?;
         let finished = self.expected.is_empty() && self.outputs.is_empty();
         let completed = finished && !self.completed;
         self.completed |= finished;
@@ -514,7 +517,7 @@ impl ReadStrobeReceiver {
             } else if clock.edge.is_some() {
                 return Err("extra READ WDQS edge after train".into());
             }
-            let events = self.drain_outputs(at);
+            let events = self.drain_outputs(at)?;
             let finished = self.expected.is_empty() && self.outputs.is_empty();
             let completed = finished && !self.completed;
             self.completed |= finished;

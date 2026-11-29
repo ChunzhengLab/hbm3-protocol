@@ -259,7 +259,8 @@ fn batch(at: u64, command: Command) -> InputBatch {
         ecs_cycles: vec![],
     }
 }
-fn issue(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
     s.enqueue_batch(batch(at, command))?;
     s.run_until(SimTime(at))
 }
@@ -294,11 +295,11 @@ impl Core {
     }
     fn action(&mut self, action: InitAction) {
         self.now += 1;
-        issue(&mut self.sim, self.now, Command::Initialize { action }).unwrap();
+        issue_and_run(&mut self.sim, self.now, Command::Initialize { action }).unwrap();
     }
     fn port(&mut self, event: PortEvent) {
         self.now += 1;
-        issue(&mut self.sim, self.now, Command::TestPort { event }).unwrap();
+        issue_and_run(&mut self.sim, self.now, Command::TestPort { event }).unwrap();
     }
     fn load(&mut self, code: u16) {
         for e in wir(code) {
@@ -319,7 +320,7 @@ impl Core {
     fn reject(&mut self, at: u64, event: Command, status: DecisionStatus, rule: &str) {
         let lanes = self.sim.lane_repair().clone();
         let before = self.sim.inspect();
-        let error = issue(&mut self.sim, at, event).unwrap_err();
+        let error = issue_and_run(&mut self.sim, at, event).unwrap_err();
         assert!(
             self.sim
                 .diagnostics()
@@ -391,11 +392,11 @@ fn soft_delay_invalidation_boundaries_and_capture_shadow() {
                     "lane repair minimum time",
                 );
             } else {
-                issue(&mut c.sim, boundary, Command::TestPort { event }).unwrap();
+                issue_and_run(&mut c.sim, boundary, Command::TestPort { event }).unwrap();
                 assert_eq!(c.sim.lane_repair().shadow, v);
                 assert!(c.sim.lane_repair().pending.is_none());
                 // WRST does not clear shadow; an external RESET_n does.
-                issue(
+                issue_and_run(
                     &mut c.sim,
                     boundary + 1,
                     Command::Initialize {
@@ -491,7 +492,7 @@ fn early_hard_reset_is_unsupported_at_minus_one_fs() {
                 "chip reset during hard lane repair",
             );
         } else {
-            issue(&mut c.sim, t, reset).unwrap();
+            issue_and_run(&mut c.sim, t, reset).unwrap();
             assert_eq!(c.sim.lane_repair().shadow, vector(&[(5, 0)]));
         }
     }
@@ -566,7 +567,7 @@ fn normalized_snapshot_retains_partial_shift_fuses_and_pending_delay() {
     let mut b = Simulator::from_snapshot_bytes(&c.sim.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
     for e in data[19..].iter().cloned().chain([update(false)]) {
         c.port(e.clone());
-        issue(&mut b, c.now, Command::TestPort { event: e }).unwrap();
+        issue_and_run(&mut b, c.now, Command::TestPort { event: e }).unwrap();
     }
     assert_eq!(c.sim.lane_repair(), b.lane_repair());
     let mut d = Simulator::from_snapshot_bytes(&b.snapshot_bytes(SNAP).unwrap(), SNAP).unwrap();
@@ -574,7 +575,7 @@ fn normalized_snapshot_retains_partial_shift_fuses_and_pending_delay() {
         action: InitAction::FunctionalReset { wrst_low: false },
     };
     for s in [&mut c.sim, &mut b, &mut d] {
-        issue(s, c.now + HL, reset.clone()).unwrap();
+        issue_and_run(s, c.now + HL, reset.clone()).unwrap();
     }
     assert_eq!(c.sim.inspect(), b.inspect());
     assert_eq!(b.inspect(), d.inspect());
@@ -1300,7 +1301,7 @@ fn prepare_mrs(c: &mut Core, earliest_exit: u64) -> u64 {
     c.action(InitAction::ExitPowerDown { wdqs_static: true });
     let mrs = exit + 200 * NS;
     for (address, value) in [4, 4, 6, 10, 20, 4, 0x12].into_iter().enumerate() {
-        issue(
+        issue_and_run(
             &mut c.sim,
             mrs + address as u64 * 4 * NS,
             Command::ModeRegisterSet {
@@ -1326,7 +1327,7 @@ fn hard_fuses_are_not_stored_until_the_full_hlrep_interval() {
         assert_eq!(c.sim.lane_repair().hard, LaneVector([0xf; 10]));
         assert_eq!(c.sim.lane_repair().pending.as_ref().unwrap().vector, v);
         let t = (at + HL).checked_add_signed(delta).unwrap();
-        issue(
+        issue_and_run(
             &mut c.sim,
             t,
             Command::TestPort {
@@ -1423,7 +1424,7 @@ fn repair_minimum_time_holds_all_continuations_before_th() {
     for delta in [0, 1] {
         let mut c = Core::init();
         let at = c.program(0x12, vector(&[(5, 0)]));
-        issue(
+        issue_and_run(
             &mut c.sim,
             at + SL + delta,
             Command::Initialize {
@@ -1451,7 +1452,7 @@ fn ready_completion_waits_for_slrep_at_minus_one_exact_and_plus_one_fs() {
                 "lane repair minimum time before Th",
             );
         } else {
-            issue(
+            issue_and_run(
                 &mut c.sim,
                 t,
                 Command::Initialize {
@@ -1766,7 +1767,7 @@ fn hard_instruction_load_is_destructive_before_any_vector_and_needs_functional_r
         let lanes = rejected.sim.lane_repair().clone();
         // Table 31 MRS spans rising/falling CK; advance beyond decode,
         // rather than interpreting enqueue/first-slot acceptance as execution.
-        let error = issue(
+        let error = issue_and_run(
             &mut rejected.sim,
             at,
             Command::ModeRegisterSet {
@@ -1922,7 +1923,7 @@ fn idle_stack_stores_hard_at_hlrep_without_input_like_single_channel() {
             BTreeMap::from([(0, batch(at, command.clone()))]),
         )
         .unwrap();
-        issue(&mut single, at, command).unwrap();
+        issue_and_run(&mut single, at, command).unwrap();
     }
     // No enqueue/port/reset/power event after U: only idle time advancement.
     for at in [
@@ -2059,7 +2060,7 @@ fn wrst_cuts_lane_repair_routing_unknown_hard_fuses_survive_resets() {
         let mut c = Core::init_with(config);
         let u = c.program(code, vector(&[(5, 0)]));
         c.now = u + delay - 1;
-        issue(
+        issue_and_run(
             &mut c.sim,
             c.now,
             Command::TestPort {
@@ -2123,7 +2124,7 @@ fn declared_fuse_image_resolves_a_cut_hard_lane_store_at_the_next_chip_reset() {
     let mut c = Core::init_with(config);
     let u = c.program(0x13, vector(&[(5, 0)]));
     c.now = u + HL - 1;
-    issue(
+    issue_and_run(
         &mut c.sim,
         c.now,
         Command::TestPort {
@@ -2174,7 +2175,7 @@ fn declared_fuse_image_resolves_a_cut_hard_lane_store_at_the_next_chip_reset() {
             .is_err()
     );
     c.now += NS;
-    issue(
+    issue_and_run(
         &mut c.sim,
         c.now,
         Command::Initialize {

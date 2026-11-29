@@ -573,19 +573,21 @@ impl Simulator {
             Command::RefreshManagementAll { .. } | Command::RefreshManagementBank { .. }
         ) && !self.rfm_required()
     }
-    /// The current ARFM level's parameters; validation declares every level
-    /// of a device that requires RFM.
-    fn rfm_parameters(&self) -> Option<&crate::device_id::RfmParameters> {
+    /// The current ARFM level's parameters when RFM is required. A level
+    /// without declared parameters is an internal error, never a skipped
+    /// RAA check (validation declares level 0, and A/B/C with ARFM).
+    fn rfm_parameters(&self) -> Result<Option<&crate::device_id::RfmParameters>> {
         if !self.rfm_required() {
-            return None;
+            return Ok(None);
         }
+        let level = self.rfm_level();
         self.config
             .raw()
             .device_identity
-            .as_ref()?
-            .rfm_levels
-            .get(usize::from(self.rfm_level()))?
             .as_ref()
+            .and_then(|identity| identity.rfm_levels.get(usize::from(level))?.as_ref())
+            .map(Some)
+            .ok_or_else(|| format!("internal: RFM level {level} has no DEVICE_ID parameters"))
     }
     fn rfm_rule(&self) -> crate::contracts::RuleRef {
         let evidence = &self
@@ -999,7 +1001,9 @@ impl Simulator {
                 self.raa.view(
                     self.rfm_level(),
                     self.rfm_required(),
-                    self.rfm_parameters(),
+                    // A report: an inconsistent level fails the next RFM
+                    // decision instead.
+                    self.rfm_parameters().ok().flatten(),
                     self.rfm_rule(),
                 )
             }),
@@ -3625,8 +3629,9 @@ impl Simulator {
                 let expected = if write {
                     None
                 } else {
-                    let (encoded, dbi) =
-                        self.read_dbi[usize::from(address.pc)].encode(beat, mode.mr0 & 1 != 0);
+                    let (encoded, dbi) = self.read_dbi[usize::from(address.pc)]
+                        .encode(beat, mode.mr0 & 1 != 0)
+                        .map_err(Failure::internal)?;
                     Some(crate::data_parity::generate(
                         encoded,
                         (mode.mr0 & 1 != 0).then_some(dbi),

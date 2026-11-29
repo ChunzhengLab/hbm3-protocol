@@ -127,7 +127,8 @@ fn batch(at: u64, cmd: Command) -> InputBatch {
         ecs_cycles: vec![],
     }
 }
-fn issue(s: &mut Simulator, at: u64, cmd: Command) -> Result<(), String> {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, cmd: Command) -> Result<(), String> {
     s.enqueue_batch(batch(at, cmd))?;
     s.run_until(SimTime(at))
 }
@@ -210,7 +211,7 @@ impl Core {
     fn reject(&mut self, at: u64, cmd: Command, status: DecisionStatus, rule: &str) {
         let before = self.s.inspect();
         let rows = self.s.row_repair().clone();
-        let err = issue(&mut self.s, at, cmd)
+        let err = issue_and_run(&mut self.s, at, cmd)
             .and_then(|()| self.s.run_until(SimTime(at + NS)))
             .unwrap_err();
         assert!(

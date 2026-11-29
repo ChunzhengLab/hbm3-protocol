@@ -244,7 +244,8 @@ impl Mode {
         self.corrupt && matches!((pc, index), (0, 1 | 6) | (1, 2 | 5))
     }
 }
-fn bank(pc: u8) -> BankKey {
+/// This suite's bank on `pc`: 9 on PC0, 6 on PC1.
+fn feature_bank(pc: u8) -> BankKey {
     BankKey {
         pc,
         sid: 0,
@@ -256,7 +257,7 @@ fn address(pc: u8) -> BurstAddress {
         channel: 0,
         pc,
         sid: 0,
-        bank: bank(pc).bank,
+        bank: feature_bank(pc).bank,
         row: 0x1234 + u32::from(pc),
         column: 19 + pc,
     }
@@ -315,7 +316,7 @@ fn trace(mode: Mode, seed: u64) -> Vec<Step> {
         out.push(step(
             20 + 2 * u64::from(pc),
             Command::Activate {
-                bank: bank(pc),
+                bank: feature_bank(pc),
                 row: address(pc).row,
             },
         ));
@@ -333,12 +334,12 @@ fn trace(mode: Mode, seed: u64) -> Vec<Step> {
                 36 + slot * 20 + u64::from(pc),
                 if write {
                     Command::Write {
-                        bank: bank(pc),
+                        bank: feature_bank(pc),
                         column,
                     }
                 } else {
                     Command::Read {
-                        bank: bank(pc),
+                        bank: feature_bank(pc),
                         column,
                     }
                 },
@@ -353,7 +354,7 @@ fn trace(mode: Mode, seed: u64) -> Vec<Step> {
         out.push(step(
             260 + u64::from(pc),
             Command::ReadAuto {
-                bank: bank(pc),
+                bank: feature_bank(pc),
                 column: address(pc).column,
             },
         ));
@@ -1855,7 +1856,7 @@ fn ca_parity_reports_only_and_preserves_every_logical_effect() {
         steps.push(step(
             100 + u64::from(pc),
             Command::ReadAuto {
-                bank: bank(pc),
+                bank: feature_bank(pc),
                 column: address(pc).column,
             },
         ));

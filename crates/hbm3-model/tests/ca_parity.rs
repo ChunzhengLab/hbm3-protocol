@@ -95,13 +95,13 @@ fn all_twenty_inputs_and_both_edges_use_independent_even_sums() {
                 hbm3_model::response::HostAction::Continue
             );
             assert_eq!(report.frames.len(), 2);
-            ca.advance_outputs(SimTime(3 * CK + CK / 8 - 1));
+            ca.advance_outputs(SimTime(3 * CK + CK / 8 - 1)).unwrap();
             assert_eq!(ca.level(), Logic::Zero);
-            ca.advance_outputs(SimTime(3 * CK + CK / 8));
+            ca.advance_outputs(SimTime(3 * CK + CK / 8)).unwrap();
             assert_eq!(ca.level(), Logic::One);
-            ca.advance_outputs(SimTime(4 * CK + CK / 8 - 1));
+            ca.advance_outputs(SimTime(4 * CK + CK / 8 - 1)).unwrap();
             assert_eq!(ca.level(), Logic::One);
-            ca.advance_outputs(SimTime(4 * CK + CK / 8));
+            ca.advance_outputs(SimTime(4 * CK + CK / 8)).unwrap();
             assert_eq!(ca.level(), Logic::Zero);
         }
         let mut ca = CaParity::new(CK, parameter(2 * CK), true).unwrap();
@@ -120,7 +120,7 @@ fn consecutive_errors_merge_without_a_low_glitch_and_unknowns_do_not_hide_known_
         .unwrap()
         .unwrap();
     assert_eq!(r.value, Logic::One);
-    ca.advance_outputs(SimTime(5 * CK));
+    ca.advance_outputs(SimTime(5 * CK)).unwrap();
     assert_eq!(
         ca.drain_outputs(),
         vec![
@@ -143,14 +143,15 @@ fn consecutive_errors_merge_without_a_low_glitch_and_unknowns_do_not_hide_known_
         .unwrap();
     assert_eq!(r.value, Logic::X);
     assert!(r.invalid_apar);
-    ca.advance_outputs(SimTime(8 * CK));
+    ca.advance_outputs(SimTime(8 * CK)).unwrap();
     assert_eq!(ca.level(), Logic::X);
     // Reset cancels the pending pulses; AERR is undefined until the Table 7
     // tINIT6 maximum (100 ns) and LOW from then on.
     ca.reset(SimTime(8 * CK + 1));
-    ca.advance_outputs(SimTime(8 * CK + 100_000_000));
+    ca.advance_outputs(SimTime(8 * CK + 100_000_000)).unwrap();
     assert_eq!(ca.level(), Logic::X);
-    ca.advance_outputs(SimTime(8 * CK + 1 + 100_000_000));
+    ca.advance_outputs(SimTime(8 * CK + 1 + 100_000_000))
+        .unwrap();
     assert_eq!(ca.level(), Logic::Zero);
     let late = (8 * CK + 1 + 100_000_000).div_ceil(CK) * CK;
     assert!(cycle(&mut ca, late, &[0], &[]).is_none());
@@ -186,12 +187,12 @@ fn zero_delay_waits_for_falling_evidence_before_closing_output_time() {
         ca.output_frontier(SimTime(CK + CK / 4)),
         Some(SimTime(CK - 1))
     );
-    ca.advance_outputs(SimTime(CK + CK / 4));
+    ca.advance_outputs(SimTime(CK + CK / 4)).unwrap();
     assert_eq!(ca.level(), Logic::Zero);
     ca.push(frame(CK + CK / 2, Edge::Falling, &[19], None))
         .unwrap()
         .unwrap();
-    ca.advance_outputs(SimTime(CK + CK / 2));
+    ca.advance_outputs(SimTime(CK + CK / 2)).unwrap();
     assert_eq!(
         ca.drain_outputs(),
         vec![CaParityOutput {

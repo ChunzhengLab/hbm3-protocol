@@ -315,7 +315,7 @@ impl ReadPinBus {
                             },
                         );
                     }
-                    let (encoded, dbi) = self.encoder.encode(*beat, self.rdbi);
+                    let (encoded, dbi) = self.encoder.encode(*beat, self.rdbi)?;
                     for (byte, value) in dbi.into_iter().enumerate() {
                         values.insert(
                             format!("DBI{byte}"),

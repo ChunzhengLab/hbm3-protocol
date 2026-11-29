@@ -328,7 +328,8 @@ fn r2_later_missing_ck_in_same_advance_keeps_confirmed_parity_diagnostic() {
     assert_eq!(parity_diagnostics(&combined), parity_diagnostics(&split));
 }
 
-fn issue(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
     s.enqueue_batch(InputBatch {
         at: SimTime(at),
         commands: vec![CommandInput {
@@ -344,7 +345,7 @@ fn issue(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
 }
 
 fn shift(s: &mut Simulator, at: &mut u64, select_wir: bool, value: bool) {
-    issue(
+    issue_and_run(
         s,
         *at,
         Command::TestPort {
@@ -373,7 +374,7 @@ fn sr_with_capar_disable_image(sre: u64) -> Simulator {
     c.features.push("mbist".into());
     c.ca_parity.as_mut().unwrap().report_delay.value = 50 * CK;
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(
+    issue_and_run(
         &mut s,
         0,
         Command::TestPort {
@@ -390,7 +391,7 @@ fn sr_with_capar_disable_image(sre: u64) -> Simulator {
     for bit in 0..13 {
         shift(&mut s, &mut at, true, 0x10 & (1 << bit) != 0);
     }
-    issue(
+    issue_and_run(
         &mut s,
         at,
         Command::TestPort {
@@ -402,7 +403,7 @@ fn sr_with_capar_disable_image(sre: u64) -> Simulator {
     )
     .unwrap();
     at += 1;
-    issue(
+    issue_and_run(
         &mut s,
         at,
         Command::TestPort {
@@ -427,7 +428,7 @@ fn sr_with_capar_disable_image(sre: u64) -> Simulator {
             image[bit / 8] & (1 << (bit % 8)) != 0,
         );
     }
-    issue(&mut s, sre, Command::SelfRefreshEnter).unwrap();
+    issue_and_run(&mut s, sre, Command::SelfRefreshEnter).unwrap();
     s.run_until(SimTime(sre + CK)).unwrap();
     assert!(s.inspect().self_refresh);
     s
@@ -443,7 +444,7 @@ fn r3_sr_hold_and_sre_do_not_restart_tparac() {
     // this test first pinned the older, wider access set).
     for (sre, accepted) in [(CK, true), (20 * CK, true)] {
         let mut s = sr_with_capar_disable_image(sre);
-        issue(&mut s, 60 * CK, Command::SelfRefreshHold).unwrap();
+        issue_and_run(&mut s, 60 * CK, Command::SelfRefreshHold).unwrap();
         s.run_until(SimTime(61 * CK)).unwrap();
         assert!(s.drain_observations().iter().any(|o| {
             o.kind == "CommandCommitted"
@@ -455,7 +456,7 @@ fn r3_sr_hold_and_sre_do_not_restart_tparac() {
         let before: Vec<_> = (0..16).map(|a| s.mode_register(a).unwrap()).collect();
         assert_eq!(before[0].unwrap() & 0x40, 0x40);
         // U=62 ns: hold is 2 ns old; SRE is either 61 ns or 42 ns old.
-        let result = issue(
+        let result = issue_and_run(
             &mut s,
             62 * CK,
             Command::TestPort {

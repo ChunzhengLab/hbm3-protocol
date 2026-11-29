@@ -256,7 +256,7 @@ fn e1_e2_twenty_physical_inputs_and_independent_edge_sums() {
                     assert_eq!(reports[0].output_from, Some(SimTime(CK + DELAY)));
                     assert_eq!(reports[0].output_until, Some(SimTime(2 * CK + DELAY)));
                 }
-                ca.advance_outputs(SimTime(5 * CK));
+                ca.advance_outputs(SimTime(5 * CK)).unwrap();
                 assert_eq!(
                     ca.drain_outputs()
                         .iter()

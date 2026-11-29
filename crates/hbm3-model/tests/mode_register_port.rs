@@ -27,7 +27,8 @@ fn batch(at: u64) -> InputBatch {
         ecs_cycles: vec![],
     }
 }
-fn issue(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
     let mut b = batch(at);
     b.commands.push(CommandInput {
         id: format!("cmd{at}"),
@@ -37,7 +38,7 @@ fn issue(s: &mut Simulator, at: u64, command: Command) -> Result<(), String> {
     s.run_until(SimTime(at))
 }
 fn event(s: &mut Simulator, at: &mut u64, event: PortEvent) {
-    issue(s, *at, Command::TestPort { event }).unwrap();
+    issue_and_run(s, *at, Command::TestPort { event }).unwrap();
     *at += 1;
 }
 fn rising(select_wir: bool, capture: bool, shift: bool, input: Logic) -> PortEvent {
@@ -118,7 +119,7 @@ fn bank() -> BankKey {
 }
 fn seed() -> Simulator {
     let mut s = Simulator::new(config().validate().unwrap());
-    issue(
+    issue_and_run(
         &mut s,
         0,
         Command::Activate {
@@ -127,7 +128,7 @@ fn seed() -> Simulator {
         },
     )
     .unwrap();
-    issue(
+    issue_and_run(
         &mut s,
         12 * CK,
         Command::Write {
@@ -314,7 +315,7 @@ fn update_between_a_command_first_edge_and_decode_is_indeterminate() {
     bytes[2] = 12;
     shift_image(&mut s, &mut at, bytes);
     assert!(at < 42 * CK + CK / 2);
-    let error = issue(
+    let error = issue_and_run(
         &mut s,
         at,
         Command::TestPort {
@@ -362,7 +363,7 @@ fn update_is_atomic_and_indeterminate_defined_fields_do_not_commit() {
             );
         }
         assert!(
-            issue(
+            issue_and_run(
                 &mut s,
                 at,
                 Command::TestPort {
@@ -384,7 +385,7 @@ fn capture_checks_tmrss_even_while_mrs_is_still_decoding() {
         let mut s = Simulator::new(config().validate().unwrap());
         let mut cursor = 1;
         load(&mut s, &mut cursor, 0x10);
-        issue(
+        issue_and_run(
             &mut s,
             CK,
             Command::ModeRegisterSet {
@@ -393,7 +394,7 @@ fn capture_checks_tmrss_even_while_mrs_is_still_decoding() {
             },
         )
         .unwrap();
-        let result = issue(
+        let result = issue_and_run(
             &mut s,
             CK + at,
             Command::TestPort {
@@ -483,7 +484,7 @@ fn awaiting() -> Simulator {
             InitAction::ExitPowerDown { wdqs_static: true },
         ),
     ] {
-        issue(&mut s, at, Command::Initialize { action }).unwrap();
+        issue_and_run(&mut s, at, Command::Initialize { action }).unwrap();
     }
     s
 }
@@ -491,7 +492,7 @@ fn awaiting() -> Simulator {
 fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits() {
     let mut s = awaiting();
     let mut at = 4_200_001_000_000;
-    issue(
+    issue_and_run(
         &mut s,
         at,
         Command::TestPort {
@@ -508,7 +509,7 @@ fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits
     assert_eq!(s.initialization_state(), InitState::AwaitMrs);
     let mut early = s.snapshot();
     assert!(
-        issue(
+        issue_and_run(
             &mut early,
             4_200_050_000_000,
             Command::Initialize {
@@ -518,7 +519,7 @@ fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits
         .unwrap_err()
         .contains("tINIT5")
     );
-    issue(
+    issue_and_run(
         &mut s,
         4_200_200_000_000,
         Command::Initialize {
@@ -536,7 +537,7 @@ fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits
     let applied = update(&mut late, &mut at);
     let mut early = late.snapshot();
     assert!(
-        issue(
+        issue_and_run(
             &mut early,
             applied + 7 * CK - 1,
             Command::Initialize {
@@ -546,7 +547,7 @@ fn wrapper_programming_during_init_does_not_require_ca_tinit5_and_complete_waits
         .unwrap_err()
         .contains("tUPDMRS")
     );
-    issue(
+    issue_and_run(
         &mut late,
         applied + 7 * CK,
         Command::Initialize {
@@ -612,7 +613,7 @@ fn port_delay_requires_explicit_source_units_and_wrapper_configuration() {
         );
     }
     assert!(
-        issue(
+        issue_and_run(
             &mut s,
             at,
             Command::TestPort {
@@ -630,7 +631,7 @@ fn port_delay_requires_explicit_source_units_and_wrapper_configuration() {
 #[test]
 fn wrapper_mr9_uses_existing_ecs_lock_and_reset_effects() {
     let mut s = seed();
-    issue(
+    issue_and_run(
         &mut s,
         30 * CK + CK / 2,
         Command::Precharge { bank: bank() },
@@ -643,7 +644,7 @@ fn wrapper_mr9_uses_existing_ecs_lock_and_reset_effects() {
     bytes[9] = 0x10;
     shift_image(&mut s, &mut at, bytes);
     update(&mut s, &mut at);
-    issue(&mut s, 60 * CK, Command::RefreshAll { pc: 0 }).unwrap();
+    issue_and_run(&mut s, 60 * CK, Command::RefreshAll { pc: 0 }).unwrap();
     let mut b = batch(65 * CK);
     b.ecs_cycles.push(hbm3_model::ecs::Cycle {
         id: "ecs".into(),
@@ -671,7 +672,7 @@ fn wrapper_mr9_uses_existing_ecs_lock_and_reset_effects() {
     bytes[9] = 0x30;
     shift_image(&mut rejected, &mut at, bytes);
     assert!(
-        issue(
+        issue_and_run(
             &mut rejected,
             at,
             Command::TestPort {
@@ -700,7 +701,7 @@ fn wrapper_arfm_change_cannot_bypass_existing_raa_precondition() {
         serde_json::from_str(include_str!("../../../profiles/synthetic-arfm.json")).unwrap();
     c.mode_register_port = config().mode_register_port;
     let mut s = Simulator::new(c.validate().unwrap());
-    issue(
+    issue_and_run(
         &mut s,
         0,
         Command::Activate {
@@ -721,7 +722,7 @@ fn wrapper_arfm_change_cannot_bypass_existing_raa_precondition() {
     bytes[5] = 8;
     shift_image(&mut s, &mut at, bytes);
     assert!(
-        issue(
+        issue_and_run(
             &mut s,
             at,
             Command::TestPort {

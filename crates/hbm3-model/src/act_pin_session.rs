@@ -3309,7 +3309,7 @@ impl ActPinSession {
                             )?;
                         }
                     }
-                    ca.advance_outputs(SimTime(confirmed));
+                    ca.advance_outputs(SimTime(confirmed))?;
                 }
                 if self.mission_invalidated.is_none() {
                     for (pc, declaration) in physical_declarations {

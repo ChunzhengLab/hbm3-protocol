@@ -20,7 +20,8 @@ use hbm3_model::{
 const CK: u64 = 1_000_000;
 
 // Driver adapted from tests/mode_register_port.rs; no MRS or WDR Update is sent.
-fn issue(s: &mut Simulator, at: u64, command: Command) {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) {
     s.enqueue_batch(InputBatch {
         at: SimTime(at),
         commands: vec![CommandInput {
@@ -37,7 +38,7 @@ fn issue(s: &mut Simulator, at: u64, command: Command) {
 }
 
 fn event(s: &mut Simulator, at: &mut u64, event: PortEvent) {
-    issue(s, *at, Command::TestPort { event });
+    issue_and_run(s, *at, Command::TestPort { event });
     *at += 1;
 }
 
@@ -103,7 +104,7 @@ fn awaiting() -> Simulator {
             InitAction::ExitPowerDown { wdqs_static: true },
         ),
     ] {
-        issue(&mut s, at, Command::Initialize { action });
+        issue_and_run(&mut s, at, Command::Initialize { action });
     }
     s
 }

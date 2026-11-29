@@ -359,7 +359,7 @@ impl CaParity {
             _ => Some(through),
         }
     }
-    pub fn advance_outputs(&mut self, through: SimTime) {
+    pub fn advance_outputs(&mut self, through: SimTime) -> Result<()> {
         while self.next_output().is_some_and(|at| at <= through) {
             if let Some(low) = self.undefined_until.filter(|low| {
                 *low <= through
@@ -378,9 +378,10 @@ impl CaParity {
                 continue;
             }
             // Not the undefined level, so the next output is a pulse edge.
-            let Some((at, delta)) = self.pulses.pop_first() else {
-                break;
-            };
+            let (at, delta) = self
+                .pulses
+                .pop_first()
+                .ok_or("internal: CA parity output due without a pulse edge")?;
             for (active, delta) in self.active.iter_mut().zip(delta) {
                 *active += delta;
             }
@@ -411,6 +412,7 @@ impl CaParity {
             self.pending
                 .retain(|_, report| report.output_until.is_some_and(|until| until > at));
         }
+        Ok(())
     }
     pub fn level(&self) -> Logic {
         self.level
@@ -448,7 +450,7 @@ impl CaParity {
     /// cancelled. No zero-width pulse arises.
     pub(crate) fn cancel(&mut self, at: SimTime) -> Result<Option<CaParityReport>> {
         let report = self.close_rising(at)?;
-        self.advance_outputs(at);
+        self.advance_outputs(at)?;
         self.suspended = true;
         self.pending
             .retain(|_, report| report.output_from.is_some_and(|from| from <= at));

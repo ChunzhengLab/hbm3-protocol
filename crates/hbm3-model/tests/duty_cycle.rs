@@ -281,7 +281,8 @@ fn partial_mrs_and_pending_measurement_survive_binary_snapshot() {
         );
     }
 }
-fn issue(s: &mut Simulator, at: u64, command: Command) {
+/// Enqueues `command` at `at` fs and runs the simulator (`issue` elsewhere only enqueues).
+fn issue_and_run(s: &mut Simulator, at: u64, command: Command) {
     s.enqueue_batch(InputBatch {
         at: SimTime(at),
         commands: vec![CommandInput {
@@ -316,7 +317,7 @@ fn code_sign_reserved_encodings_frequency_and_command_set_match_sources() {
                 .any(|b| b.detail.contains("reserved"))
         );
     }
-    issue(
+    issue_and_run(
         &mut s,
         0,
         Command::ModeRegisterSet {

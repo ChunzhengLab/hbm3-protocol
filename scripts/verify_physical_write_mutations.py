@@ -12,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "artifacts/physical-write-faults/mutations"
 OUTPUT.mkdir(parents=True, exist_ok=True)
-COMMAND = ["cargo", "+stable", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "pin_write", "--test", "write_strobe", "--test", "pin_snapshot", "--test", "transfer_failures", "--test", "write_contracts"]
+COMMAND = ["cargo", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "pin_write", "--test", "write_strobe", "--test", "pin_snapshot", "--test", "transfer_failures", "--test", "write_contracts"]
 MUTATIONS = [
     ("physical_confirmation_not_delivered_to_ledger", "act_pin_session.rs", "self.core\n                            .confirm_physical_write_edge(pc as u8, time, edge)?;", "let _ = (pc, time, edge);"),
     ("pending_postamble_ignored_by_projection", "contracts.rs", "&& self.physical_pending(&plan.id)", "&& false"),

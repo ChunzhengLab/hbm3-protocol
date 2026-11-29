@@ -2,6 +2,9 @@ English | [简体中文](README.zh-CN.md)
 
 # HBM3 Protocol Model
 
+[![CI](https://github.com/ChunzhengLab/hbm3-protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/ChunzhengLab/hbm3-protocol/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 A deterministic digital behavioral simulator for **JEDEC JESD238B.01 (HBM3)**, implemented in Rust. The model consumes timestamped command batches or four-state digital pin waveforms, maintains protocol state and sparse array storage, advances femtosecond discrete-event time, and produces data beats, causal event traces, VCD waveforms, and standards-referenced diagnostics. Its primary purpose is developing, debugging, and verifying HBM3 memory controller protocol logic.
 
 The simulator is built around **compositional consequence derivation rather than static rule-table lookup**. Each operation compiles into an explicit plan declaring its state preconditions, bound mode-register snapshot, bus and interval claims, produced milestones, and future controller or device obligations. A shared ledger evaluates candidates against active plans and state provenance—catching unenumerated cross-operation hazards (for instance, a `WRITE` followed by an early same-bank `READ with Auto-Precharge` that satisfies `tWTR` yet schedules row close before write recovery completes) without serializing legal parallelism across pseudo-channels, bank groups, or the semi-independent row/column command buses.

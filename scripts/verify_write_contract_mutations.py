@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "artifacts/write-contracts/mutations"
 OUTPUT.mkdir(parents=True, exist_ok=True)
-COMMAND = ["cargo", "+stable", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "write_contracts", "--test", "transactions", "--test", "responses", "--test", "timing_queries", "--test", "command_evaluation", "--test", "control_evaluation", "--test", "transfer_failures", "--test", "pin_write"]
+COMMAND = ["cargo", "test", "--offline", "-p", "hbm3-model", "--lib", "--test", "write_contracts", "--test", "transactions", "--test", "responses", "--test", "timing_queries", "--test", "command_evaluation", "--test", "control_evaluation", "--test", "transfer_failures", "--test", "pin_write"]
 
 
 def run(name):

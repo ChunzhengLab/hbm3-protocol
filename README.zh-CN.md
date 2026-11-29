@@ -2,6 +2,9 @@
 
 # HBM3 Protocol Model
 
+[![CI](https://github.com/ChunzhengLab/hbm3-protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/ChunzhengLab/hbm3-protocol/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 基于 **JEDEC JESD238B.01（HBM3）** 实现的确定性数字行为仿真器，使用 Rust 编写。模型接收带时间戳的命令批次或四态数字引脚波形，维护协议状态与稀疏存储阵列，推进飞秒级离散事件时间，并输出读写数据、因果事件轨迹、VCD 波形以及带标准条款出处的结构化诊断，主要用于开发、调试与验证 HBM3 存储控制器的协议行为。
 
 本项目的核心设计是**从操作的前提、资源占用、时序约束与未来义务推导组合后果，而非静态查表**。每条命令在接纳时编译为显式操作计划，声明状态前提、绑定的模式寄存器快照、总线与时间区间占用、产出的状态事实以及控制器或器件的未来义务。公共账本据此求值候选操作——既能捕获未预先枚举的跨操作组合冲突（例如同 bank `WRITE` 后过早发出满足 `tWTR` 的 `READ with Auto-Precharge`，其未来的自动关行会早于前序写恢复完成），又不会为了拦住错误序列而串行化标准允许的跨伪通道、跨 bank group 或行/列半独立总线并行。

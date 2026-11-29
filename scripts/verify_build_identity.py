@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def build(root):
     subprocess.run(
-        ["cargo", "+stable", "build", "--offline", "--manifest-path",
+        ["cargo", "build", "--offline", "--manifest-path",
          str(root / "Cargo.toml"), "-p", "hbm3-cli"], check=True,
     )
     return root / "target/debug/hbm3"

@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  check:
+    name: Format, Clippy, Profiles & Provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and lint components
+        run: rustup component add rustfmt clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Verify documentation links
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+          md_files = (
+              [root / "README.md", root / "README.zh-CN.md"]
+              + sorted((root / "docs").glob("*.md"))
+              + sorted((root / "docs" / "zh-CN").glob("*.md"))
+          )
+          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+          broken = []
+          for md in md_files:
+              stripped = re.sub(r"```.*?```", "", md.read_text(encoding="utf-8"), flags=re.S)
+              for m in link_re.finditer(stripped):
+                  target = m.group(1).split("#", 1)[0].strip()
+                  if not target or target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if not (md.parent / target).resolve().exists():
+                      broken.append(f"{md}: {target}")
+          if broken:
+              raise SystemExit("Broken markdown links:\n  " + "\n  ".join(broken))
+          print(f"Verified links across {len(md_files)} markdown files.")
+          PY
+
+      - name: Validate all shipped profiles
+        run: |
+          cargo build --locked -p hbm3-cli
+          for profile in profiles/*.json; do
+            target/debug/hbm3 validate-profile "$profile" >/dev/null
+          done
+
+      - name: Audit deterministic build identity and replay provenance
+        run: |
+          cargo fetch --locked
+          python3 scripts/verify_build_identity.py
+
+  test:
+    name: Test Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Keep debug assertions and integer overflow checks enabled while
+      # optimizing simulation loops for multi-millisecond pin suites.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace --locked

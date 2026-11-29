@@ -1,3 +1,4 @@
+use crate::files::emit;
 use hbm3_model::{
     act::SOURCE_HASH,
     act_pin_session::ActPinSession,
@@ -55,18 +56,15 @@ pub(crate) fn ca_window(header: &Header, c: &Config) -> Result<(u64, u64), Strin
     }
     Ok((ca.setup, ca.hold))
 }
-fn emit(out: &mut impl Write, value: serde_json::Value) -> Result<(), String> {
-    serde_json::to_writer(&mut *out, &value).map_err(|e| e.to_string())?;
-    writeln!(out).map_err(|e| e.to_string())
-}
 struct Vcd {
-    file: fs::File,
+    file: io::BufWriter<fs::File>,
     last: Option<SimTime>,
     pending: std::collections::BTreeMap<SimTime, Vec<String>>,
 }
 impl Vcd {
     fn new(path: &str) -> Result<Self, String> {
-        let mut file = fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut file =
+            io::BufWriter::new(fs::File::create(path).map_err(|e| format!("VCD {path}: {e}"))?);
         writeln!(file,"$comment HBM3 nominal resolved DQ/RDQS and WSO; actual output times, samples delivered after confirmation $end\n$timescale 1fs $end\n$scope module hbm3 $end").map_err(|e|e.to_string())?;
         for pc in 0..2 {
             writeln!(file,"$var wire 32 d{pc} DQ{pc} [31:0] $end\n$var wire 1 t{pc} RDQS{pc}_t $end\n$var wire 1 c{pc} RDQS{pc}_c $end\n$var wire 4 b{pc} DBI{pc} [3:0] $end\n$var wire 1 p{pc} DPAR{pc} $end\n$var wire 1 e{pc} DERR{pc} $end\n$var wire 2 m{pc} ECC{pc} [1:0] $end\n$var wire 2 s{pc} SEV{pc} [1:0] $end\n$var wire 2 r{pc} RD{pc} [1:0] $end").map_err(|e|e.to_string())?;
@@ -134,12 +132,10 @@ impl Vcd {
             .push(format!("{}w", level(output.value)));
     }
     fn flush(&mut self, through: Option<SimTime>) -> Result<(), String> {
-        while self
-            .pending
-            .first_key_value()
-            .is_some_and(|(at, _)| through.is_some_and(|through| *at <= through))
+        while let Some(entry) = self.pending.first_entry()
+            && through.is_some_and(|through| *entry.key() <= through)
         {
-            let (at, records) = self.pending.pop_first().unwrap();
+            let (at, records) = entry.remove_entry();
             self.time(at)?;
             for record in records {
                 writeln!(self.file, "{record}").map_err(|e| e.to_string())?;
@@ -157,10 +153,9 @@ fn level(v: Logic) -> char {
     }
 }
 pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), String> {
-    let text = fs::read_to_string(scenario).map_err(|e| e.to_string())?;
-    let (header, batches) = parse(&text)?;
-    let raw = fs::read_to_string(profile).map_err(|e| e.to_string())?;
-    let c: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let text = crate::files::read("scenario", scenario)?;
+    let (header, batches) = parse(scenario, &text)?;
+    let (raw, c) = crate::files::profile(profile)?;
     let c_start_reset = c.startup == hbm3_model::config::Startup::Reset;
     let refresh_checked = c.refresh_accounting.is_some();
     let ecs_checked = c.ecs.is_some();
@@ -175,7 +170,8 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
     let wsp_checked = c.wsp.is_some();
     let (setup_fs, hold_fs) = ca_window(&header, &c)?;
     let mut model = ActPinSession::with_data_strobes(
-        c.validate()?,
+        c.validate()
+            .map_err(|e| format!("profile {profile}: {e}"))?,
         SimDuration(setup_fs),
         SimDuration(hold_fs),
         header.window_source.clone(),
@@ -220,6 +216,8 @@ pub fn run(scenario: &str, profile: &str, vcd_path: Option<&str>) -> Result<(), 
         // The run is terminal: deliver all outputs already observed, including
         // asynchronous WSO beyond the lagging mission confirmation frontier.
         vcd.flush(Some(SimTime(u64::MAX)))?;
+        // BufWriter's drop would swallow a write error: surface it here.
+        vcd.file.flush().map_err(|e| format!("VCD: {e}"))?;
     }
     emit(
         &mut out,
@@ -318,20 +316,25 @@ fn advance_batch(
     result
 }
 
-pub(crate) fn parse(text: &str) -> Result<(Header, Vec<Batch>), String> {
+pub(crate) fn parse(path: &str, text: &str) -> Result<(Header, Vec<Batch>), String> {
     let mut lines = text.lines();
-    let header: Header = serde_json::from_str(lines.next().ok_or("missing pin scenario header")?)
-        .map_err(|e| format!("line 1: {e}"))?;
+    let first = lines
+        .next()
+        .ok_or_else(|| format!("{path}: missing pin scenario header"))?;
+    let header: Header = serde_json::from_str(first).map_err(|e| format!("{path}:1: {e}"))?;
     if header.schema != "hbm3-pin-input-0.1" {
-        return Err("unsupported pin scenario schema".into());
+        return Err(format!(
+            "{path}:1: unsupported pin scenario schema {}",
+            header.schema
+        ));
     }
     let mut batches = Vec::new();
     let mut previous = None;
     for (n, line) in lines.enumerate() {
-        let b: Batch = serde_json::from_str(line).map_err(|e| format!("line {}: {e}", n + 2))?;
+        let b: Batch = serde_json::from_str(line).map_err(|e| format!("{path}:{}: {e}", n + 2))?;
         if previous.is_some_and(|t| b.at <= t) || b.at.0 > header.until_fs {
             return Err(format!(
-                "line {}: batches must increase and stay within until_fs",
+                "{path}:{}: batches must increase and stay within until_fs",
                 n + 2
             ));
         }

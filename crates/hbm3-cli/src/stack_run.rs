@@ -3,6 +3,7 @@
 //! `StackBatch` (stack-wide inputs plus per-channel `InputBatch`es) or vendor
 //! repair evidence for one channel, delivered once the stack has run to its
 //! time.
+use crate::files::emit;
 use hbm3_model::{
     act::SOURCE_HASH,
     config::Config,
@@ -45,48 +46,46 @@ impl Line {
         }
     }
 }
-fn emit(out: &mut impl Write, value: serde_json::Value) -> Result<(), String> {
-    serde_json::to_writer(&mut *out, &value).map_err(|e| e.to_string())?;
-    writeln!(out).map_err(|e| e.to_string())
-}
 pub(crate) fn run(scenario: &str) -> Result<(), String> {
-    let text = fs::read_to_string(scenario).map_err(|e| e.to_string())?;
+    let text = crate::files::read("scenario", scenario)?;
     let mut lines = text.lines();
-    let header: Header = serde_json::from_str(lines.next().ok_or("missing stack header")?)
-        .map_err(|e| format!("line 1: {e}"))?;
+    let first = lines
+        .next()
+        .ok_or_else(|| format!("{scenario}: missing stack header"))?;
+    let header: Header = serde_json::from_str(first).map_err(|e| format!("{scenario}:1: {e}"))?;
     if header.schema != "hbm3-stack-input-0.1" {
-        return Err("unsupported stack scenario schema".into());
+        return Err(format!(
+            "{scenario}:1: unsupported stack scenario schema {}",
+            header.schema
+        ));
     }
     let mut inputs = vec![];
     let mut previous = None;
     for (n, raw) in lines.enumerate() {
         // A line with `evidence` is repair evidence; any other is a batch.
-        let value: serde_json::Value =
-            serde_json::from_str(raw).map_err(|e| format!("line {}: {e}", n + 2))?;
+        let at_line = |e: &dyn std::fmt::Display| format!("{scenario}:{}: {e}", n + 2);
+        let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| at_line(&e))?;
         let line = if value.get("evidence").is_some() {
-            Line::Evidence(
-                serde_json::from_value(value).map_err(|e| format!("line {}: {e}", n + 2))?,
-            )
+            Line::Evidence(serde_json::from_value(value).map_err(|e| at_line(&e))?)
         } else {
-            Line::Batch(serde_json::from_value(value).map_err(|e| format!("line {}: {e}", n + 2))?)
+            Line::Batch(serde_json::from_value(value).map_err(|e| at_line(&e))?)
         };
         if previous.is_some_and(|t| line.at() <= t) || line.at().0 > header.until_fs {
-            return Err(format!(
-                "line {}: lines must increase and stay within until_fs",
-                n + 2
-            ));
+            return Err(at_line(&"lines must increase and stay within until_fs"));
         }
         previous = Some(line.at());
-        inputs.push(line);
+        inputs.push((n + 2, line));
     }
     let base = Path::new(scenario).parent().unwrap_or(Path::new("."));
     let mut profiles = String::new();
     let mut configs = BTreeMap::new();
     let mut policies = BTreeMap::new();
     for (&channel, path) in &header.channels {
-        let raw = fs::read_to_string(base.join(path)).map_err(|e| format!("{path}: {e}"))?;
+        let raw = fs::read_to_string(base.join(path))
+            .map_err(|e| format!("channel {channel} profile {path}: {e}"))?;
         profiles.push_str(&raw);
-        let c: Config = serde_json::from_str(&raw).map_err(|e| format!("{path}: {e}"))?;
+        let c: Config = serde_json::from_str(&raw)
+            .map_err(|e| format!("channel {channel} profile {path}: {e}"))?;
         policies.insert(
             channel,
             serde_json::json!({"violation_policy":c.violation_policy,"transfer_failure_policy":c.transfer_failure_policy,"startup":c.startup}),
@@ -104,9 +103,10 @@ pub(crate) fn run(scenario: &str) -> Result<(), String> {
     let channels: Vec<u8> = header.channels.keys().copied().collect();
     let mut wso: BTreeMap<u8, hbm3_model::pins::Logic> = BTreeMap::new();
     let outcome = (|| {
-        for line in inputs {
+        for (number, line) in inputs {
+            let at_line = |e: String| format!("{scenario}:{number}: {e}");
             match line {
-                Line::Batch(batch) => stack.enqueue(batch)?,
+                Line::Batch(batch) => stack.enqueue(batch).map_err(at_line)?,
                 Line::Evidence(e) => {
                     let result = stack.run_until(e.at).and_then(|()| match e.evidence {
                         RepairEvidence::SelfRepair(o) => {
@@ -123,7 +123,7 @@ pub(crate) fn run(scenario: &str) -> Result<(), String> {
                         &mut facts,
                         &mut diagnostics,
                     )?;
-                    result?;
+                    result.map_err(at_line)?;
                 }
             }
         }

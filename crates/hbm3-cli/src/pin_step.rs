@@ -1,14 +1,12 @@
 use crate::pin_run::{Batch, parse};
 use hbm3_model::{
     act_pin_session::ActPinSession,
-    config::Config,
     types::{SimDuration, SimTime},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    fs,
     io::{self, BufRead, Write},
 };
 
@@ -20,13 +18,14 @@ struct DriverState {
     last: Option<SimTime>,
 }
 pub fn run(input: &str, profile: &str) -> Result<(), String> {
-    let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-    let raw = fs::read_to_string(profile).map_err(|e| e.to_string())?;
-    let (header, batches) = parse(&text)?;
-    let config: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let text = crate::files::read("input", input)?;
+    let (raw, config) = crate::files::profile(profile)?;
+    let (header, batches) = parse(input, &text)?;
     let (setup_fs, hold_fs) = crate::pin_run::ca_window(&header, &config)?;
     let model = ActPinSession::with_data_strobes(
-        config.validate()?,
+        config
+            .validate()
+            .map_err(|e| format!("profile {profile}: {e}"))?,
         SimDuration(setup_fs),
         SimDuration(hold_fs),
         header.window_source,

@@ -3,7 +3,7 @@ use crate::provenance;
 use hbm3_model::act::SOURCE_HASH;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, BufRead, BufReader, Seek, Write},
     process::{Command, Stdio},
 };
@@ -14,8 +14,8 @@ pub fn run(
     expected: Option<&str>,
     requested_until: Option<u64>,
 ) -> Result<(), String> {
-    let input_text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-    let profile_text = fs::read_to_string(profile).map_err(|e| e.to_string())?;
+    let input_text = crate::files::read("input", input)?;
+    let profile_text = crate::files::read("profile", profile)?;
     let first: Value = serde_json::from_str(input_text.lines().next().ok_or("empty replay input")?)
         .map_err(|e| format!("invalid replay input header: {e}"))?;
     let pins = first.get("schema").is_some();
@@ -27,7 +27,7 @@ pub fn run(
         .map(|path| {
             File::open(path)
                 .map(BufReader::new)
-                .map_err(|e| e.to_string())
+                .map_err(|e| format!("reference trace {path}: {e}"))
         })
         .transpose()?;
     if pins && requested_until.is_some_and(|t| first["until_fs"].as_u64() != Some(t)) {
@@ -54,10 +54,23 @@ pub fn run(
         }
         let current = provenance::metadata(&profile_text, &input_text);
         if header["provenance"] != current {
-            return Err(
-                "reference provenance mismatch: model version, input, profile or rule data changed"
-                    .into(),
-            );
+            // Name what differs: a rebuilt binary (source, rustc, profile)
+            // changes build_identity although every input hash still matches.
+            let differ: Vec<&str> = current
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, value)| header["provenance"][key.as_str()] != **value)
+                .map(|(key, _)| key.as_str())
+                .collect();
+            return Err(format!(
+                "reference provenance mismatch in {}",
+                if differ.is_empty() {
+                    "extra reference fields".to_string()
+                } else {
+                    differ.join(", ")
+                }
+            ));
         }
         if !pins {
             until = Some(

@@ -17,7 +17,7 @@ pub(crate) fn write(path: &str, text: &str, payload: &[u8]) -> Result<(), String
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("checkpoint {path}: {e}"))?;
     let result = (|| {
         file.write_all(text.as_bytes())?;
         file.write_all(b"\n")?;
@@ -31,7 +31,8 @@ pub(crate) fn write(path: &str, text: &str, payload: &[u8]) -> Result<(), String
 }
 
 pub fn resume(path: &str) -> Result<(), String> {
-    let mut input = BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?);
+    let mut input =
+        BufReader::new(fs::File::open(path).map_err(|e| format!("checkpoint {path}: {e}"))?);
     let mut line = String::new();
     input.read_line(&mut line).map_err(|e| e.to_string())?;
     let header: Value =

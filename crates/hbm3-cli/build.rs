@@ -1,3 +1,4 @@
+#![warn(clippy::unwrap_used)]
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -5,14 +6,29 @@ use std::{
     process::Command,
 };
 
+/// Whether a directory entry is model source or rule data. Anything else in
+/// those directories (.DS_Store, editor swap files, *.orig) must not change
+/// the identity, or two builds of one commit would refuse each other's
+/// checkpoints.
+fn is_source(name: &str) -> bool {
+    !name.starts_with('.') && (name.ends_with(".rs") || name.ends_with(".json"))
+}
+
 fn collect(root: &Path, relative: &str, files: &mut Vec<String>) {
     let path = root.join(relative);
     println!("cargo:rerun-if-changed={}", path.display());
     if path.is_dir() {
-        for entry in fs::read_dir(path).expect("read source directory") {
-            let entry = entry.expect("read source entry");
-            let name = entry.file_name().into_string().expect("UTF-8 source path");
-            collect(root, &format!("{relative}/{name}"), files);
+        let entries =
+            fs::read_dir(&path).unwrap_or_else(|e| panic!("read source directory {relative}: {e}"));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("read entry of {relative}: {e}"));
+            let name = entry
+                .file_name()
+                .into_string()
+                .unwrap_or_else(|name| panic!("non-UTF-8 source path in {relative}: {name:?}"));
+            if entry.path().is_dir() || is_source(&name) {
+                collect(root, &format!("{relative}/{name}"), files);
+            }
         }
     } else {
         assert!(path.is_file(), "missing build source: {relative}");
@@ -21,7 +37,8 @@ fn collect(root: &Path, relative: &str, files: &mut Vec<String>) {
 }
 
 fn main() {
-    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let manifest =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let root = manifest.join("../..");
     let mut files = Vec::new();
     for path in [
@@ -42,13 +59,14 @@ fn main() {
     let mut hash = Sha256::new();
     hash.update(b"hbm3-build-source-v1\0");
     for path in &files {
-        let bytes = fs::read(root.join(path)).expect("read build source");
+        let bytes =
+            fs::read(root.join(path)).unwrap_or_else(|e| panic!("read build source {path}: {e}"));
         hash.update((path.len() as u64).to_le_bytes());
         hash.update(path.as_bytes());
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     }
-    let compiler = Command::new(env::var_os("RUSTC").expect("RUSTC"))
+    let compiler = Command::new(env::var_os("RUSTC").expect("cargo sets RUSTC"))
         .arg("-vV")
         .output()
         .expect("query rustc identity");
@@ -75,8 +93,9 @@ fn main() {
         "scope": "model/CLI source, manifests, lockfile, embedded spec-data and reported compiler/options; not executable bytes or dependency source attestation"
     });
     fs::write(
-        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("build-identity.json"),
-        serde_json::to_vec(&identity).unwrap(),
+        PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"))
+            .join("build-identity.json"),
+        serde_json::to_vec(&identity).expect("a JSON value always serializes"),
     )
     .expect("write build identity");
 }

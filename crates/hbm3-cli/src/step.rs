@@ -1,22 +1,21 @@
-use hbm3_model::{
-    config::Config,
-    device::{InputBatch, Simulator},
-};
+use hbm3_model::device::{InputBatch, Simulator};
 use serde_json::json;
-use std::{
-    fs,
-    io::{self, BufRead, Write},
-};
+use std::io::{self, BufRead, Write};
 
 pub fn run(input: &str, profile: &str) -> Result<(), String> {
-    let text = fs::read_to_string(input).map_err(|e| e.to_string())?;
-    let raw = fs::read_to_string(profile).map_err(|e| e.to_string())?;
-    let config: Config = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    let mut model = Simulator::new(config.validate()?);
+    let text = crate::files::read("input", input)?;
+    let (raw, config) = crate::files::profile(profile)?;
+    let mut model = Simulator::new(
+        config
+            .validate()
+            .map_err(|e| format!("profile {profile}: {e}"))?,
+    );
     for (n, line) in text.lines().enumerate() {
         let batch: InputBatch =
-            serde_json::from_str(line).map_err(|e| format!("line {}: {e}", n + 1))?;
-        model.enqueue_batch(batch)?;
+            serde_json::from_str(line).map_err(|e| format!("{input}:{}: {e}", n + 1))?;
+        model
+            .enqueue_batch(batch)
+            .map_err(|e| format!("{input}:{}: {e}", n + 1))?;
     }
     session(model, crate::provenance::metadata(&raw, &text))
 }

@@ -64,6 +64,7 @@ fn next(model: &ActPinSession, driver: &DriverState) -> Option<SimTime> {
     if driver.last == Some(driver.until) || model.stopped() {
         return None;
     }
+    let until = driver.until;
     Some(
         driver
             .remaining
@@ -71,9 +72,7 @@ fn next(model: &ActPinSession, driver: &DriverState) -> Option<SimTime> {
             .map(|b| b.at)
             .into_iter()
             .chain(model.next_completion())
-            .chain(Some(driver.until))
-            .min()
-            .unwrap(),
+            .fold(until, SimTime::min),
     )
 }
 fn status(model: &ActPinSession, driver: &DriverState, out: &mut impl Write) -> Result<(), String> {
@@ -106,11 +105,7 @@ fn session(
                     continue;
                 };
                 // Equal-time external drives must reach sampling before closing hold.
-                let batch = driver
-                    .remaining
-                    .front()
-                    .is_some_and(|b| b.at == at)
-                    .then(|| driver.remaining.pop_front().unwrap());
+                let batch = driver.remaining.pop_front_if(|b| b.at == at);
                 let result = if let Some(batch) = batch {
                     model.advance_with_power(
                         at,

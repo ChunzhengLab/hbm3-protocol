@@ -69,7 +69,7 @@ fn run() -> Result<(), Failure> {
             replay::run(&args[1], &args[3], expected, until)?;
         }
         Some("run-wsp") if args.len() == 4 && args[2] == "--profile" => {
-            wsp_run::run(&args[1], &args[3])?
+            wsp_run::run(&args[1], &args[3])?;
         }
         Some("run-pin-stack") if args.len() == 2 => pin_stack_run::run(&args[1])?,
         Some("run-stack") if args.len() == 2 => stack_run::run(&args[1])?,

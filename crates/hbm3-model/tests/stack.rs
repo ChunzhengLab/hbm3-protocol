@@ -1008,3 +1008,44 @@ fn device_id_channel_available_is_the_stack_topology() {
     let mut s = stack(&[2], identity);
     assert_eq!(read(&mut s, 2), 0x0004);
 }
+// Review finding: power-off rebuilds every channel from reset, which a
+// Preinitialized profile without MRS timings cannot do. The step used to
+// return that error half applied (its batch consumed, the repair lock set),
+// with no diagnostic and the stack still "running". It is now refused like
+// any other step: withdrawn, diagnosed with the channel, stopped.
+#[test]
+fn a_power_off_a_channel_cannot_restart_from_is_withdrawn_and_stops_the_stack() {
+    let preinitialized = profile(include_str!("../../../profiles/synthetic.json"));
+    assert!(preinitialized.mrs.is_none());
+    let mut s = stack(&[0, 1], preinitialized);
+    Plan::default()
+        .cmd(
+            0,
+            0,
+            "act",
+            Command::Activate {
+                bank: bank(0, 0),
+                row: 7,
+            },
+        )
+        .device(20 * CK, "off", StackEvent::PowerOff)
+        .submit(&mut s);
+    let error = s.run_until(SimTime(40 * CK)).unwrap_err();
+    assert!(
+        error.contains("channel 0 cannot restart from reset"),
+        "{error}"
+    );
+    assert!(s.stopped());
+    let last = s.diagnostics().last().unwrap();
+    assert!(last.withdrawn);
+    assert!(
+        last.diagnostic
+            .message
+            .contains("cannot restart from reset")
+    );
+    // Nothing of the refused step is a fact.
+    assert!(!s.facts().iter().any(|f| {
+        f.reference.operation == "off"
+            || matches!(f.event, hbm3_model::stack::StackFactEvent::Power { .. })
+    }));
+}

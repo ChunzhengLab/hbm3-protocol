@@ -108,6 +108,15 @@ fn da_pin(pin: &str) -> bool {
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=39).contains(&n))
 }
+/// The common-level and DA session change one step brings (see `advance`).
+#[derive(Debug)]
+struct DaTransition {
+    held_levels: Vec<(String, Logic)>,
+    selected: Option<SimTime>,
+    lock: Option<crate::ieee1500::DestructiveAccess>,
+    wsp_held: BTreeMap<String, Logic>,
+    fact: Option<(String, bool)>,
+}
 impl PinStack {
     /// `channels` maps available channel indices (a = 0 .. p = 15) to their
     /// pin sessions; each session's wrapper takes that channel identity.
@@ -303,7 +312,8 @@ impl PinStack {
         self.device.drain_thermal_outputs()
     }
     /// Deliver one timestamp of drives. Work that falls due earlier in any
-    /// channel runs first, one global time at a time.
+    /// channel runs first, one global time at a time. Nothing of the step
+    /// (common levels, a DA entry or exit) stays applied if it is withdrawn.
     pub fn advance(&mut self, mut step: PinStackStep) -> Result<()> {
         if self.stopped {
             return Err("pin stack stopped after a failure".into());
@@ -315,9 +325,13 @@ impl PinStack {
         if step.power_off {
             return self.power_off(step);
         }
-        for drive in &step.shared {
-            self.shared_levels.insert(drive.pin.clone(), drive.value);
-        }
+        // The common levels the host now holds; recorded with the step, so a
+        // withdrawn step does not leave them behind.
+        let held_levels: Vec<(String, Logic)> = step
+            .shared
+            .iter()
+            .map(|d| (d.pin.clone(), d.value))
+            .collect();
         // DA0 is a device input checked after earlier work has settled.
         let da0 = step
             .shared
@@ -437,20 +451,22 @@ impl PinStack {
                 drive.pin
             ));
         }
+        // The DA session state this step moves to. It is applied inside the
+        // step's transaction, so a withdrawn step leaves it as it was.
+        let mut da = DaTransition {
+            held_levels,
+            selected,
+            lock: self.da_lock.clone(),
+            wsp_held: self.da_wsp_held.clone(),
+            fact: None,
+        };
         if selected.is_some() != self.da_selected.is_some() {
             // Entering, and again leaving, the DA session locks normal
             // operation until a RESET_n LOW after the exit (the stable-power
             // initialization, section 13.1).
             let operation = format!("$stack:da:{}", step.at.0);
-            self.device.stack_fact(
-                &operation,
-                step.at.0,
-                StackFactEvent::DirectAccess {
-                    selected: selected.is_some(),
-                },
-                vec![],
-            );
-            self.da_lock = Some(crate::ieee1500::DestructiveAccess {
+            da.fact = Some((operation.clone(), selected.is_some()));
+            da.lock = Some(crate::ieee1500::DestructiveAccess {
                 operation,
                 at: step.at,
                 instruction: crate::ieee1500::DA_ACCESS.into(),
@@ -458,7 +474,7 @@ impl PinStack {
             if selected.is_none() {
                 // The IEEE1500 receivers return at the levels held now.
                 let fresh: Vec<String> = step.shared.iter().map(|d| d.pin.clone()).collect();
-                for (pin, value) in std::mem::take(&mut self.da_wsp_held) {
+                for (pin, value) in std::mem::take(&mut da.wsp_held) {
                     if !fresh.contains(&pin) {
                         step.shared.push(PinDrive {
                             pin,
@@ -469,11 +485,10 @@ impl PinStack {
                 }
             }
         }
-        self.da_selected = selected;
-        if self.da_selected.is_some() {
+        if selected.is_some() {
             // The IEEE1500 port is disabled: its inputs are not sampled
             // (Don't Care), not even WRST_n.
-            let held = &mut self.da_wsp_held;
+            let held = &mut da.wsp_held;
             step.shared.retain(|d| {
                 if d.pin == "RESET_n" {
                     return true;
@@ -490,10 +505,10 @@ impl PinStack {
             .map(|d| d.value)
             .or(self.reset_n)
             == Some(Logic::Zero);
-        if self.da_selected.is_none() && reset_low {
-            self.da_lock = None;
+        if selected.is_none() && reset_low {
+            da.lock = None;
         }
-        self.step(step)
+        self.step_with(step, Some(da))
     }
     /// Supplies removed (sections 6.7, 6.12, 13.1.1, 13.5.6): every channel
     /// is rebuilt from power-up with its fuses (hard lane/row images, their
@@ -605,6 +620,12 @@ impl PinStack {
             .resume_after_report()
     }
     fn step(&mut self, step: PinStackStep) -> Result<()> {
+        self.step_with(step, None)
+    }
+    /// One global step. `da` (from `advance`) is the common-level and DA
+    /// session change the step brings; it takes effect inside the step's
+    /// transaction and is undone with it.
+    fn step_with(&mut self, step: PinStackStep, da: Option<DaTransition>) -> Result<()> {
         let at = step.at;
         let evidence = self.thermal.get(&at).cloned().unwrap_or_default();
         let broadcast = !step.shared.is_empty() || step.power_stable || !evidence.is_empty();
@@ -621,8 +642,24 @@ impl PinStack {
         if broadcast {
             self.last_shared = Some(at);
         }
-        let facts_before = self.device.facts.len();
         let backup = self.clone();
+        if let Some(da) = da {
+            for (pin, value) in da.held_levels {
+                self.shared_levels.insert(pin, value);
+            }
+            if let Some((operation, selected)) = da.fact {
+                self.device.stack_fact(
+                    &operation,
+                    at.0,
+                    StackFactEvent::DirectAccess { selected },
+                    vec![],
+                );
+            }
+            self.da_selected = da.selected;
+            self.da_lock = da.lock;
+            self.da_wsp_held = da.wsp_held;
+        }
+        let facts_before = self.device.facts.len();
         self.thermal.remove(&at);
         self.device.begin_step();
         let levels = DeviceState::level_snapshot(&self.cores());
@@ -733,6 +770,7 @@ impl PinStack {
             }
             let mut drives = step.shared.clone();
             drives.extend(step.channels.get(&channel).cloned().unwrap_or_default());
+            let diagnostics_before = session.diagnostics().len();
             let result = session.advance_with_power(
                 at,
                 &drives,
@@ -744,7 +782,14 @@ impl PinStack {
                 self.observations.push((channel, observation));
             }
             if let Err(error) = result {
-                let diagnostic = session.inspect_core().diagnostics.last().cloned();
+                // Only a stopping diagnostic this step recorded explains the
+                // failure; an older one (say a CA-parity report the step
+                // continued past) must not stand in for it.
+                let diagnostic = session
+                    .diagnostics()
+                    .get(diagnostics_before..)
+                    .and_then(|new| new.iter().rev().find(|d| d.host_action == HostAction::Stop))
+                    .cloned();
                 failures.push((channel, error, diagnostic));
             }
         }

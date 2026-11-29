@@ -170,7 +170,9 @@ impl Simulator {
                         .0
                 }
                 Command::TestPort { event } => {
-                    self.prepare_test_port(at.0, &normalized, event, false)?.0
+                    self.prepare_test_port(at.0, &normalized, event, false)
+                        .map_err(|f| f.message)?
+                        .0
                 }
                 _ => unreachable!(),
             };

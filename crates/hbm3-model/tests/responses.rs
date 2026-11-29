@@ -330,6 +330,33 @@ fn report_pause_retains_other_pc_evidence_and_same_time_deadline() {
             ..Default::default()
         })
     );
+    // Review finding: after a pause the session's time is past its closed
+    // frontier. A batch between the two cannot be scheduled any more; it must
+    // be refused before it leaves an input receipt behind.
+    {
+        let mut late = Simulator::from_snapshot_bytes(
+            &s.snapshot_bytes("two-pc-report").unwrap(),
+            "two-pc-report",
+        )
+        .unwrap();
+        late.resume_after_report().unwrap();
+        let before = late.snapshot_bytes("late").unwrap();
+        let error = late
+            .enqueue_batch(InputBatch {
+                ecc_reads: vec![],
+                ecs_cycles: vec![],
+                parities: vec![],
+                at: SimTime(105 * CK - 1),
+                commands: vec![CommandInput {
+                    id: "late".into(),
+                    command: Command::Precharge { bank: bank(1) },
+                }],
+                writes: vec![],
+            })
+            .unwrap_err();
+        assert!(error.contains("closed protocol frontier"), "{error}");
+        assert_eq!(late.snapshot_bytes("late").unwrap(), before);
+    }
     let mut restored = Simulator::from_snapshot_bytes(
         &s.snapshot_bytes("two-pc-report").unwrap(),
         "two-pc-report",

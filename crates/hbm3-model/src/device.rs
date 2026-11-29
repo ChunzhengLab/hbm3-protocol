@@ -314,6 +314,28 @@ enum Event {
     },
 }
 impl Event {
+    /// Whether the event carries host input (or is a command decode), so a
+    /// failure in it can be a rejection. Every other event is the device's
+    /// own scheduled work: its failure cannot be "rejected and continued",
+    /// because the rollback restores a state in which the event is gone.
+    fn is_host_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Batch(_)
+                | Self::PinBatch(_)
+                | Self::SampledInitialization { .. }
+                | Self::SampledPort { .. }
+                | Self::EccReads(_)
+                | Self::EcsCycles(_)
+                | Self::SampledWrites { .. }
+                | Self::SampledParities { .. }
+                | Self::Decode(_)
+                | Self::PowerEntryCheck(_)
+                | Self::ClockEpoch { .. }
+                | Self::ClockStop { .. }
+                | Self::RefreshBand { .. }
+        )
+    }
     fn causes(&self) -> Vec<Cause> {
         match self {
             Self::Batch(batch) | Self::PinBatch(batch) => batch
@@ -2014,7 +2036,18 @@ impl Simulator {
         self.observations.last_mut().unwrap().at = fault.detected_at;
         Ok(())
     }
-    fn handle_failure(&mut self, failure: Failure, mut causes: Vec<Cause>) -> Result<()> {
+    fn handle_failure(&mut self, failure: Failure, causes: Vec<Cause>) -> Result<()> {
+        self.handle_failure_in(failure, causes, true)
+    }
+    /// `continuable` is false for a failure in the device's own scheduled
+    /// work: it cannot be "rejected and continued" (the rollback drops the
+    /// event). A failed transfer still follows the transfer-failure policy.
+    fn handle_failure_in(
+        &mut self,
+        failure: Failure,
+        mut causes: Vec<Cause>,
+        continuable: bool,
+    ) -> Result<()> {
         let continue_transfer = matches!(
             failure.kind,
             FailureKind::MissingInput
@@ -2022,11 +2055,12 @@ impl Simulator {
                 | FailureKind::TerminalWriteInput
         ) && self.config.raw().transfer_failure_policy
             == TransferFailurePolicy::InvalidateBeatAndContinue;
-        let continue_candidate = matches!(
-            failure.kind,
-            FailureKind::Candidate | FailureKind::Input | FailureKind::TerminalWriteInput
-        ) && self.config.raw().violation_policy
-            == ViolationPolicy::RejectAndContinue;
+        let continue_candidate = continuable
+            && matches!(
+                failure.kind,
+                FailureKind::Candidate | FailureKind::Input | FailureKind::TerminalWriteInput
+            )
+            && self.config.raw().violation_policy == ViolationPolicy::RejectAndContinue;
         let host_action = if !self.stopped && (continue_transfer || continue_candidate) {
             HostAction::Continue
         } else {
@@ -2347,17 +2381,32 @@ impl Simulator {
         self.enqueue_input_batch(batch, true)
     }
     fn enqueue_input_batch(&mut self, mut batch: InputBatch, pins: bool) -> Result<()> {
-        if self.stopped
-            || self.paused_after_report.is_some()
-            || self.closed.is_some_and(|t| batch.at.0 <= t)
-            || self.batches.contains(&batch.at.0)
-        {
-            return Err("closed, duplicate timestamp or stopped session".into());
+        if self.stopped {
+            return Err("the session has stopped".into());
+        }
+        if self.paused_after_report.is_some() {
+            return Err("the session is paused after a report; resume it first".into());
+        }
+        // A batch before the executing time could not be scheduled; reject it
+        // before any input receipt is recorded (as enqueue_ecs_cycles does).
+        if self.closed.is_some_and(|t| batch.at.0 <= t) || batch.at.0 < self.now {
+            return Err(format!(
+                "batch at {} fs is not after the closed protocol frontier ({} fs)",
+                batch.at.0,
+                self.closed.unwrap_or(self.now).max(self.now)
+            ));
+        }
+        if self.batches.contains(&batch.at.0) {
+            return Err(format!(
+                "a batch at {} fs was already submitted",
+                batch.at.0
+            ));
         }
         let submitted = batch.commands.clone();
         let mut automatic = BTreeSet::new();
         for input in &mut batch.commands {
-            self.validate_command_feature(&input.command)?;
+            self.validate_command_feature(&input.command)
+                .map_err(|e| format!("command {}: {e}", input.id))?;
             input.command = match input.command {
                 Command::ReadAuto { bank, column } => {
                     automatic.insert(input.id.clone());
@@ -2369,19 +2418,28 @@ impl Simulator {
                 }
                 _ => input.command.clone(),
             };
-            if matches!(input.command,Command::PrechargeAll{pc}|Command::RefreshAll{pc}|Command::RefreshManagementAll{pc} if pc>1)
+            if let Command::PrechargeAll { pc }
+            | Command::RefreshAll { pc }
+            | Command::RefreshManagementAll { pc } = input.command
+                && pc > 1
             {
-                return Err("PC out of range".into());
+                return Err(format!(
+                    "command {}: PC {pc} out of range (0..=1)",
+                    input.id
+                ));
             }
         }
         let mut ids = BTreeSet::new();
         let catalog = Catalog::embedded()?;
         for input in &batch.commands {
-            if input.id.is_empty() || self.ids.contains(&input.id) || !ids.insert(input.id.clone())
-            {
-                return Err("empty or duplicate command ID".into());
+            if input.id.is_empty() {
+                return Err("command with an empty ID".into());
             }
-            self.validate_command_address(&input.command, &catalog)?;
+            if self.ids.contains(&input.id) || !ids.insert(input.id.clone()) {
+                return Err(format!("command ID {} is already used", input.id));
+            }
+            self.validate_command_address(&input.command, &catalog)
+                .map_err(|e| format!("command {}: {e}", input.id))?;
         }
         batch.commands.sort_by(|a, b| a.id.cmp(&b.id));
         // SPEC section 6 same-time policy, identical for normalized and
@@ -3085,6 +3143,7 @@ impl Simulator {
             }
         }
         let causes = events.iter().flat_map(Event::causes).collect();
+        let host_input = events.iter().all(Event::is_host_input);
         let input_result = match events.as_slice() {
             [Event::Batch(batch) | Event::PinBatch(batch)] => self.contracts.receive_batch(
                 SimTime(time),
@@ -3123,25 +3182,37 @@ impl Simulator {
         };
         let input_result = input_result.and_then(|failures| {
             if let [Event::Batch(batch) | Event::PinBatch(batch)] = events.as_slice() {
-                self.contracts
-                    .receive_parities(SimTime(time), &batch.parities)?;
-                for write in batch.writes.iter().filter(|w| w.raw.is_some()) {
-                    let loopback = self
-                        .contracts
+                // Each kind of evidence is all-or-nothing on its own and
+                // independent of the others, so every kind is received and the
+                // first error reported: a bad parity must not drop a valid ECC
+                // outcome for an already accepted READ, whatever the order.
+                let parities = self
+                    .contracts
+                    .receive_parities(SimTime(time), &batch.parities);
+                let raw: Vec<_> = batch
+                    .writes
+                    .iter()
+                    .filter_map(|w| w.raw.map(|raw| (w, raw)))
+                    .collect();
+                let raw_lanes = if raw.iter().all(|(write, _)| {
+                    self.contracts
                         .get(&write.transfer)
-                        .is_ok_and(|plan| crate::loopback::enabled(plan.mode.mr7));
-                    if !loopback {
-                        return Err(Failure::from(
-                            "raw DBI/SEV lanes are only defined for DWORD loopback writes; section 6.8.2 f"
-                                .to_string(),
-                        ));
+                        .is_ok_and(|plan| crate::loopback::enabled(plan.mode.mr7))
+                }) {
+                    for (write, lanes) in raw {
+                        self.loopback
+                            .raw_inputs
+                            .insert(format!("{}#{}", write.transfer, write.index), lanes);
                     }
-                    self.loopback
-                        .raw_inputs
-                        .insert(format!("{}#{}", write.transfer, write.index), write.raw.unwrap());
-                }
-                self.receive_ecc_reads(SimTime(time), &batch.ecc_reads)?;
-                self.receive_ecs_cycles(SimTime(time), &batch.ecs_cycles)?;
+                    Ok(())
+                } else {
+                    Err(Failure::input(
+                        "raw DBI/SEV lanes are only defined for DWORD loopback writes; section 6.8.2 f",
+                    ))
+                };
+                let ecc = self.receive_ecc_reads(SimTime(time), &batch.ecc_reads);
+                let ecs = self.receive_ecs_cycles(SimTime(time), &batch.ecs_cycles);
+                parities.and(raw_lanes).and(ecc).and(ecs)?;
             }
             Ok(failures)
         });
@@ -3190,8 +3261,16 @@ impl Simulator {
             }
             Ok::<(), Failure>(())
         })();
-        if let Err(failure) = result {
+        if let Err(mut failure) = result {
             *self = backup;
+            if !host_input {
+                // A string error raised in the device's own work arrives as
+                // Candidate through `?`; it is a model error. Explicit input
+                // contradictions keep their kind but cannot continue.
+                if failure.kind == FailureKind::Candidate {
+                    failure.kind = FailureKind::Internal;
+                }
+            }
             if failure.kind == FailureKind::Candidate {
                 for id in &entry_checks {
                     self.queue
@@ -3199,7 +3278,7 @@ impl Simulator {
                     self.slots.retain(|_, claim| &claim.owner != id);
                 }
             }
-            self.handle_failure(failure, causes)?;
+            self.handle_failure_in(failure, causes, host_input)?;
         }
         // Reports reach this boundary only after their effects committed.
         // Pausing the host neither rolls back nor rejects the operation.
@@ -3457,10 +3536,9 @@ impl Simulator {
                             .ces_above_threshold
                             .is_some_and(|supplied| supplied != threshold)
                         {
-                            return Err(
-                                "READ CEs threshold evidence contradicts modeled ECS counters"
-                                    .into(),
-                            );
+                            return Err(Failure::input(
+                                "READ CEs threshold evidence contradicts modeled ECS counters",
+                            ));
                         }
                         outcome.ces_above_threshold = Some(threshold);
                         outcome.source.push_str(
@@ -5277,12 +5355,16 @@ impl Simulator {
         )
     }
     fn prepare_decode(&self, issued: Issued) -> ExecutionResult<PreparedCommand> {
-        let (decision, mut prepared) =
-            self.assess_command(&issued, self.auto_ids.contains(&issued.id), false)?;
+        // Rule rejections come back in the decision's status; an `Err` from
+        // these two is a broken model invariant, not a rejected candidate.
+        let (decision, mut prepared) = self
+            .assess_command(&issued, self.auto_ids.contains(&issued.id), false)
+            .map_err(Failure::internal)?;
         if decision.status != crate::decision::DecisionStatus::Allowed {
             return Err(Failure::decision(decision));
         }
-        self.prepare_command_source(&issued, &decision, &mut prepared)?;
+        self.prepare_command_source(&issued, &decision, &mut prepared)
+            .map_err(Failure::internal)?;
         let mut compiled_plan = prepared.data.take();
         if self.prepare_power_down(&issued, &mut prepared)? {
             return Ok(prepared);

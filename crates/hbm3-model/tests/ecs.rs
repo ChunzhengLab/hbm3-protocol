@@ -1115,3 +1115,125 @@ fn table57_log_overwrite_priority_all_sixteen_cells() {
         }
     }
 }
+/// A READ on bank 0 of PC0 after two CEs cycles, with the host's ECC outcome
+/// for it in `outcome` (the READ's id is "read") and `parities` in the same
+/// batch, under `policy`.
+fn ces_read(
+    policy: hbm3_model::config::ViolationPolicy,
+    outcome: ReadOutcome,
+    parities: Vec<hbm3_model::data_parity::WriteParityInput>,
+) -> Simulator {
+    let mut c = config();
+    c.violation_policy = policy;
+    let mut s = seeded_config(c);
+    command(&mut s, 100, "sr", Command::SelfRefreshEnter);
+    for (t, id) in [(105, "a"), (205, "b")] {
+        let mut b = batch(t);
+        b.ecs_cycles.push(Cycle {
+            id: id.into(),
+            trigger: "sr".into(),
+            started: SimTime((t - 5) * CK),
+            address: address(0),
+            severity: Severity::Ces,
+            corrected: Some(data(200)),
+            source: "synthetic vendor SRF cycle".into(),
+        });
+        s.enqueue_batch(b).unwrap();
+        s.run_until(SimTime(t * CK)).unwrap();
+    }
+    command(&mut s, 250, "exit", Command::SelfRefreshExit);
+    command(
+        &mut s,
+        310,
+        "act",
+        Command::Activate {
+            bank: bank(0),
+            row: 0,
+        },
+    );
+    command(
+        &mut s,
+        322,
+        "read",
+        Command::Read {
+            bank: bank(0),
+            column: 3,
+        },
+    );
+    let mut b = batch(327);
+    b.ecc_reads.push(outcome);
+    b.parities = parities;
+    s.enqueue_batch(b).unwrap();
+    s
+}
+fn ces_outcome(above: Option<bool>) -> ReadOutcome {
+    ReadOutcome {
+        transfer: "read".into(),
+        severity: Severity::Ces,
+        output: Some(data(200)),
+        ces_above_threshold: above,
+        source: "synthetic READ engine".into(),
+    }
+}
+// Review finding: a CES threshold that contradicts the modeled counters is
+// found only when the READ's first beat is produced, inside the device's own
+// scheduled event. It used to become "candidate rejected" and, under
+// RejectAndContinue, the beat event was dropped and the run went on with an
+// obligation that could never complete. It is an input error that stops.
+#[test]
+fn contradicting_ces_evidence_at_beat_time_stops_as_an_input_error_under_every_policy() {
+    use hbm3_model::config::ViolationPolicy;
+    for policy in [
+        ViolationPolicy::StrictStop,
+        ViolationPolicy::RejectAndContinue,
+    ] {
+        let mut contradicted = 0;
+        for above in [false, true] {
+            let mut s = ces_read(policy, ces_outcome(Some(above)), vec![]);
+            if s.run_until(SimTime(340 * CK)).is_ok() {
+                continue;
+            }
+            contradicted += 1;
+            assert!(s.stopped(), "{policy:?}");
+            let last = serde_json::to_value(s.diagnostics().last().unwrap()).unwrap();
+            assert_eq!(last["kind"], "InputError", "{policy:?}: {last}");
+            assert!(
+                last["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("contradicts modeled ECS counters")
+            );
+        }
+        assert_eq!(contradicted, 1, "exactly one of the two claims is wrong");
+    }
+}
+// Review finding: one batch's kinds of evidence are independent. A bad parity
+// input used to abort the batch before its valid ECC outcome for an accepted
+// READ was received, so that READ lost its engine result.
+#[test]
+fn a_rejected_parity_input_does_not_drop_a_valid_ecc_outcome_in_the_same_batch() {
+    use hbm3_model::{config::ViolationPolicy, data_parity::WriteParityInput};
+    let bad = WriteParityInput {
+        transfer: "no-such-write".into(),
+        index: 0,
+        value: Logic::Zero,
+        dbi: None,
+    };
+    let mut s = ces_read(
+        ViolationPolicy::RejectAndContinue,
+        ces_outcome(None),
+        vec![bad],
+    );
+    s.run_until(SimTime(340 * CK)).unwrap();
+    let sev: Vec<SeverityOutput> = s
+        .drain_observations()
+        .into_iter()
+        .filter(|o| o.kind == "ReadSeverityProduced")
+        .map(|o| serde_json::from_str(&o.detail).unwrap())
+        .collect();
+    assert_eq!(sev.len(), 8);
+    // The engine's CEs result reached the READ: its SEV pins are known.
+    assert!(sev.iter().all(|s| s.value.iter().all(|l| *l != Logic::X)));
+    let last = serde_json::to_value(s.diagnostics().last().unwrap()).unwrap();
+    assert_eq!(last["kind"], "InputError", "{last}");
+}

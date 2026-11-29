@@ -906,18 +906,30 @@ impl Stack {
         }
     }
     pub fn enqueue(&mut self, batch: StackBatch) -> Result<()> {
-        if self.stopped
-            || self.closed.is_some_and(|c| batch.at.0 <= c)
-            || self.pending.contains_key(&batch.at.0)
-        {
-            return Err("closed, duplicate timestamp or stopped stack".into());
+        if self.stopped {
+            return Err("the stack has stopped".into());
+        }
+        if let Some(closed) = self.closed.filter(|c| batch.at.0 <= *c) {
+            return Err(format!(
+                "stack batch at {} fs is not after the closed frontier ({closed} fs)",
+                batch.at.0
+            ));
+        }
+        if self.pending.contains_key(&batch.at.0) {
+            return Err(format!(
+                "a stack batch at {} fs was already submitted",
+                batch.at.0
+            ));
         }
         for (channel, input) in &batch.channels {
             if !self.channels.contains_key(channel) {
                 return Err(format!("channel {channel} is not available in this stack"));
             }
             if input.at != batch.at {
-                return Err("channel batch time differs from the stack batch".into());
+                return Err(format!(
+                    "channel {channel} batch at {} fs differs from the stack batch at {} fs",
+                    input.at.0, batch.at.0
+                ));
             }
         }
         self.pending.insert(batch.at.0, batch);
@@ -960,12 +972,22 @@ impl Stack {
         self.device.settle_cattrip(self.now);
         Ok(())
     }
-    fn power_off(&mut self, at: u64) -> Result<()> {
+    /// Rebuild every channel as freshly powered; on error, the channel whose
+    /// profile cannot start from reset, and nothing is changed.
+    fn power_off(&mut self, at: u64) -> std::result::Result<(), (u8, String)> {
         let mut channels = BTreeMap::new();
         for (&channel, config) in &self.configs {
             let mut config = config.clone();
             config.startup = Startup::Reset;
-            let mut sim = Simulator::with_channel(config.validate()?, channel);
+            let config = config.validate().map_err(|e| {
+                (
+                    channel,
+                    format!(
+                        "power-off at {at} fs: channel {channel} cannot restart from reset (section 4.1): {e}"
+                    ),
+                )
+            })?;
+            let mut sim = Simulator::with_channel(config, channel);
             // Fused lane repairs survive power removal (section 6.7).
             if let Some(old) = self.channels.get(&channel) {
                 let mut lanes = old.lane_repair().clone();
@@ -1043,7 +1065,13 @@ impl Stack {
                             ));
                             break;
                         }
-                        self.power_off(at)?;
+                        // A channel that cannot be rebuilt refuses the step
+                        // like the repair check above: withdrawn, diagnosed,
+                        // stopped; nothing of the step stays applied.
+                        if let Err((channel, error)) = self.power_off(at) {
+                            failures.push((channel, error, None));
+                            break;
+                        }
                         self.device.stack_fact(
                             &input.id,
                             at,

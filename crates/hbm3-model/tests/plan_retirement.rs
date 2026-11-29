@@ -254,3 +254,88 @@ fn live_retained_state_is_bounded_by_the_rule_horizon_not_stream_length() {
     assert_eq!(short_data, (39 * 100..39 * 100 + 8).collect::<Vec<u32>>());
     assert_eq!(long_data, (399 * 100..399 * 100 + 8).collect::<Vec<u32>>());
 }
+/// One WRITE with its eight beats.
+fn write(s: &mut Simulator, at: u64, id: &str) {
+    issue(
+        s,
+        at,
+        id,
+        Command::Write {
+            bank: bank(),
+            column: 0,
+        },
+    );
+    for index in 0..8u8 {
+        s.enqueue_batch(InputBatch {
+            ecc_reads: vec![],
+            ecs_cycles: vec![],
+            parities: vec![],
+            at: SimTime(at + 4 * CK + u64::from(index) * CK / 4),
+            commands: vec![],
+            writes: vec![WriteInput {
+                transfer: id.into(),
+                index,
+                beat: Beat {
+                    value: u32::from(index),
+                    known_mask: u32::MAX,
+                    ..Default::default()
+                },
+                raw: None,
+            }],
+        })
+        .unwrap();
+    }
+}
+// Review finding: an RDA's AP cites every plan whose bound it checked,
+// including an old, otherwise retired WRITE. Compaction must keep that plan
+// until the AP no longer needs it; it used to drop it, and the AP then failed
+// with "missing operation plan w1" on a legal trace.
+#[test]
+fn compaction_keeps_plans_a_pending_auto_precharge_still_cites() {
+    let c: Config =
+        serde_json::from_str(include_str!("../../../profiles/synthetic-ap.json")).unwrap();
+    for gap in [40, 2000] {
+        let mut s = Simulator::new(c.clone().validate().unwrap());
+        issue(
+            &mut s,
+            0,
+            "act",
+            Command::Activate {
+                bank: bank(),
+                row: 7,
+            },
+        );
+        write(&mut s, 20 * CK, "w1");
+        let w2 = (20 + gap) * CK;
+        write(&mut s, w2, "w2");
+        // The earliest legal RDA after w2 (Table 33 WRITE -> RDA).
+        let rda = w2 + 14 * CK;
+        issue(
+            &mut s,
+            rda,
+            "rda",
+            Command::ReadAuto {
+                bank: bank(),
+                column: 0,
+            },
+        );
+        s.run_until(SimTime(rda + 80 * CK))
+            .unwrap_or_else(|e| panic!("gap {gap} CK: {e}"));
+        assert!(
+            s.diagnostics().is_empty(),
+            "gap {gap} CK: {:?}",
+            s.diagnostics()
+        );
+        assert!(
+            s.drain_observations()
+                .iter()
+                .any(|o| o.kind == "AutoPrechargeStarted"),
+            "gap {gap} CK"
+        );
+        // Once the AP is done nothing cites w1 and it may be retired again.
+        s.run_until(SimTime(rda + 2000 * CK)).unwrap();
+        if gap == 2000 {
+            assert!(!s.inspect().operations.iter().any(|p| p.id == "w1"));
+        }
+    }
+}

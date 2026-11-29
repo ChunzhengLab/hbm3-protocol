@@ -652,18 +652,52 @@ impl Ledger {
     /// background fact, nor a transitive dependency of a kept fact.
     pub fn compact(&mut self, cut: SimTime) {
         let roots: BTreeSet<&String> = self.dominant.values().map(|(_, id)| id).collect();
-        let retired: Vec<String> = self
+        let retirable = |p: &OperationPlan| {
+            !self.active.contains(&p.id)
+                && !roots.contains(&p.id)
+                && p.start < cut
+                && p.facts.values().all(|f| f.at < cut)
+                && p.obligations.iter().all(|o| o.at < cut)
+                && !self.background.contains_key(&p.id)
+        };
+        // An auto-precharge that has not completed yet still confirms and
+        // projects through the plans it cites (its causal dependencies), so
+        // those stay, however old. A completed AP needs them no more, which
+        // keeps the kept set bounded in a long RDA/WRA stream.
+        let mut kept: BTreeSet<&String> = self
             .operations
             .values()
-            .filter(|p| {
-                !self.active.contains(&p.id)
-                    && !roots.contains(&p.id)
-                    && p.start < cut
-                    && p.facts.values().all(|f| f.at < cut)
-                    && p.obligations.iter().all(|o| o.at < cut)
-                    && !self.background.contains_key(&p.id)
-            })
-            .map(|p| p.id.clone())
+            .filter(|p| !retirable(p))
+            .map(|p| &p.id)
+            .collect();
+        let mut frontier: Vec<&String> = kept.iter().copied().collect();
+        while let Some(id) = frontier.pop() {
+            let Some(plan) = self.operations.get(id) else {
+                continue;
+            };
+            let Some(close) = plan.scheduled_close.as_ref() else {
+                continue;
+            };
+            let done = plan
+                .facts
+                .get(&close.completion)
+                .is_some_and(|f| f.status == Status::Confirmed);
+            if done || plan.cancellation.is_some() {
+                continue;
+            }
+            for dependency in &close.dependencies {
+                if let Some((cited, _)) = self.operations.get_key_value(&dependency.operation)
+                    && kept.insert(cited)
+                {
+                    frontier.push(cited);
+                }
+            }
+        }
+        let retired: Vec<String> = self
+            .operations
+            .keys()
+            .filter(|id| !kept.contains(id))
+            .cloned()
             .collect();
         for id in &retired {
             let plan = self.operations.remove(id).expect("listed plan");

@@ -27,7 +27,7 @@ impl Simulator {
         input: &CommandInput,
         event: &PortEvent,
         physical: bool,
-    ) -> Result<(CommandDecision, Option<PreparedPort>)> {
+    ) -> ExecutionResult<(CommandDecision, Option<PreparedPort>)> {
         let input_source = if physical {
             crate::contracts::ControlInputSource::SampledWrapper
         } else {
@@ -93,7 +93,8 @@ impl Simulator {
                         .evaluated_domains
                         .extend(failed.coverage.evaluated_domains);
                 } else {
-                    return Err(failure.message);
+                    // Keep the kind: an internal error must not become a rejection.
+                    return Err(failure);
                 }
                 None
             }
